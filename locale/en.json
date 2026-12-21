@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "Supports GPT models on OpenAI and compatible third-party providers using each provider's own endpoint and credentials for Responses WebSocket mode, aiming to reduce time to first token and 503 errors when reconnecting to the official API, with an optional Fast mode."
+    "description": "Switch between WebSocket and SSE and toggle Fast mode for GPT requests using the selected provider’s endpoint and credentials."
   }
 }

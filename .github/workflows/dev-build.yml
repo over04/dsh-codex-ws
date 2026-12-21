@@ -1,0 +1,17 @@
+name: Build dev
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: over04/plugin-index/.github/workflows/publish.yml@main
+    with:
+      channel: dev
+      runtime: 'lib/index.js,lib/client.js,cordis.patch.yml,locale/zh.json,locale/en.json,docs/icon.svg,screenshots.json,docs/screenshots/ws.webp,docs/screenshots/fast.webp,package.json,package-lock.json'
+    secrets:
+      DSH_INDEX_SYNC_TOKEN: ${{ secrets.DSH_INDEX_SYNC_TOKEN }}

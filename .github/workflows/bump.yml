@@ -1,0 +1,24 @@
+name: Bump version
+
+on:
+  workflow_dispatch:
+    inputs:
+      part:
+        description: '版本位，选中即加一'
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: write
+
+jobs:
+  bump:
+    if: github.ref == 'refs/heads/main'
+    uses: over04/plugin-index/.github/workflows/publish.yml@main
+    with:
+      part: ${{ inputs.part }}
+      runtime: 'lib/index.js,lib/client.js,cordis.patch.yml,locale/zh.json,locale/en.json,docs/icon.svg,screenshots.json,docs/screenshots/ws.webp,docs/screenshots/fast.webp,package.json,package-lock.json'
+      test: 'npm test'
+    secrets:
+      DSH_INDEX_SYNC_TOKEN: ${{ secrets.DSH_INDEX_SYNC_TOKEN }}

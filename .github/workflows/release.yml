@@ -1,0 +1,24 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: '发布通道'
+        type: choice
+        options: [alpha, rc, stable]
+        default: alpha
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    uses: over04/plugin-index/.github/workflows/publish.yml@main
+    with:
+      channel: ${{ inputs.channel }}
+      runtime: 'lib/index.js,lib/client.js,cordis.patch.yml,locale/zh.json,locale/en.json,docs/icon.svg,screenshots.json,docs/screenshots/ws.webp,docs/screenshots/fast.webp,package.json,package-lock.json'
+      test: 'npm test'
+    secrets:
+      DSH_INDEX_SYNC_TOKEN: ${{ secrets.DSH_INDEX_SYNC_TOKEN }}

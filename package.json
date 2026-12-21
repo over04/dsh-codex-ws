@@ -1,27 +1,66 @@
 {
   "name": "dsh-codex-ws",
-  "version": "1.5.0",
-  "description": "GPT models on OpenAI and compatible third-party providers over the Codex-style Responses WebSocket transport, with in-composer WS/SSE and Fast toggles using the selected provider's endpoint and credentials.",
-  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
-  "scripts": {
-    "test": "node test/config.mjs && node test/client.mjs && node test/providers.mjs && node test/fast.mjs && node test/projection.mjs && node test/continuation.mjs && DSH_HOME=$(mktemp -d) node test/intercept.mjs"
-  },
-  "repository": { "type": "git", "url": "https://github.com/kiritoko1029/dsh-codex-ws.git" },
-  "homepage": "https://github.com/kiritoko1029/dsh-codex-ws#readme",
+  "version": "0.0.1",
+  "description": "在 DSH 对话输入框切换 GPT 模型的 WS、SSE 和 Fast 模式。",
   "type": "module",
+  "main": "./lib/index.js",
   "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./docs/icon.svg"
   },
-  "files": ["index.js", "client.js", "lib/*.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "screenshots.json", "assets/codex-ws-real-ui.png"],
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs/icon.svg",
+    "docs/screenshots/*.webp",
+    "screenshots.json",
+    "README.md",
+    "docs/compatibility.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && node scripts/build.ts",
+    "check": "npm run build && npm test && node scripts/check.ts"
+  },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
-  }
+  },
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.4"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-attachment": "0.2.2-rc.5",
+    "@deepseek-ai/dsh-llm": "0.2.2-rc.5",
+    "@types/node": "24.10.1",
+    "@types/react": "19.2.2",
+    "esbuild": "0.25.12",
+    "playwright-core": "1.65.2",
+    "typescript": "5.9.3",
+    "undici-types": "7.16.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/over04/dsh-codex-ws.git"
+  },
+  "dshTest": {
+    "targets": "web",
+    "webVersions": [
+      "0.2.2-rc.5",
+      "0.3.0-rc.4"
+    ]
+  },
+  "homepage": "https://github.com/over04/dsh-codex-ws#readme"
 }
