@@ -1,6 +1,7 @@
 // Exercise the same image, file, developer and tool projections used on the wire.
 import assert from 'node:assert/strict'
 import { projectOptions, buildCreateBody, fileHandleText, textOnlyImageText, wireEffort } from '../src/features/responses.ts'
+import { commitContinuation, continuationBody } from '../src/features/continuation.ts'
 
 const file = { attachmentId: 'sha256:0123456789abcdef', name: 'notes.txt', bytes: 123 }
 const png = { attachmentId: 'sha256:1111111111111111' }
@@ -40,19 +41,35 @@ const toBody = async (opts, svc = services) => buildCreateBody({ verbosity: '' }
 const body = await toBody(options)
 assert.deepEqual(reads, [png, jpeg])
 assert.equal(lookups, 1)
-assert.equal(body.instructions, 'be brief\n\nsys')
+assert.ok(!('instructions' in body))
 assert.equal(body.stream, undefined)
 assert.equal(body.store, false)
 assert.deepEqual(body.reasoning, { effort: 'max', summary: 'auto' })
 assert.deepEqual(body.tools.map((tool) => tool.name), ['run'])
-assert.deepEqual(body.input.map((item) => item.role ?? item.type), ['user', 'developer', 'assistant', 'function_call', 'function_call_output', 'user'])
-assert.deepEqual(body.input[0].content, [inputText('before'), inputPng, inputText(fileHandleText(file, '/vault/notes.txt')), inputJpeg, inputText('after')])
-assert.deepEqual(body.input[1].content, [inputText('first second')])
-assert.deepEqual(body.input[4], { type: 'function_call_output', call_id: 'c1', output: [inputText('result'), inputJpeg] })
-assert.deepEqual(body.input[5].content, [inputPng])
+assert.deepEqual(body.input.map((item) => item.role ?? item.type), ['developer', 'user', 'developer', 'assistant', 'function_call', 'function_call_output', 'user'])
+assert.deepEqual(body.input[0].content, [inputText('be brief\n\nsys')])
+assert.deepEqual(body.input[1].content, [inputText('before'), inputPng, inputText(fileHandleText(file, '/vault/notes.txt')), inputJpeg, inputText('after')])
+assert.deepEqual(body.input[2].content, [inputText('first second')])
+assert.deepEqual(body.input[5], { type: 'function_call_output', call_id: 'c1', output: [inputText('result'), inputJpeg] })
+assert.deepEqual(body.input[6].content, [inputPng])
 assert.ok(fileHandleText(file, undefined).includes('cannot access a readable path'))
 assert.equal(options.tools[0].deferLoading, true)
 assert.equal(options.messages[1].content[1].type, 'image')
+
+// A stable system prompt travels once on WS. A changed prefix requires full replay.
+const initial = [msg('system', t('rules')), msg('system', t('tools')), msg('user', t('hi'))]
+const first = await toBody({ messages: initial })
+const call = { type: 'function_call', call_id: 'c', name: 'read', arguments: '{}' }
+const state = commitContinuation(first, { id: 'r', output: [call] }, 'session')
+const followUp = [...initial, msg('assistant', { type: 'tool-call', id: 'c', name: 'read', arguments: '{}' }),
+  { ...msg('tool', t('result')), toolCallId: 'c' }]
+const next = continuationBody(await toBody({ messages: followUp }), state, 'session')
+assert.equal(next.previous_response_id, 'r')
+assert.ok(!('instructions' in next))
+assert.deepEqual(next.input, [{ type: 'function_call_output', call_id: 'c', output: 'result' }])
+const changed = await toBody({ messages: [msg('system', t('updated')), ...followUp.slice(1)] })
+assert.equal(continuationBody(changed, state, 'session'), changed)
+assert.deepEqual(changed.input[0].content, [inputText('updated\n\ntools')])
 
 const noRead = () => assert.fail('unexpected image read')
 const offloaded = { ...img(png), offloaded: true }

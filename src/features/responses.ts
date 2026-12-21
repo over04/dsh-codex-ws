@@ -91,6 +91,8 @@ export function buildCreateBody(
   if (typeof options.system === 'string' && options.system.length > 0) instructions.unshift(options.system)
 
   const items: Fields[] = []
+  // Top-level instructions bypass prompt caching on GPT-6.2+ and aren't carried by previous_response_id.
+  if (instructions.length > 0) items.push(messageItem('developer', instructions.join('\n\n')))
   for (; index < messages.length; index += 1) {
     const message = messages[index]
     if (!message) continue
@@ -158,7 +160,6 @@ export function buildCreateBody(
     ...(settings.fast === 'fast' ? { service_tier: 'priority' } : {}),
     ...(settings.fast === 'ultrafast' ? { service_tier: 'ultrafast' } : {}),
     store: false,
-    instructions: instructions.length > 0 ? instructions.join('\n\n') : undefined,
     input: items,
     tools: tools.length > 0 ? tools : undefined,
     tool_choice: tools.length > 0 ? 'auto' : undefined,
