@@ -1,0 +1,155 @@
+// Run with dsh-plugin-tools compat exec. Use the selected host's actual llm/stream
+// waterfall, prepared calls, assistant assembly and native Node WebSocket client.
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import { apply } from '../lib/index.js'
+
+assert.ok(process.env.DSH_CLI && process.env.DSH_HOME, 'Use dsh-plugin-tools compat exec')
+const host = createRequire(process.env.DSH_CLI)
+const load = name => import(pathToFileURL(host.resolve(name)))
+const { Context } = await load('@deepseek-ai/cordis')
+const { default: LlmRuntime, LlmAdapter, BlockAssembler, AssistantStreamAccumulator, createToolResultMessage } =
+  await load('@deepseek-ai/dsh-llm')
+const { WebSocketServer } = host('ws')
+const server = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/v1/responses' })
+await once(server, 'listening')
+const baseURL = 'http://127.0.0.1:' + server.address().port + '/v1'
+const provider = 'demo-relay'
+const model = 'custom-model'
+const ctx = new Context()
+const llm = new LlmRuntime(ctx)
+const actions = []
+const requests = []
+const connections = []
+server.on('connection', (socket, req) => {
+  connections.push(socket)
+  socket.on('message', raw => {
+    requests.push({ body: JSON.parse(raw), socket, headers: req.headers })
+    const action = actions.shift()
+    if (action) action(socket)
+    else socket.close()
+  })
+})
+const send = (...events) => socket => {
+  for (const event of events) socket.send(JSON.stringify(event))
+}
+const user = text => ({ role: 'user', content: [{ type: 'text', text }] })
+const message = text => ({ type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text }] })
+const completed = (id, output) => ({ type: 'response.completed', response: { id, status: 'completed', output } })
+const tools = [{ name: 'add', description: 'example', parameters: { type: 'object', properties: {} } }]
+const disposers = []
+const profile = { baseURL, apiKeyEnv: 'RELAY_KEY', api: 'openai-responses' }
+let key = 'offline-test-key'
+try {
+  class Route extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, defaultMaxTokens: 256 } }
+    stream() { throw Error('unexpected native dispatch') }
+  }
+  disposers.push(llm.registerAdapter([provider], new Route()))
+  disposers.push(llm.registerConfigurableProviders([{
+    provider, settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider], displayName: 'Demo relay',
+  }]))
+  apply({
+    llm, on: (name, listener) => disposers.push(ctx.on(name, listener)),
+    effect: (setup, label) => disposers.push(ctx.effect(setup, label)),
+    webServer: { register() { return () => {} } },
+    settings: { describe: () => [{ ns: 'llm-pi-ai', value: { providers: { [provider]: profile } } }] },
+    get: name => name === 'credentials' ? { resolve: async ref => ref === 'RELAY_KEY' ? { value: key } : undefined } : undefined,
+  }, { transport: 'websocket' })
+
+  async function run(messages, options = {}) {
+    const signal = options.signal ?? AbortSignal.timeout(4000)
+    const prepared = await llm.prepareCall({ provider, model }, signal)
+    const assembler = new BlockAssembler()
+    const log = new AssistantStreamAccumulator()
+    const stream = prepared.stream(Object.freeze({
+      ...prepared.config, messages: Object.freeze([...messages]), sessionId: 'test-thread', tools, ...options, signal,
+    }))
+    for await (const chunk of stream) {
+      assembler.push(log.push({ time: Date.now(), chunk }).chunk)
+      if (chunk.type === 'finish') break
+    }
+    assert.ok(log.snapshot().length)
+    return assembler
+  }
+  const reasoning = { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'opaque' }
+  const call = { type: 'function_call', id: 'fc_one', call_id: 'call_1', name: 'add', arguments: '{}' }
+  const events = [reasoning, call].flatMap((item, output_index) => [
+    { type: 'response.output_item.added', output_index, item: { ...item, arguments: '' } },
+    { type: 'response.output_item.done', output_index, item },
+  ])
+  actions.push(send({ type: 'response.created', response: { id: 'response1' } }, ...events, completed('response1', [])))
+  const messages = [user('first')]
+  const first = await run(messages)
+  assert.equal(first.finish.kind, 'tool-calls', JSON.stringify(first.finish))
+  assert.equal(first.blocks()[1].id, 'call_1')
+  const { headers, body } = requests[0]
+  assert.equal(headers.authorization, 'Bearer offline-test-key')
+  assert.match(headers['user-agent'], /^dsh-codex-ws\//)
+  assert.equal(headers['openai-beta'], 'responses_websockets=2026-02-06')
+  assert.equal(headers['session-id'], 'test-thread')
+  assert.equal(headers['thread-id'], 'test-thread')
+  assert.equal(body.type, 'response.create')
+  assert.equal(body.max_output_tokens, 256)
+  assert.equal(body.store, false)
+  assert.equal(body.model, model)
+  assert.equal(body.tools[0].name, 'add')
+  assert.equal(body.stream, undefined)
+  assert.equal(body.background, undefined)
+  messages.push(first.message({ provider, model, replayState: first.replayState }))
+  messages.push(createToolResultMessage({ callId: first.blocks()[1].id, content: user('3').content, isError: false }))
+
+  actions.push(send(completed('title', [message('title')])))
+  const title = await run([user('title')], { purpose: 'session-title' })
+  assert.equal(title.finish.kind, 'stop')
+  assert.notEqual(requests[1].socket, requests[0].socket)
+  assert.notEqual(requests[1].body.prompt_cache_key, body.prompt_cache_key)
+
+  actions.push(send(completed('response2', [message('ok')])))
+  const second = await run(messages)
+  assert.equal(second.finish.kind, 'stop')
+  assert.equal(second.blocks()[0].text, 'ok')
+  assert.equal(requests[2].socket, requests[0].socket)
+  assert.equal(requests[2].body.previous_response_id, 'response1')
+  assert.deepEqual(requests[2].body.input, [{ type: 'function_call_output', call_id: 'call_1', output: '3' }])
+
+  messages.push(second.message({ provider, model, replayState: second.replayState }), user('again'))
+  actions.push(send({ type: 'error', status: 400, error: { code: 'previous_response_not_found' } }),
+    send(completed('response3', [message('recovered')])))
+  const third = await run(messages)
+  assert.equal(third.blocks()[0].text, 'recovered')
+  assert.equal(requests[3].body.previous_response_id, 'response2')
+  assert.notEqual(requests[3].socket, requests[4].socket)
+  assert.equal(requests[4].body.previous_response_id, undefined)
+  assert.equal(requests[4].body.input[1].encrypted_content, 'opaque')
+  assert.equal(requests[4].body.input.at(-1).content[0].text, 'again')
+  assert.equal(requests[4].headers['session-id'], headers['session-id'])
+
+  key = 'rotated-test-key'
+  actions.push(socket => socket.send(Buffer.from(JSON.stringify(completed('binary', [message('binary')])))))
+  assert.equal((await run(messages)).blocks()[0].text, 'binary')
+  assert.notEqual(requests[5].socket, requests[4].socket)
+  assert.equal(requests[5].headers.authorization, 'Bearer rotated-test-key')
+  assert.equal(requests[5].body.previous_response_id, undefined)
+
+  const abort = new AbortController()
+  actions.push(socket => {
+    socket.send(JSON.stringify({ type: 'response.created', response: { id: 'aborted' } }))
+    setImmediate(() => abort.abort())
+  })
+  assert.equal((await run([user('abort')], { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]) })).finish.kind, 'aborted')
+  actions.push(socket => socket.close())
+  const closed = await run([user('close')])
+  assert.equal(closed.finish.failure.code, 'STREAM_CLOSED')
+  assert.notEqual(requests[6].socket, requests[7].socket)
+  assert.equal(actions.length, 0)
+  assert.equal(requests.length, 8)
+  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'real llm/stream, WS headers, tool continuation, auxiliary call, recovery, key rotation, binary, abort and disconnect passed')
+} finally {
+  for (const dispose of disposers.reverse()) await dispose()
+  for (const socket of connections) socket.terminate()
+  server.close()
+  await once(server, 'close')
+}

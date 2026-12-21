@@ -7,22 +7,25 @@
  * the endpoint must support Responses when WS or Fast is enabled.
  */
 import type { LlmConfigurableProvider } from '@deepseek-ai/dsh-llm'
-import { isRecord, record } from '../shared/contracts.ts'
+import { isRecord, record, type Fields } from '../shared/contracts.ts'
 
 export interface Route {
   provider: string
   entry?: LlmConfigurableProvider
+  profile?: Fields
 }
 
 function supportedRoute(entry: LlmConfigurableProvider, profile: unknown, registered: boolean) {
   if (!registered || !isRecord(profile)) return false
-  if (entry?.provider === 'openai') return true
+  // A provider with its own authentication headers must stay with its native adapter.
+  if (Object.keys(record(profile.headers)).length || entry.nativeAuth?.oauth === true) return false
+  if (entry.provider === 'openai') {
+    return !profile.api || profile.api === 'openai-responses' || profile.api === 'openai-completions'
+  }
   if (entry?.provider === 'openai-codex' || entry?.settingsNs !== 'llm-pi-ai') return false
   if (!Array.isArray(entry.settingsPath) || entry.settingsPath[0] !== 'providers' || entry.settingsPath.length !== 2 || entry.settingsPath[1] !== entry.provider) return false
-  if (entry.nativeAuth?.oauth === true || (profile.api !== 'openai-responses' && profile.api !== 'openai-completions')) return false
-  if (typeof profile.apiKeyEnv !== 'string' || profile.apiKeyEnv.trim().length === 0) return false
-  // Custom headers may carry authentication or change the Responses contract.
-  return Object.keys(record(profile.headers)).length === 0
+  if (profile.api !== 'openai-responses' && profile.api !== 'openai-completions') return false
+  return typeof profile.apiKeyEnv === 'string' && profile.apiKeyEnv.trim().length > 0
 }
 
 /**
@@ -44,6 +47,6 @@ export function eligibleProviderRoutes(
     let profile
     try { profile = profileAt(entry) } catch { return [] }
     if (!supportedRoute(entry, profile, registered.has(entry.provider))) return []
-    return [{ provider: entry.provider, entry }]
+    return [{ provider: entry.provider, entry, profile: record(profile) }]
   })
 }

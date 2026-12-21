@@ -1,18 +1,15 @@
-/**
- * The Responses-API protocol this plugin speaks, in both transports:
- *  - request building: harness GenerateOptions → `response.create` body (the same body
- *    Codex CLI sends its relay: instructions + full input items + tools, store=false);
- *  - event mapping: Responses streaming events (identical on SSE `data:` frames and on
- *    WebSocket messages) → harness StreamChunks.
- */
+/** DSH GenerateOptions → Responses input shared by WebSocket and SSE. */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { FileAttachmentRef, ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
-import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
+import { assistantText, readSignature, reasoningItem, replayBlocks, wireCallId } from './replay.ts'
 import type { Settings } from '../host/config.ts'
-import { isRecord, record, type Fields, type Transport } from '../shared/contracts.ts'
+import { record, type Fields, type Transport } from '../shared/contracts.ts'
 import type { CreateBody } from './wire.ts'
+
+export { ResponseStreamMapper } from './mapper.ts'
+export { classifyFailure, errorFinish, abortedFinish } from './failure.ts'
 
 type ImagePart = { type: 'input_image'; image_url: string }
 type InputPart = ImagePart | { type: 'input_text'; text: string }
@@ -20,11 +17,13 @@ type Block = ContentBlock | ImagePart
 type ProjectedMessage = {
   role: RequestMessage['role']
   content: readonly Block[]
+  source?: unknown
   toolCallId?: string
   isError?: boolean
 }
 type ProjectedOptions = Omit<GenerateOptions, 'messages'> & { messages: ProjectedMessage[] }
 export interface Projection {
+  profile?: Fields
   resolvePath(attachment: FileAttachmentRef): string | undefined
   modelInfo(): Promise<{ inputModalities?: readonly string[] }>
   readImage(ref: ImageAttachmentRef): Promise<RequestImageAttachment>
@@ -32,20 +31,21 @@ export interface Projection {
 }
 
 /** Stable, provider-acceptable cache key from a session id (≤64 chars of [A-Za-z0-9_-]). */
-export function promptCacheKey(sessionId?: string) {
-  const raw = typeof sessionId === 'string' ? sessionId : ''
-  const cleaned = raw.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64)
-  return cleaned.length > 0 ? cleaned : undefined
+export function promptCacheKey(sessionId?: string, purpose?: string) {
+  if (!sessionId) return
+  if (!purpose && /^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) return sessionId
+  return createHash('sha256').update(JSON.stringify([sessionId, purpose])).digest('hex')
 }
 
-/** Map a harness reasoning effort to the wire effort; unknown escalations clamp to xhigh. */
-export function wireEffort(effort: unknown) {
-  if (effort === undefined || effort === null || effort === '' || effort === 'off') return undefined
-  if (effort === 'minimal') return 'low'
-  if (typeof effort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) return effort
-  return 'xhigh'
+/** Respect the DSH channel's model-specific wire spelling without escalating unknown levels. */
+export function wireEffort(effort: unknown, mapping?: unknown) {
+  if (mapping === false || effort === undefined || effort === null || effort === '') return
+  const mapped = typeof effort === 'string' ? record(mapping)[effort] : undefined
+  if (typeof mapped === 'string' && mapped) return mapped
+  if (effort === 'off') return
+  if (typeof effort === 'string' && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) return effort
+  throw Object.assign(new Error('Unknown Responses reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
 }
-
 
 /** Join the text blocks of one message. */
 function joinText(content: readonly Block[]) {
@@ -71,7 +71,14 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
  * with a verified suffix and previous_response_id on a retained session connection.
  * Keeping this full body available permits safe reconstruction after connection loss.
  */
-export function buildCreateBody(settings: Pick<Settings, 'verbosity' | 'fast'>, options: ProjectedOptions, { transport }: { transport: Transport }) {
+export function buildCreateBody(
+  settings: Pick<Settings, 'verbosity' | 'fast'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
+  options: ProjectedOptions,
+  { transport, profile = {} }: { transport: Transport; profile?: Fields },
+) {
+  if (options.stop?.length) {
+    throw Object.assign(new Error('Responses does not support stop sequences'), { code: 'UNSUPPORTED_OPTION' })
+  }
   const messages = Array.isArray(options.messages) ? options.messages : []
   const instructions = []
   let index = 0
@@ -89,12 +96,7 @@ export function buildCreateBody(settings: Pick<Settings, 'verbosity' | 'fast'>, 
     if (!message) continue
     const blocks: readonly Block[] = Array.isArray(message.content) ? message.content : []
     switch (message.role) {
-      case 'system': {
-        // A mid-conversation system message: the Responses input has no system role.
-        const text = joinText(message.content)
-        if (text.length > 0) items.push(messageItem('developer', text))
-        break
-      }
+      case 'system':
       case 'developer': {
         const text = joinText(message.content)
         if (text.length > 0) items.push(messageItem('developer', text))
@@ -106,16 +108,21 @@ export function buildCreateBody(settings: Pick<Settings, 'verbosity' | 'fast'>, 
         break
       }
       case 'assistant': {
-        const text = joinText(message.content)
-        if (text.length > 0) items.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] })
-        for (const block of blocks) {
-          if (block?.type !== 'tool-call') continue
-          items.push({
-            type: 'function_call',
-            call_id: String(block.id ?? ''),
-            name: String(block.name ?? ''),
-            arguments: typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {}),
-          })
+        const replay = replayBlocks(message.source, {
+          provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
+        }, blocks)
+        for (const [i, block] of blocks.entries()) {
+          if (block.type === 'text' && block.text) {
+            items.push(assistantText(block.text, readSignature(replay[i]?.textSignature).phase))
+          } else if (block.type === 'reasoning') {
+            const item = reasoningItem(readSignature(replay[i]?.thinkingSignature))
+            if (item) items.push(item)
+          } else if (block.type === 'tool-call') {
+            items.push({
+              type: 'function_call', call_id: wireCallId(block.id), name: block.name,
+              arguments: typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {}),
+            })
+          }
         }
         break
       }
@@ -124,7 +131,7 @@ export function buildCreateBody(settings: Pick<Settings, 'verbosity' | 'fast'>, 
         let output: InputPart[] | string = parts
         if (!parts.length) output = message.isError ? '(tool error)' : '(no output)'
         else if (parts.length === 1 && parts[0].type === 'input_text') output = parts[0].text
-        items.push({ type: 'function_call_output', call_id: String(message.toolCallId ?? ''), output })
+        items.push({ type: 'function_call_output', call_id: wireCallId(message.toolCallId ?? ''), output })
         break
       }
       default:
@@ -143,7 +150,9 @@ export function buildCreateBody(settings: Pick<Settings, 'verbosity' | 'fast'>, 
       strict: false,
     }))
 
-  const effort = wireEffort(options.reasoningEffort)
+  const declared = Array.isArray(profile.models) ? profile.models.find(model => record(model).id === options.model) : undefined
+  const modelProfile = declared ?? record(profile.modelOverrides)[options.model]
+  const effort = wireEffort(options.reasoningEffort ?? profile.reasoning, record(modelProfile).reasoningEfforts)
   const body: CreateBody = {
     model: options.model,
     ...(settings.fast === true ? { service_tier: 'priority' } : {}),
@@ -154,11 +163,11 @@ export function buildCreateBody(settings: Pick<Settings, 'verbosity' | 'fast'>, 
     tool_choice: tools.length > 0 ? 'auto' : undefined,
     parallel_tool_calls: true,
     include: ['reasoning.encrypted_content'],
-    prompt_cache_key: promptCacheKey(options.sessionId),
+    ...(profile.cacheRetention !== 'none' ? { prompt_cache_key: promptCacheKey(options.sessionId, options.purpose) } : {}),
     ...(options.maxTokens !== undefined ? { max_output_tokens: Math.max(16, Math.floor(options.maxTokens)) } : {}),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(settings.verbosity.length > 0 ? { text: { verbosity: settings.verbosity } } : {}),
-    ...(effort !== undefined ? { reasoning: { effort, summary: 'auto' } } : {}),
+    ...(effort !== undefined ? { reasoning: effort === 'none' ? { effort } : { effort, summary: 'auto' } } : {}),
   }
   if (transport === 'sse') body.stream = true
   return { body, requestId: randomUUID() }
@@ -204,6 +213,7 @@ export async function projectOptions(options: GenerateOptions, { resolvePath, mo
   let supportsImages
   let changed = false
   for (const message of options.messages) {
+    options.signal?.throwIfAborted()
     if (!message) continue
     let content: readonly Block[] = message.content
     if (Array.isArray(content)) {
@@ -214,12 +224,14 @@ export async function projectOptions(options: GenerateOptions, { resolvePath, mo
           next.push({ type: 'text', text: fileHandleText(block.attachment, resolvePath(block.attachment)) })
         } else if (block?.type === 'image') {
           next ??= content.slice(0, index)
+          options.signal?.throwIfAborted()
           const ref = block.attachment
           if (block.offloaded === true) {
             next.push({ type: 'text', text: `[image omitted to fit request image limits; attachment ${ref.attachmentId}]` })
             continue
           }
           supportsImages ??= (await modelInfo()).inputModalities?.includes('image') ?? true
+          options.signal?.throwIfAborted()
           if (!supportsImages) {
             next.push({ type: 'text', text: textOnlyImageText(ref) })
             continue
@@ -274,326 +286,5 @@ function checkImageLimits(lengths: number[], limits: Fields) {
   if (count > 0) {
     throw Object.assign(new Error(`Request images exceed the route budget; offload ${count} oldest image occurrence(s).`),
       { code: 'IMAGE_OFFLOAD_REQUIRED', offloadImages: count })
-  }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Event → chunk mapping
-// ---------------------------------------------------------------------------------------------
-
-/** Classify a provider failure text into the harness failure code taxonomy. */
-export function classifyFailure(message: unknown, code: unknown) {
-  const text = `${message ?? ''} ${code ?? ''}`
-  if (/\b(?:401|403)\b|invalid[_ ]api[_ ]key|unauthorized|forbidden/i.test(text)) return 'AUTH'
-  if (/insufficient[_ ]quota|quota[_ ]exceeded|balance/i.test(text)) return 'QUOTA_EXCEEDED'
-  if (/\b429\b|rate.?limit/i.test(text)) return 'RATE_LIMIT'
-  if (/\b5\d\d\b|internal server|bad gateway|service unavailable|upstream/i.test(text)) return 'SERVER'
-  if (/context.*(length|window|exceed)|maximum context/i.test(text)) return 'CONTEXT_WINDOW_EXCEEDED'
-  if (/websocket|connection|socket|network|fetch|terminated|premature|timed?\s?out|timeout/i.test(text)) return 'TRANSPORT'
-  if (/\b400\b|invalid.?request/i.test(text)) return 'INVALID_REQUEST'
-  return 'PROVIDER_ERROR'
-}
-
-function failureOf(message: unknown, code: unknown) {
-  return { message: (String(message ?? code ?? '') || 'provider failure').slice(0, 500), code: classifyFailure(message, code) }
-}
-
-function usageOf(usage: unknown) {
-  const u = record(usage)
-  const input = Number(u.input_tokens ?? u.prompt_tokens ?? 0) || 0
-  const output = Number(u.output_tokens ?? u.completion_tokens ?? 0) || 0
-  const total = Number(u.total_tokens ?? input + output) || input + output
-  const cached = Number(record(u.input_tokens_details).cached_tokens ?? record(u.prompt_tokens_details).cached_tokens ?? 0) || 0
-  return {
-    inputTokens: input,
-    outputTokens: output,
-    totalTokens: total,
-    ...(cached > 0 ? { cacheReadTokens: cached } : {}),
-  }
-}
-
-interface StreamBlock {
-  index: number
-  text: string
-  closed: boolean
-  final?: string
-  id?: ToolCallId
-  name?: string
-}
-
-/**
- * One response's streaming state machine. Feed every decoded event JSON to
- * {@link handleEvent}; on a terminal event it returns the trailing usage/finish chunks.
- */
-export class ResponseStreamMapper {
-  private nextIndex = 0
-  private readonly parts = new Map<string, StreamBlock>()
-  private readonly itemBlocks = new Map<string, StreamBlock>()
-  private sawText = false
-  private sawToolCall = false
-  completed = false
-
-  get blockCount() {
-    return this.nextIndex
-  }
-
-  /** Open the next harness block index. */
-  openBlock(store: Map<string, StreamBlock>, key: string, blockType: 'text' | 'reasoning' | 'tool-call'): StreamChunk {
-    const index = this.nextIndex
-    this.nextIndex += 1
-    store.set(key, { index, text: '', closed: false })
-    return { type: 'block-start', index, blockType }
-  }
-
-  handleEvent(event: unknown): StreamChunk[] {
-    if (!isRecord(event)) return []
-    switch (event.type) {
-      case 'response.output_item.added':
-        return this.onItemAdded(record(event.item))
-      case 'response.content_part.added':
-        return this.onPartAdded(event)
-      case 'response.output_text.delta':
-        return this.onTextDelta(event)
-      case 'response.output_text.done':
-        return this.onTextDone(event)
-      case 'response.content_part.done':
-        return this.onPartDone(event)
-      case 'response.reasoning_summary_text.delta':
-      case 'response.reasoning_text.delta':
-        return this.onReasoningDelta(event)
-      case 'response.function_call_arguments.delta':
-        return this.onArgumentsDelta(event)
-      case 'response.output_item.done':
-        return this.onItemDone(record(event.item))
-      case 'response.completed':
-        return this.onCompleted(record(event.response))
-      case 'response.incomplete':
-        return this.onIncomplete(record(event.response))
-      case 'response.failed':
-        return this.onFailed(record(event.response))
-      case 'error':
-        return this.onErrorEvent(event)
-      default:
-        return []
-    }
-  }
-
-  onItemAdded(item: Fields): StreamChunk[] {
-    const id = String(item.id ?? '')
-    if (item.type === 'reasoning') {
-      const chunk = this.openBlock(this.itemBlocks, `reasoning:${id}`, 'reasoning')
-      return [chunk]
-    }
-    if (item.type === 'function_call') {
-      const chunk = this.openBlock(this.itemBlocks, `call:${id}`, 'tool-call')
-      const entry = this.itemBlocks.get(`call:${id}`)
-      if (!entry) return []
-      entry.id = ToolCallId(String(item.call_id ?? ''))
-      entry.name = String(item.name ?? '')
-      return [chunk]
-    }
-    if (item.type === 'message') {
-      // Blocks open per content part (see onPartAdded); remember nothing here.
-      return []
-    }
-    return []
-  }
-
-  onPartAdded(event: Fields): StreamChunk[] {
-    const itemId = String(event.item_id ?? '')
-    const part = record(event.part)
-    if (part.type !== 'output_text' && part.type !== 'refusal') return []
-    const key = `text:${itemId}|${event.content_index}`
-    if (this.parts.has(key)) return []
-    const chunk = this.openBlock(this.parts, key, 'text')
-    return [chunk]
-  }
-
-  onTextDelta(event: Fields): StreamChunk[] {
-    const key = `text:${event.item_id}|${event.content_index}`
-    const entry = this.parts.get(key)
-    if (!entry || typeof event.delta !== 'string') return []
-    entry.text += event.delta
-    this.sawText = this.sawText || entry.text.length > 0
-    return [{ type: 'text-delta', index: entry.index, text: event.delta }]
-  }
-
-  onTextDone(event: Fields): StreamChunk[] {
-    const key = `text:${event.item_id}|${event.content_index}`
-    const entry = this.parts.get(key)
-    if (!entry) return []
-    if (typeof event.text === 'string' && event.text.length > 0) entry.final = event.text
-    return []
-  }
-
-  onReasoningDelta(event: Fields): StreamChunk[] {
-    const entry = this.itemBlocks.get(`reasoning:${event.item_id}`)
-    if (!entry || typeof event.delta !== 'string') return []
-    entry.text += event.delta
-    return [{ type: 'reasoning-delta', index: entry.index, text: event.delta }]
-  }
-
-  onArgumentsDelta(event: Fields): StreamChunk[] {
-    const entry = this.itemBlocks.get(`call:${event.item_id}`)
-    if (!entry || typeof event.delta !== 'string') return []
-    entry.text += event.delta
-    return [
-      {
-        type: 'tool-call-delta',
-        index: entry.index,
-        id: entry.id ?? ToolCallId(''),
-        ...(entry.name ? { name: entry.name } : {}),
-        argumentsDelta: event.delta,
-      },
-    ]
-  }
-
-  onPartDone(event: Fields): StreamChunk[] {
-    const key = `text:${event.item_id}|${event.content_index}`
-    const entry = this.parts.get(key)
-    if (!entry || entry.closed) return []
-    entry.closed = true
-    const part = record(event.part)
-    const text = (typeof part.text === 'string' && part.text.length > 0 ? part.text : undefined) ?? entry.final ?? entry.text
-    this.sawText = this.sawText || text.length > 0
-    return [{ type: 'block-end', index: entry.index, block: { type: 'text', text } }]
-  }
-
-  onItemDone(item: Fields): StreamChunk[] {
-    const id = String(item.id ?? '')
-    const chunks: StreamChunk[] = []
-    if (item.type === 'message') {
-      for (const [key, entry] of this.parts) {
-        if (!key.startsWith(`text:${id}|`) || entry.closed) continue
-        entry.closed = true
-        const text = entry.final ?? entry.text
-        this.sawText = this.sawText || text.length > 0
-        chunks.push({ type: 'block-end', index: entry.index, block: { type: 'text', text } })
-      }
-      return chunks
-    }
-    if (item.type === 'reasoning') {
-      const entry = this.itemBlocks.get(`reasoning:${id}`)
-      if (!entry || entry.closed) return chunks
-      entry.closed = true
-      const summary = Array.isArray(item.summary)
-        ? item.summary.map((part) => (isRecord(part) && typeof part.text === 'string' ? part.text : '')).join('')
-        : ''
-      chunks.push({ type: 'block-end', index: entry.index, block: { type: 'reasoning', text: entry.text || summary } })
-      return chunks
-    }
-    if (item.type === 'function_call') {
-      const entry = this.itemBlocks.get(`call:${id}`)
-      if (!entry || entry.closed) return chunks
-      entry.closed = true
-      this.sawToolCall = true
-      const callId = ToolCallId(String(item.call_id ?? entry.id ?? ''))
-      const name = String(item.name ?? entry.name ?? '')
-      const argumentsText = typeof item.arguments === 'string' && item.arguments.length > 0 ? item.arguments : entry.text || '{}'
-      chunks.push({
-        type: 'block-end',
-        index: entry.index,
-        block: { type: 'tool-call', id: callId, name, arguments: argumentsText },
-      })
-      return chunks
-    }
-    return chunks
-  }
-
-  /** Close every still-open block (used when a terminal event arrives early). */
-  closeOpenBlocks(): StreamChunk[] {
-    const chunks: StreamChunk[] = []
-    for (const [key, entry] of this.parts) {
-      if (entry.closed) continue
-      entry.closed = true
-      const text = entry.final ?? entry.text
-      this.sawText = this.sawText || text.length > 0
-      chunks.push({ type: 'block-end', index: entry.index, block: { type: 'text', text } })
-      this.parts.delete(key)
-    }
-    for (const [key, entry] of this.itemBlocks) {
-      if (entry.closed) continue
-      entry.closed = true
-      if (key.startsWith('reasoning:')) {
-        chunks.push({ type: 'block-end', index: entry.index, block: { type: 'reasoning', text: entry.text } })
-      } else if (key.startsWith('call:')) {
-        this.sawToolCall = true
-        chunks.push({
-          type: 'block-end',
-          index: entry.index,
-          block: { type: 'tool-call', id: entry.id ?? ToolCallId(''), name: entry.name ?? '', arguments: entry.text || '{}' },
-        })
-      }
-    }
-    return chunks
-  }
-
-  onCompleted(response: Fields): StreamChunk[] {
-    if (this.completed) return []
-    this.completed = true
-    const chunks = this.closeOpenBlocks()
-    chunks.push({ type: 'usage', usage: usageOf(response.usage) })
-    if (!this.sawText && !this.sawToolCall) {
-      chunks.push({
-        type: 'finish',
-        reason: { kind: 'error', failure: { message: `model "${response.model ?? ''}" returned a completed response with no content`, code: 'EMPTY_RESPONSE' } },
-      })
-      return chunks
-    }
-    chunks.push({ type: 'finish', reason: this.sawToolCall ? { kind: 'tool-calls' } : { kind: 'stop' } })
-    return chunks
-  }
-
-  onIncomplete(response: Fields): StreamChunk[] {
-    if (this.completed) return []
-    this.completed = true
-    const chunks = this.closeOpenBlocks()
-    if (response.usage) chunks.push({ type: 'usage', usage: usageOf(response.usage) })
-    const reason = record(response.incomplete_details).reason
-    if (this.sawToolCall) {
-      chunks.push({ type: 'finish', reason: { kind: 'tool-calls' } })
-    } else if (reason === 'max_output_tokens') {
-      chunks.push({ type: 'finish', reason: { kind: 'max-tokens' } })
-    } else {
-      chunks.push({
-        type: 'finish',
-        reason: { kind: 'error', failure: failureOf(`response incomplete: ${reason ?? 'unknown reason'}`, reason) },
-      })
-    }
-    return chunks
-  }
-
-  onFailed(response: Fields): StreamChunk[] {
-    if (this.completed) return []
-    this.completed = true
-    const chunks = this.closeOpenBlocks()
-    const error = record(response.error)
-    chunks.push({ type: 'finish', reason: { kind: 'error', failure: failureOf(error.message ?? 'response failed', error.code) } })
-    return chunks
-  }
-
-  onErrorEvent(event: Fields): StreamChunk[] {
-    if (this.completed) return []
-    this.completed = true
-    const chunks = this.closeOpenBlocks()
-    const error = record(event.error)
-    const message = error.message ?? event.message ?? 'provider error'
-    const code = error.code ?? event.code
-    chunks.push({ type: 'finish', reason: { kind: 'error', failure: failureOf(message, code) } })
-    return chunks
-  }
-}
-
-/** Terminal chunks for a caller abort. */
-export function abortedFinish(message = 'request aborted by caller'): StreamChunk {
-  return { type: 'finish', reason: { kind: 'aborted', failure: { message, code: 'ABORTED' } } }
-}
-
-/** Terminal chunks for a transport/protocol failure before or during the stream. */
-export function errorFinish(error: unknown, { aborted = false } = {}): StreamChunk {
-  const failure = failureOf(error instanceof Error ? error.message : String(error), record(error).code)
-  return {
-    type: 'finish',
-    reason: aborted ? { kind: 'aborted', failure: { ...failure, code: 'ABORTED' } } : { kind: 'error', failure },
   }
 }

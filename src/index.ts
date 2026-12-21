@@ -1,6 +1,5 @@
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { HostContext } from './host/context.ts'
-import { TARGET_PROVIDER } from './host/config.ts'
 import { createRuntime } from './host/runtime.ts'
 import { createToggles, registerStateRoute } from './host/state.ts'
 import { interceptedStream } from './features/stream.ts'
@@ -12,8 +11,12 @@ export { Config } from './host/config.ts'
 
 export function apply(ctx: HostContext, config: unknown) {
   const { state, persist } = createToggles()
-  const { eligibleRoutes, routeProfile, runtimeSync, runtime, publicState } = createRuntime(ctx, config, state)
-  ctx.effect(() => closeIdleSockets, 'codex-ws: close idle sockets')
+  const { eligibleRoutes, runtimeSync, runtime, publicState } = createRuntime(ctx, config, state)
+  const lifetime = new AbortController()
+  ctx.effect(() => () => {
+    lifetime.abort()
+    closeIdleSockets()
+  }, 'codex-ws: close provider streams and idle sockets')
   registerStateRoute(ctx, publicState, persist)
 
   /** Execution-world read path for a file attachment, when one is resolvable. */
@@ -33,19 +36,19 @@ export function apply(ctx: HostContext, config: unknown) {
    * checkpointing, …) stay outside this veto and keep running.
    */
   ctx.on('llm/stream', (options, next) => {
-    const route = options?.provider === TARGET_PROVIDER
-      ? { provider: TARGET_PROVIDER, entry: undefined }
-      : eligibleRoutes().find(candidate => candidate.provider === options?.provider)
-    if (route === undefined) return next()
     const { transport, fast } = runtimeSync()
     if (transport === 'sse' && !fast) return next()
+    const route = eligibleRoutes().find(candidate => candidate.provider === options?.provider)
+    if (route === undefined) return next()
     // Fail closed for incomplete overrides or unavailable inherited configuration.
     // Never silently change endpoint, account, or requested transport.
-    const { provider, model, signal } = options
-    return interceptedStream(options, () => runtime(route), {
+    const { provider, model } = options
+    const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal
+    return interceptedStream({ ...options, signal }, () => runtime(route, { transport, fast }), {
       resolvePath: fileReadPath,
       modelInfo: () => ctx.llm.resolveModelInfo(provider, model, signal),
-      imageLimits: () => routeProfile(route.entry ?? ctx.llm.listConfigurableProviders?.().find((p) => p.provider === provider)),
+      profile: route.profile,
+      imageLimits: () => route.profile ?? {},
       readImage: (ref) => {
         const store = ctx.get('attachments')
         if (!store?.readImageRequest) throw new Error('DSH image attachment service is unavailable')

@@ -1,8 +1,9 @@
-/** Opt-in relay test using only synthetic messages. Run with Bun (header-capable WebSocket).
+/** Opt-in relay test using only synthetic messages. Run with Node.js 24+.
  * Does not print credentials, request bodies or response identifiers.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { resolveSettings } from '../src/host/config.ts'
 import { buildCreateBody, ResponseStreamMapper } from '../src/features/responses.ts'
 import { runTransport, closeIdleSockets } from '../src/features/transport.ts'
@@ -23,24 +24,24 @@ const marker = `orchid-${randomUUID().slice(0, 8)}`
 const messages = [{ role: 'user', content: [{ type: 'text', text: `Remember the marker ${marker}. Reply with only ACK. Background padding: ${'Synthetic context for transport verification. '.repeat(300)}` }] }]
 const signal = AbortSignal.timeout(90000)
 async function call() {
-  const options = { model: process.argv[2] ?? 'gpt-6-astra', messages, reasoningEffort: 'low', maxTokens: 2048, sessionId }
+  const options = { provider: 'openai', model: process.argv[2] ?? 'gpt-6-astra', messages, reasoningEffort: 'low', maxTokens: 2048, sessionId }
   const { body, requestId } = buildCreateBody(settings, options, { transport: 'websocket' })
-  const mapper = new ResponseStreamMapper()
-  let text = ''
+  const { provider, model } = options
+  const mapper = new ResponseStreamMapper({ provider, model, source: settings.source, baseURL: settings.baseURL }, settings.apiKey)
+  const assembler = new BlockAssembler()
   for await (const event of runTransport(settings, 'websocket', { body, requestId, sessionId, signal })) {
     for (const chunk of mapper.handleEvent(event)) {
-      if (chunk.type === 'block-end' && chunk.block.type === 'text') text += chunk.block.text
+      assembler.push(chunk)
       if (chunk.type === 'finish') assert.equal(chunk.reason.kind, 'stop', 'successful response required')
     }
   }
   assert.ok(mapper.completed)
-  return text
+  return assembler.message({ provider, model, replayState: assembler.replayState })
 }
 try {
-  const answer = await call()
-  messages.push({ role: 'assistant', content: [{ type: 'text', text: answer }] })
+  messages.push(await call())
   messages.push({ role: 'user', content: [{ type: 'text', text: 'What marker did I ask you to remember? Reply with the marker only.' }] })
-  const recalled = await call()
+  const recalled = (await call()).content.filter(block => block.type === 'text').map(block => block.text).join('')
   assert.ok(recalled.includes(marker), 'second response must recall first input marker')
   console.log(JSON.stringify({ requests: sent, remembered: true, uploadReduction: sent.length === 2 ? 1 - sent[1].bytes / sent[0].bytes : null }, null, 2))
   assert.equal(sent.length, 2, 'no fallback should be necessary on a supporting relay')

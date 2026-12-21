@@ -2,7 +2,7 @@ import type { LlmConfigurableProvider } from '@deepseek-ai/dsh-llm'
 import type { HostContext } from './context.ts'
 import { configuredTransport, resolveSettings, hasOverride, TARGET_PROVIDER } from './config.ts'
 import { eligibleProviderRoutes, type Route } from './providers.ts'
-import { record, type Fields, type PublicState, type Transport } from '../shared/contracts.ts'
+import { record, type PublicState, type Transport } from '../shared/contracts.ts'
 
 export function createRuntime(ctx: HostContext, config: unknown, state: Readonly<{ transport?: Transport; fast: boolean }>) {
   const routeProfile = (entry: LlmConfigurableProvider | undefined, namespaces = ctx.settings?.describe({ redactSecrets: true })) => {
@@ -16,14 +16,11 @@ export function createRuntime(ctx: HostContext, config: unknown, state: Readonly
     try {
       const registered = ctx.llm.listProviders()
       const namespaces = ctx.settings?.describe({ redactSecrets: true }) ?? []
-      const routes = typeof ctx.llm.listConfigurableProviders === 'function' ? eligibleProviderRoutes(
-        ctx.llm.listConfigurableProviders(),
-        registered,
-        (entry) => routeProfile(entry, namespaces),
-      ) : []
+      const entries = ctx.llm.listConfigurableProviders?.() ?? []
+      const routes = eligibleProviderRoutes(entries, registered, entry => routeProfile(entry, namespaces))
       // Preserve the legacy intercept for the built-in OpenAI route even in
       // compositions which do not expose a settings/configurable directory.
-      if (!routes.some((route) => route.provider === TARGET_PROVIDER) &&
+      if (!entries.some(entry => entry.provider === TARGET_PROVIDER) &&
           (registered.some((provider) => provider.id === TARGET_PROVIDER) || hasOverride(config))) {
         routes.unshift({ provider: TARGET_PROVIDER, entry: undefined })
       }
@@ -40,44 +37,20 @@ export function createRuntime(ctx: HostContext, config: unknown, state: Readonly
     try {
       const entry = route?.entry ?? ctx.llm.listConfigurableProviders?.().find((provider) => provider.provider === TARGET_PROVIDER)
       if (!entry) return {}
-      let profile: Fields = {}
-      try {
-        profile = routeProfile(entry)
-      } catch {
-        /* settings service unavailable: fall back to the catalog default */
-      }
+      const profile = route?.profile ?? routeProfile(entry)
       const baseURL = typeof profile.baseURL === 'string' ? profile.baseURL.trim() : ''
       const reference = typeof profile.apiKeyEnv === 'string' ? profile.apiKeyEnv.trim() : ''
       let apiKey = ''
       if (reference) {
-        // Bare `ctx.credentials` throws on the Cordis context proxy when the
-        // service is not in this plugin's inject list ("cannot get property
-        // without inject"); ctx.get is the supported inject-free accessor and
-        // matches how llm-pi-ai itself reaches the credentials service.
-        let credentials
-        try {
-          credentials = typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
-        } catch {
-          /* this composition mounts no credential plane */
-        }
-        try {
-          const resolved = credentials === undefined ? undefined : await credentials.resolve?.(reference)
-          if (typeof resolved?.value === 'string') apiKey = resolved.value.trim()
-        } catch {
-          /* an unresolvable reference surfaces as the inherited-mode error */
-        }
-        if (apiKey.length === 0) {
-          // Ambient fallback mirrors the adapter: the launch-environment
-          // snapshot (process / project .env / user .env layers), with raw
-          // process.env as the last resort for compositions without either.
-          let ambient
-          try {
-            const environment = typeof ctx.get === 'function' ? ctx.get('launchEnvironment') : undefined
-            ambient = environment?.get?.(reference)?.value
-          } catch {
-            /* optional service */
-          }
-          apiKey = (typeof ambient === 'string' ? ambient : process.env[reference] ?? '').trim()
+        // Match llm-pi-ai: a miss in the selected credential service is final.
+        const credentials = ctx.get?.('credentials')
+        if (credentials !== undefined) {
+          const hit = await credentials.resolve(reference)
+          if (typeof hit?.value === 'string') apiKey = hit.value.trim()
+        } else {
+          const environment = ctx.get?.('launchEnvironment')
+          const value = environment === undefined ? process.env[reference] : environment.get(reference)?.value
+          if (typeof value === 'string') apiKey = value.trim()
         }
       }
       return {
@@ -96,11 +69,11 @@ export function createRuntime(ctx: HostContext, config: unknown, state: Readonly
 
   /** Live settings plus the effective transport; the inherited endpoint and
    * credential resolve asynchronously through the DSH services. */
-  const runtime = async (route?: Route) => {
+  const runtime = async (route?: Route, toggles = runtimeSync()) => {
     const providerId = route?.provider ?? TARGET_PROVIDER
     const provider = hasOverride(config) ? {} : await inheritedProvider(route)
-    const settings = { ...resolveSettings(config, provider, providerId), fast: state.fast }
-    return { settings, transport: state.transport ?? settings.transport }
+    const settings = { ...resolveSettings(config, provider, providerId), fast: toggles.fast }
+    return { settings, transport: toggles.transport }
   }
 
   const publicState = async (): Promise<PublicState> => {
@@ -109,14 +82,14 @@ export function createRuntime(ctx: HostContext, config: unknown, state: Readonly
       const { settings } = await runtime(route)
       return {
         provider: route.provider,
-        endpoint: { baseURL: settings.baseURL, hasKey: settings.apiKey.length > 0 },
+        endpoint: { baseURL: settings.configurationError ? '' : settings.baseURL, hasKey: settings.apiKey.length > 0 },
       }
     }))
     const defaultRoute = providers.find((route) => route.provider === TARGET_PROVIDER) ?? providers[0]
     let endpoint = defaultRoute?.endpoint
     if (!endpoint) {
       const { settings } = await runtime()
-      endpoint = { baseURL: settings.baseURL, hasKey: settings.apiKey.length > 0 }
+      endpoint = { baseURL: settings.configurationError ? '' : settings.baseURL, hasKey: settings.apiKey.length > 0 }
     }
     const { transport } = runtimeSync()
     let providerAvailable = true
@@ -148,5 +121,5 @@ export function createRuntime(ctx: HostContext, config: unknown, state: Readonly
     }
   }
 
-  return { eligibleRoutes, routeProfile, runtimeSync, runtime, publicState }
+  return { eligibleRoutes, runtimeSync, runtime, publicState }
 }

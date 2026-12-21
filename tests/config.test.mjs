@@ -44,4 +44,12 @@ try {
   if (old === undefined) delete process.env.OPENAI_API_KEY
   else process.env.OPENAI_API_KEY = old
 }
+
+for (const apiKey of ['wrong key', 'header\nvalue', 'nonasciié']) {
+  const result = resolveSettings({ baseURL: provider.baseURL, apiKey })
+  assert.ok(result.configurationError)
+  assert.ok(!result.configurationError.includes(apiKey))
+}
+assert.equal(resolveSettings({}, { ...provider, baseURL: 'HTTPS://dsh.example/v1' }).wsUrl, 'wss://dsh.example/v1/responses')
+
 console.log('config.mjs: all assertions passed')

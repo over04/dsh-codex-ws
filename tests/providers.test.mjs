@@ -180,4 +180,26 @@ assert.equal(missingKeyChunks[0]?.reason?.failure?.code, 'INVALID_CONFIGURATION'
 assert.match(missingKeyChunks[0]?.reason?.failure?.message, /provider "beta"/)
 assert.doesNotMatch(missingKeyChunks[0]?.reason?.failure?.message, /openai-secret/, 'a third-party route never falls back to OpenAI credentials')
 
+// Provider selection and credential lookup use the exact DSH route even if an
+// ambient variable of the same name exists in the process environment.
+const previousAmbient = process.env.BETA_KEY
+process.env.BETA_KEY = 'unrelated-fake-test-key'
+try {
+  const original = globalThis.fetch
+  let sends = 0
+  globalThis.fetch = async () => { sends++; throw Error('unexpected dispatch') }
+  try {
+    const result = await Array.fromAsync(missingKeyListener({ provider: 'beta', model: 'custom', messages: [] }, () => 'native'))
+    assert.equal(result[0].reason.failure.code, 'INVALID_CONFIGURATION')
+    assert.equal(sends, 0)
+  } finally { globalThis.fetch = original }
+} finally {
+  if (previousAmbient === undefined) delete process.env.BETA_KEY
+  else process.env.BETA_KEY = previousAmbient
+}
+
+profiles.openai.headers = { 'x-route': 'configured-by-provider' }
+assert.equal(listener({ provider: 'openai', model: 'test', messages: [] }, () => 'native'), 'native')
+delete profiles.openai.headers
+
 console.log('providers.mjs: all assertions passed')

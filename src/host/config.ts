@@ -187,10 +187,12 @@ export function resolveSettings(config: unknown, provider: ProviderSettings = {}
     configurationError = override
       ? 'codex-ws: plugin overrides require both baseURL and an API key (apiKey, envFile or apiKeyEnv); DSH credentials are never mixed with overrides'
       : `codex-ws: DSH provider "${providerId}" endpoint or credential is unavailable — configure that channel in DSH settings (an API-key credential with baseURL), or supply a complete plugin override (baseURL and key together)`
+  } else if (!/^[\x21-\x7e]+$/.test(apiKey)) {
+    configurationError = 'codex-ws: invalid API key format'
   } else {
     try {
       const url = new URL(baseURL)
-      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('invalid endpoint')
+      if (!/^https?:\/\//i.test(baseURL) || url.username || url.password || /[?#\\\s]/.test(baseURL)) throw new Error('invalid endpoint')
     } catch {
       configurationError = 'codex-ws: baseURL must be an HTTP(S) URL without userinfo, query or fragment'
     }
@@ -204,8 +206,8 @@ export function resolveSettings(config: unknown, provider: ProviderSettings = {}
     baseURL,
     sseUrl: baseURL.endsWith('/responses') ? baseURL : `${baseURL}/responses`,
     wsUrl: (baseURL.endsWith('/responses') ? baseURL : `${baseURL}/responses`)
-      .replace(/^https:\/\//, 'wss://')
-      .replace(/^http:\/\//, 'ws://'),
+      .replace(/^https:\/\//i, 'wss://')
+      .replace(/^http:\/\//i, 'ws://'),
     apiKey,
     apiKeyEnv,
     transport: configuredTransport(config),
