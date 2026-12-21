@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-ws",
-  "version": "0.0.1",
+  "version": "0.0.1-dev.2",
   "description": "在 DSH 对话输入框切换 WS、SSE 和 Fast 模式。",
   "type": "module",
   "main": "./lib/index.js",
