@@ -1,4 +1,3 @@
-import { isGptModel } from '../shared/contracts.ts'
 import { readState, registerToggle, type ToggleProps, type ViewState } from './adapter.ts'
 
 window.__ModuleLoader__?.load({
@@ -55,7 +54,6 @@ window.__ModuleLoader__?.load({
       const [state, setState] = useState<ViewState | null>(null)
       const [pending, setPending] = useState(false)
       const [error, setError] = useState(false)
-      /** The session's live provider/model pair, null while unknown. */
       const provider = useSyncExternalStore(
         providerStore ? (onChange) => providerStore.subscribe(onChange) : subscribeNothing,
         providerStore ? () => providerStore.getSnapshot() : snapshotNothing,
@@ -120,14 +118,9 @@ window.__ModuleLoader__?.load({
       }, [state, pending])
 
       if (state === null) return null
-      // A blank session uses the default selection as a pair. Never combine a
-      // selected provider with a different provider's default model or endpoint.
-      const current = provider?.provider ?? state.defaultProvider ?? null
-      const model = provider?.provider ? provider.model : state.defaultModel
+      const current = provider ?? state.defaultProvider
       const route = state.providers.find((entry) => entry.provider === current)
-      if (!providerStore || !route || (current !== 'openai' && !isGptModel(model))) {
-        return null
-      }
+      if (!providerStore || !route) return null
 
       const mode = state.transport === 'sse' ? 'sse' : 'ws'
       const host = (() => {

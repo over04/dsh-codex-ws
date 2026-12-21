@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/index.js'
-import { eligibleProviderRoutes, eligibleRequest, isGptModel } from '../src/host/providers.ts'
+import { eligibleProviderRoutes } from '../src/host/providers.ts'
 
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-providers-'))
 
@@ -31,10 +31,6 @@ const registered = entries.map(({ provider }) => ({ id: provider }))
 const routes = eligibleProviderRoutes(entries, registered, (item) => profiles[item.provider])
 assert.deepEqual(routes.map(({ provider }) => provider), ['openai', 'alpha', 'beta', 'completions'])
 assert.equal(eligibleProviderRoutes(entries, registered.filter(({ id }) => id !== 'alpha'), (item) => profiles[item.provider]).some(({ provider }) => provider === 'alpha'), false)
-for (const model of ['gpt', 'gpt-6', 'GPT-5.4', 'gpt5', 'openai/gpt-6', 'bs-ai-3/gpt-6-astra']) assert.equal(isGptModel(model), true, model)
-for (const model of ['gpt.5', 'gpt_5', 'openai-gpt-6', 'deepseek-v4', 'namespace/chatgpt-6']) assert.equal(isGptModel(model), false, model)
-assert.equal(eligibleRequest(routes, { provider: 'alpha', model: 'glm-5.3' }), undefined)
-assert.equal(eligibleRequest(routes, { provider: 'openai', model: 'any-existing-model' })?.provider, 'openai')
 
 const credentials = {
   OPENAI_TEST_KEY: 'openai-secret',
@@ -96,8 +92,6 @@ assert.equal(stateResponse.defaultProvider, 'alpha')
 assert.equal(stateResponse.defaultModel, 'openai/gpt-6')
 assert.equal(stateResponse.endpoint.baseURL, 'https://openai.example/v1', 'legacy endpoint remains the OpenAI endpoint')
 assert.equal(JSON.stringify(stateResponse).includes('secret'), false, 'public state never serializes credentials')
-assert.equal(listener({ provider: 'alpha', model: 'glm-5.3', messages: [] }, () => 'native'), 'native')
-assert.equal(listener({ provider: 'completions', model: 'claude-sonnet', messages: [] }, () => 'native'), 'native')
 assert.equal(listener({ provider: 'anthropic', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
 assert.equal(listener({ provider: 'openai-codex', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
 assert.equal(listener({ provider: 'custom-auth', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
@@ -120,11 +114,11 @@ try {
       headers: { 'content-type': 'text/event-stream' },
     })
   }
-  for (const [provider, model] of [['alpha', 'openai/gpt-6'], ['beta', 'bs-ai-3/gpt-6-astra'], ['openai', 'gpt-5.4'], ['completions', 'gpt-6']]) {
+  for (const [provider, model] of [['alpha', 'glm-5.3'], ['beta', 'custom/team-model'], ['openai', 'gpt-5.4'], ['completions', 'claude-sonnet']]) {
     const chunks = []
     for await (const chunk of listener({ provider, model, messages: [], tools: [], sessionId: `${provider}-session` }, () => 'native')) chunks.push(chunk)
     assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason.kind === 'stop'))
-    assert.equal(requests.at(-1).body.service_tier, 'priority', 'Fast applies to eligible third-party GPT requests')
+    assert.equal(requests.at(-1).body.service_tier, 'priority', 'Fast applies to eligible requests regardless of model ID')
   }
 } finally {
   globalThis.fetch = originalFetch
@@ -136,11 +130,14 @@ assert.deepEqual(requests.map(({ url }) => url), [
   'https://completions.example/v1/responses',
 ])
 assert.deepEqual(requests.map(({ authorization }) => authorization), ['Bearer alpha-secret', 'Bearer beta-secret', 'Bearer openai-secret', 'Bearer completions-test-key'])
-assert.deepEqual(requests.map(({ body }) => body.model), ['openai/gpt-6', 'bs-ai-3/gpt-6-astra', 'gpt-5.4', 'gpt-6'])
+assert.deepEqual(requests.map(({ body }) => body.model), ['glm-5.3', 'custom/team-model', 'gpt-5.4', 'claude-sonnet'])
 assert.ok(resolvedRefs.includes('ALPHA_KEY') && resolvedRefs.includes('BETA_KEY') && resolvedRefs.includes('OPENAI_TEST_KEY'))
 
+await state('POST', { transport: 'websocket', fast: false })
+const wsStream = listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native')
+assert.equal(typeof wsStream[Symbol.asyncIterator], 'function', 'WS handles a non-GPT model on a compatible channel')
 await state('POST', { transport: 'sse', fast: false })
-assert.equal(listener({ provider: 'alpha', model: 'gpt-6', messages: [] }, () => 'native'), 'native', 'plain SSE leaves third-party GPT on the native adapter')
+assert.equal(listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native'), 'native', 'plain SSE keeps the native adapter')
 await state('POST', { transport: 'sse', fast: true })
 
 const overrideRequests = []

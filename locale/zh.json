@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "在对话输入框切换 GPT 请求的 WS、SSE 和 Fast 模式，沿用当前渠道的地址与密钥。"
+    "description": "在对话输入框切换 WS、SSE 和 Fast 模式，沿用当前渠道的地址与密钥。"
   }
 }

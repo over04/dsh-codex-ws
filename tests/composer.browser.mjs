@@ -18,12 +18,18 @@ execFileSync(process.execPath, [cli, 'plugin', '--profile', 'web', 'add', spec, 
 const patch = join(dir, 'demo.patch.yml')
 await writeFile(patch, `- id: agent-default-model
   config:
-    provider: openai
-    model: gpt-5.4
+    provider: demo-relay
+    model: custom-model
 - id: llm-pi-ai
   config:
     providers:
-      openai:
+      demo-relay:
+        api: openai-responses
+        models:
+          - id: custom-model
+            name: Custom Model
+            contextWindow: 8192
+            maxTokens: 1024
         apiKeyEnv: DEMO_PROVIDER_KEY
         baseURL: http://127.0.0.1:1/v1
 - id: session-telemetry-otel

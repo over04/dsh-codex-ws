@@ -14,11 +14,6 @@ export function isTransport(value: unknown): value is Transport {
   return TRANSPORTS.some(mode => mode === value)
 }
 
-export const GPT_MODEL = /(^|\/)gpt(?:-|\d|$)/i
-export function isGptModel(model: unknown) {
-  return typeof model === 'string' && GPT_MODEL.test(model)
-}
-
 export interface ToggleState {
   transport: Transport
   fast: boolean

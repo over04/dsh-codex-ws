@@ -45,7 +45,7 @@ const SCHEMA = {
     },
     15: {
       type: 'string',
-      meta: { default: '', description: 'GPT-6 文本冗长度（low / medium / high），留空使用接口默认。' },
+      meta: { default: '', description: '文本详细程度（low / medium / high），留空使用接口默认。' },
     },
     17: {
       type: 'number',

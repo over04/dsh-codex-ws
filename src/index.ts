@@ -1,7 +1,6 @@
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { HostContext } from './host/context.ts'
 import { TARGET_PROVIDER } from './host/config.ts'
-import { eligibleRequest } from './host/providers.ts'
 import { createRuntime } from './host/runtime.ts'
 import { createToggles, registerStateRoute } from './host/state.ts'
 import { interceptedStream } from './features/stream.ts'
@@ -29,14 +28,14 @@ export function apply(ctx: HostContext, config: unknown) {
   }
 
   /**
-   * Take the openai provider over the Codex-style transport while WS is on.
+   * Use the channel configuration for every model on an eligible route.
    * Registered without `prepend`, so core `llm/stream` listeners (session
    * checkpointing, …) stay outside this veto and keep running.
    */
   ctx.on('llm/stream', (options, next) => {
     const route = options?.provider === TARGET_PROVIDER
       ? { provider: TARGET_PROVIDER, entry: undefined }
-      : eligibleRequest(eligibleRoutes(), options)
+      : eligibleRoutes().find(candidate => candidate.provider === options?.provider)
     if (route === undefined) return next()
     const { transport, fast } = runtimeSync()
     if (transport === 'sse' && !fast) return next()

@@ -1,11 +1,6 @@
 import type { ReactElement } from 'react'
 import { isRecord, isTransport, record, type Endpoint, type PublicState } from '../shared/contracts.ts'
 
-interface Selection {
-  provider: string | null
-  model: string | null
-}
-
 interface Projection {
   subscribe(onChange: () => void): () => void
   getSnapshot(): unknown
@@ -46,17 +41,12 @@ declare global {
 
 const stringOrNull = (value: unknown) => typeof value === 'string' ? value : null
 
-/** React requires an identical snapshot until the selected pair changes. */
 function providerStoreOf(source: Projection) {
-  let last: Selection = { provider: null, model: null }
   return {
     subscribe: (onChange: () => void) => source.subscribe(onChange),
     getSnapshot() {
       const selection = record(record(source.getSnapshot()).next)
-      const provider = stringOrNull(selection.provider)
-      const model = stringOrNull(selection.model)
-      if (last.provider !== provider || last.model !== model) last = { provider, model }
-      return last
+      return stringOrNull(selection.provider)
     },
   }
 }
@@ -84,7 +74,7 @@ function isEndpoint(value: unknown): value is Endpoint {
   return isRecord(value) && typeof value.baseURL === 'string' && typeof value.hasKey === 'boolean'
 }
 
-type ViewState = Pick<PublicState, 'transport' | 'fast' | 'providers' | 'defaultProvider' | 'defaultModel'>
+type ViewState = Pick<PublicState, 'transport' | 'fast' | 'providers' | 'defaultProvider'>
 export type { ToggleProps, ViewState }
 
 /** Normalize both the current response and the original single-provider cache. */
@@ -103,6 +93,5 @@ export function readState(value: unknown): ViewState | null {
   return {
     transport: value.transport, fast: value.fast === true, providers,
     defaultProvider: stringOrNull(value.defaultProvider),
-    defaultModel: stringOrNull(value.defaultModel),
   }
 }

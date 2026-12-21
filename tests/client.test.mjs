@@ -6,7 +6,7 @@ let plugin, Component, registration, cursor = 0
 let values = [], effects = [], provider = 'openai', model = 'gpt-6-astra', fail = false
 let server = {
   transport: 'websocket', fast: false, providerAvailable: false,
-  defaultProvider: 'relay', defaultModel: 'gpt-6-astra',
+  defaultProvider: 'relay', defaultModel: 'custom-model',
   providers: [
     { provider: 'openai', endpoint: { baseURL: 'https://openai.example/v1', hasKey: true } },
     { provider: 'relay', endpoint: { baseURL: 'https://relay.example/v1', hasKey: true } },
@@ -70,21 +70,13 @@ await render().children[1].props.onClick()
 assert.equal(render().children[1].props['aria-pressed'], true, 'failed save preserves state')
 assert.equal(render().children[1].props['data-error'], 'true')
 provider = 'relay'
-assert.equal(render().children.length, 2, 'third-party GPT gets both buttons without an openai provider')
+assert.equal(render().children.length, 2, 'a supported third-party channel gets both buttons')
 assert.match(render().children[0].props.title, /relay\.example/)
 assert.doesNotMatch(render().children[0].props.title, /openai\.example/)
-const first = store.getSnapshot()
-assert.equal(store.getSnapshot(), first, 'unchanged selection retains snapshot identity')
-model = 'claude-sonnet-4'
-assert.notEqual(store.getSnapshot(), first, 'same-provider model switch updates snapshot')
-assert.equal(render(), null, 'non-GPT model on the same third-party provider hides buttons')
-for (const id of ['gpt-6-astra', 'openai/gpt-5.4', 'GPT-4o', 'gpt4']) {
+for (const id of ['o3', 'claude-sonnet-4', 'custom/team-model', 'openai/gpt-5.4', null]) {
   model = id
-  assert.equal(render().children.length, 2, `${id} shows both buttons`)
-}
-for (const id of ['my-gpt-helper', 'notgpt-5', 'claude-gpt', '', null]) {
-  model = id
-  assert.equal(render(), null, `${id} does not accidentally match GPT`)
+  assert.equal(store.getSnapshot(), 'relay')
+  assert.equal(render().children.length, 2, 'the channel alone controls visibility for ' + id)
 }
 provider = 'anthropic'
 model = 'gpt-6-astra'
@@ -93,10 +85,10 @@ provider = 'no-key'
 assert.match(render().children[0].props.title, /尚未解析到 API Key/)
 provider = null
 model = null
-assert.equal(render().children.length, 2, 'blank session uses default provider and model together')
+assert.equal(render().children.length, 2, 'blank session uses the default provider')
 assert.match(render().children[0].props.title, /relay\.example/)
-provider = 'relay'
-assert.equal(render(), null, 'known provider with unknown model does not borrow default model')
+provider = 'no-key'
+assert.match(render().children[0].props.title, /missing\.example/, 'selected provider wins even without a model')
 cursor = 0
 assert.equal(Component({}), null, 'missing projection binding stays hidden')
 let notifications = 0

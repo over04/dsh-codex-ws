@@ -6,9 +6,8 @@
  * Both Completions and Responses profiles may opt into the Responses transport;
  * the endpoint must support Responses when WS or Fast is enabled.
  */
-import type { LlmConfigurableProvider, GenerateOptions } from '@deepseek-ai/dsh-llm'
-import { isGptModel, isRecord, record } from '../shared/contracts.ts'
-export { GPT_MODEL, isGptModel } from '../shared/contracts.ts'
+import type { LlmConfigurableProvider } from '@deepseek-ai/dsh-llm'
+import { isRecord, record } from '../shared/contracts.ts'
 
 export interface Route {
   provider: string
@@ -47,12 +46,4 @@ export function eligibleProviderRoutes(
     if (!supportedRoute(entry, profile, registered.has(entry.provider))) return []
     return [{ provider: entry.provider, entry }]
   })
-}
-
-/** OpenAI remains unrestricted; other supported routes intercept only GPT ids. */
-export function eligibleRequest(routes: Route[], options: Pick<GenerateOptions, 'provider' | 'model'>) {
-  const route = (Array.isArray(routes) ? routes : []).find((candidate) => candidate.provider === options?.provider)
-  if (route === undefined) return undefined
-  if (route.provider !== 'openai' && !isGptModel(options?.model)) return undefined
-  return route
 }
