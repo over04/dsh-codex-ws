@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { AssistantStreamAccumulator, BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { buildCreateBody, promptCacheKey, ResponseStreamMapper } from '../src/features/responses.ts'
+import { checkpointBlock } from '../src/features/checkpoint.ts'
 import { commitContinuation, continuationBody } from '../src/features/continuation.ts'
 import { usageOf } from '../src/features/failure.ts'
 
@@ -30,6 +31,16 @@ function assemble(...events) {
   const { finish, replayState, usage } = assembler
   return { chunks, blocks: assembler.blocks(), finish, replayState, usage, assembler }
 }
+
+test('remote checkpoints show only retained user text and replay even without text', () => {
+  const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
+  const kept = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'task' }] }
+  assert.equal(checkpointBlock(route, [kept, checkpoint]).text, 'task')
+  const block = checkpointBlock(route, [checkpoint])
+  assert.equal(block.text, '')
+  const saved = { role: 'user', source: { kind: 'compact-checkpoint' }, content: [block] }
+  assert.deepEqual(request([saved]).input, [checkpoint])
+})
 
 test('refusal, partial and terminal-only content assemble identically without duplicate blocks', () => {
   const m = message('m', text('hello'), refusal('declined'))

@@ -4,7 +4,7 @@ import type { Settings } from '../host/config.ts'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { checkpointBlock, isCompaction, retainedUsers } from './checkpoint.ts'
 import { providerFailure, safeMessage, usageOf } from './failure.ts'
-import { buildCreateBody, projectOptions, type Projection } from './responses.ts'
+import { buildCreateBody, projectOptions, promptCacheKey, type Projection } from './responses.ts'
 import { requestHeaders, runTransport, TransportError } from './transport.ts'
 import { eventError, terminalType, type CreateBody } from './wire.ts'
 
@@ -25,13 +25,17 @@ function unsupportedTrigger(code: unknown, message: string, status?: number) {
 
 async function v2(settings: Settings, options: GenerateOptions, body: CreateBody, requestId: string): Promise<WindowResult | undefined> {
   const { provider, sessionId, signal } = options
+  // Only this V2 request borrows the chat identity. Native summaries also use
+  // purpose=compaction; keep their key and the standalone fallback untouched.
+  const cacheKey = body.prompt_cache_key ? promptCacheKey(sessionId) : undefined
   const done: Fields[] = []
   let completed: Fields | undefined
   let outputStarted = false
   try {
     for await (const event of runTransport(settings, settings.transport, {
-      provider, sessionId, purpose: 'compaction', signal, requestId,
-      body: { ...body, input: [...body.input, { type: 'compaction_trigger' }] },
+      provider, sessionId, signal, requestId,
+      purpose: cacheKey ? undefined : 'codex-compact-v2',
+      body: { ...body, prompt_cache_key: cacheKey, input: [...body.input, { type: 'compaction_trigger' }] },
     })) {
       if (event.type.startsWith('response.output')) outputStarted = true
       if (event.type === 'response.output_item.done' && isRecord(event.item)) done.push(event.item)

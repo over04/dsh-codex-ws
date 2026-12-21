@@ -13,16 +13,17 @@ const { deriveEventMessage } = await load('@deepseek-ai/dsh-session')
 const ctx = new Context()
 ctx.logger.exporter({ export({ type, args }) { if (type === 'error') console.error(...args) } })
 const config = { provider: 'relay', model: 'demo' }
+const providers = ['relay', 'other-relay']
 const route = { api: 'openai-responses' }
 let handler, native = 0, pruned = 0
 ctx.provide('webServer', { register(entry) { handler = entry.handler; return () => {} } })
-ctx.provide('settings', { describe: () => [{ ns: 'relay', value: route }] })
+ctx.provide('settings', { describe: () => providers.map(ns => ({ ns, value: route })) })
 ctx.provide('connection', {})
 ctx.provide('sessions', { flush() {} })
 ctx.provide('sessionProjections', { register: async () => ({}) })
 ctx.provide('llm', {
-  listProviders: () => [{ id: 'relay' }],
-  listConfigurableProviders: () => [{ provider: 'relay', settingsNs: 'relay', settingsPath: [] }],
+  listProviders: () => providers.map(id => ({ id })),
+  listConfigurableProviders: () => providers.map(provider => ({ provider, settingsNs: provider, settingsPath: [] })),
   resolveModelInfo: async () => ({ context: { contextWindow: 128000 } }),
 })
 ctx.provide('tokenMeter', {
@@ -123,7 +124,8 @@ async function enable(remoteCompact) {
     if (name === 'end') fn()
   } }, res)
   assert.equal(res.statusCode, 200, JSON.stringify(res.body))
-  assert.equal(res.body.providers[0].remoteCompact, remoteCompact)
+  assert.equal(res.body.providers.find(p => p.provider === 'relay').remoteCompact, remoteCompact)
+  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, false)
 }
 function watchProgress(sessionId, compaction) {
   const data = []
@@ -136,7 +138,7 @@ const requests = []
 const replies = []
 const fetch = globalThis.fetch
 globalThis.fetch = async (url, init) => {
-  requests.push({ url, body: JSON.parse(init.body) })
+  requests.push({ url, body: JSON.parse(init.body), session: init.headers['session-id'], thread: init.headers['thread-id'] })
   assert.equal(init.headers.authorization, 'Bearer offline-only')
   const response = replies.shift()
   assert.ok(response, 'unexpected request')
@@ -156,6 +158,8 @@ try {
   assert.deepEqual(progress, ['false', 'true', 'false'])
   assert.deepEqual(other, ['false'])
   assert.deepEqual(requests[0].body.input.at(-1), { type: 'compaction_trigger' })
+  assert.equal(requests[0].body.prompt_cache_key, 'thread')
+  assert.deepEqual([requests[0].session, requests[0].thread], ['thread', 'thread'])
   const { session } = manual
   const messages = JSON.parse(JSON.stringify(session.surface.nodes.map(i => deriveEventMessage(session.eventAt(i)))))
   await enable(false)
@@ -181,6 +185,14 @@ try {
   await assert.rejects(engine.compactIfNeeded(overflow, 'context-overflow', signal), /加密检查点/)
   assert.deepEqual(overflow.session.surface.nodes, [0, 1, 2, 3])
   assert.deepEqual([native, pruned, requests.length], [1, 1, 5])
+  // The same preset still delegates both services for unselected and unrelated providers.
+  for (const provider of ['other-relay', 'native-only']) {
+    const untouched = owner()
+    untouched.session.requestHeader = () => ({ config: { ...config, provider } })
+    await engine.summarize({}, untouched)
+    pruner.pruneSession(untouched.session)
+  }
+  assert.deepEqual([native, pruned, requests.length], [3, 3, 5])
 } finally {
   globalThis.fetch = fetch
   await plugin.dispose()

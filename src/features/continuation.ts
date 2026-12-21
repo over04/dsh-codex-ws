@@ -52,6 +52,7 @@ export function projectCompletedOutput(response: unknown) {
 
 export function commitContinuation(body: CreateBody, response: unknown, sessionId?: string) {
   if (!sessionId || !isRecord(response) || typeof response.id !== 'string' || !response.id.trim() || !Array.isArray(body.input)) return null
+  if (body.input.at(-1)?.type === 'compaction_trigger') return null
   const output = projectCompletedOutput(response)
   if (output === null || output.length === 0) return null
   return { sessionId, responseId: response.id, fingerprint: configFingerprint(body),
@@ -59,7 +60,10 @@ export function commitContinuation(body: CreateBody, response: unknown, sessionI
 }
 
 export function continuationBody(body: CreateBody, state: ReturnType<typeof commitContinuation>, sessionId?: string): CreateBody {
+  // V2 may borrow the idle socket, never its response chain. The selected
+  // compaction range must reach the server in full, even on an exact prefix match.
   if (!sessionId || state?.sessionId !== sessionId || !Array.isArray(body.input) ||
+      body.input.at(-1)?.type === 'compaction_trigger' ||
       body.input.length <= state.prefix.length || configFingerprint(body) !== state.fingerprint) return body
   if (!state.prefix.every((item, i) => fingerprint(body.input[i]) === item)) return body
   // A new checkpoint starts a window even if the retained prefix happens to match.

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test, afterEach } from 'node:test'
 import { closeIdleSockets, runTransport, sseEvents } from '../src/features/transport.ts'
+import { remoteSummary } from '../src/features/compact.ts'
+import { buildCreateBody, promptCacheKey } from '../src/features/responses.ts'
 import { interceptedStream } from '../src/features/stream.ts'
 import { resolveSettings } from '../src/host/config.ts'
 
@@ -67,6 +69,72 @@ test('branch selection, provider and purpose isolation, and WS-only fields', asy
   await run({ ...next, purpose: 'compaction' })
   assert.equal(sent[4].body.previous_response_id, undefined)
   assert.equal(connections.length, 4)
+})
+
+const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
+const compacted = { type: 'response.completed', response: { id: 'compact', output: [checkpoint] } }
+
+test('remote V2 borrows the conversation socket but sends the full prefix and starts a new window', async () => {
+  const config = { ...settings, fast: 'fast', transport: 'websocket' }
+  const chat = { ...options, sessionId: 'thread/one', reasoningEffort: 'xhigh', tools: [{ name: 'lookup' }] }
+  const generate = messages => Array.fromAsync(interceptedStream({ ...chat, messages }, async () => ({ settings: config, transport: config.transport }), {}))
+  const assistant = text => ({ role: 'assistant', content: [{ type: 'text', text }] })
+  install(deliver(snapshot('before', 'ok')), deliver(compacted), deliver(snapshot('after', 'done')), deliver(snapshot('last', 'end')))
+  await generate(chat.messages)
+  const history = [...chat.messages, assistant('ok')]
+  const { summary } = await remoteSummary(config, { ...chat, messages: history, purpose: 'compaction' }, {})
+  const window = [{ role: 'user', source: { kind: 'compact-checkpoint' }, content: summary }, ...chat.messages]
+  await generate(window)
+  await generate([...window, assistant('done'), ...chat.messages])
+  assert.equal(connections.length, 1)
+  const [before, compact, after, last] = sent.map(x => x.body)
+  const key = promptCacheKey(chat.sessionId)
+  assert.equal(connections[0].headers['session-id'], key)
+  assert.equal(connections[0].headers['thread-id'], key)
+  assert.equal(compact.prompt_cache_key, key)
+  assert.deepEqual(compact, { ...before, input: [...before.input, ...snapshot('before', 'ok').response.output, { type: 'compaction_trigger' }] })
+  assert.equal(after.previous_response_id, undefined)
+  assert.deepEqual(after.input, [...summary[0].codexWs.output, ...before.input])
+  assert.equal(last.previous_response_id, 'after')
+  assert.deepEqual(last.input, before.input)
+})
+
+test('native compaction, other providers and opt-out sessions do not share the V2 lease', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const compact = { ...options, purpose: 'compaction' }
+  const native = buildCreateBody(config, compact, { transport: 'websocket' })
+  install(deliver(snapshot('native', 'text')), deliver(compacted), deliver(compacted), deliver(compacted), deliver(compacted))
+  await run({ ...native, sessionId: options.sessionId, provider: options.provider, purpose: compact.purpose })
+  await remoteSummary(config, compact, {})
+  await remoteSummary(config, { ...compact, provider: 'b' }, {})
+  await remoteSummary(config, { ...compact, sessionId: 'another' }, {})
+  await remoteSummary(config, compact, { profile: { cacheRetention: 'none' } })
+  assert.equal(connections.length, 5)
+  assert.equal(sent[0].body.prompt_cache_key, promptCacheKey(options.sessionId, 'compaction'))
+  assert.notEqual(sent[0].body.prompt_cache_key, sent[1].body.prompt_cache_key)
+  assert.equal(sent[1].socket.headers['session-id'], options.sessionId)
+  assert.equal(sent[1].socket.headers['thread-id'], options.sessionId)
+  assert.equal(sent[3].body.prompt_cache_key, 'another')
+  assert.equal(sent[4].body.prompt_cache_key, undefined)
+  assert.equal(sent[4].socket.headers['session-id'], undefined)
+  assert.equal(sent[4].socket.headers['thread-id'], undefined)
+})
+
+test('remote V2 uses a fresh connection with the same identity while chat is busy', async () => {
+  let busy
+  install(socket => { busy = socket }, deliver(compacted), deliver(snapshot('continued', 'ok')))
+  const chat = buildCreateBody(settings, options, { transport: 'websocket' })
+  const first = run({ ...req, ...chat })
+  await new Promise(setImmediate)
+  await remoteSummary(settings, { ...options, purpose: 'compaction' }, {})
+  assert.notEqual(sent[1].socket, busy)
+  assert.equal(sent[1].socket.headers['session-id'], busy.headers['session-id'])
+  busy.message(snapshot('original', 'answer'))
+  await first
+  const input = [...chat.body.input, ...snapshot('original', 'answer').response.output, ...chat.body.input]
+  await run({ ...req, body: { ...chat.body, input } })
+  assert.equal(sent[2].socket, busy)
+  assert.equal(sent[2].body.previous_response_id, 'original')
 })
 
 test('only explicit unaccepted expiry is replayed once on a fresh connection', async () => {

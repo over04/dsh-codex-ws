@@ -38,7 +38,7 @@ export function checkpointBlock(route: ReplayRoute, output: Fields[]) {
   const text = output.flatMap(item => item.type === 'message' && item.role === 'user' && Array.isArray(item.content)
     ? item.content.flatMap(part => typeof part?.text === 'string' ? [part.text] : []) : [])
   return {
-    type: 'text' as const, text: ['[Codex remote compaction]', ...text].join('\n'),
+    type: 'text' as const, text: text.join('\n'),
     codexWs: { version: 1, provider: route.provider, model: route.model, endpoint: endpoint(route), source: route.source, output },
   }
 }
