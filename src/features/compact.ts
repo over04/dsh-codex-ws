@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { Settings } from '../host/config.ts'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { checkpointBlock, isCompaction, retainedUsers } from './checkpoint.ts'
 import { providerFailure, safeMessage, usageOf } from './failure.ts'
+import { replayBlocks } from './replay.ts'
 import { buildCreateBody, projectOptions, promptCacheKey, type Projection } from './responses.ts'
 import { requestHeaders, runTransport, TransportError } from './transport.ts'
-import { eventError, terminalType, type CreateBody } from './wire.ts'
+import { eventError, nonempty, terminalType, type CreateBody } from './wire.ts'
 
 // DSH's compaction package supplies this augmentation in the host, not in this bundle.
 declare module '@deepseek-ai/dsh-llm/types' {
@@ -23,7 +24,20 @@ function unsupportedTrigger(code: unknown, message: string, status?: number) {
   return /compaction_trigger/i.test(reason) && /unsupported|not supported|invalid|unknown|unrecognized|not allowed|unexpected/i.test(reason)
 }
 
-async function v2(settings: Settings, options: GenerateOptions, body: CreateBody, requestId: string): Promise<WindowResult | undefined> {
+// This proof is local to the transport. Never send a saved response ID on
+// another socket or put the retained answer in the standalone summary range.
+function continuationTail(settings: Settings, { provider, model }: GenerateOptions, answer?: Message) {
+  if (answer?.role !== 'assistant' || settings.transport === 'sse') return
+  const route = { provider, model, baseURL: settings.baseURL, source: settings.source }
+  if (!replayBlocks(answer.source, route, answer.content).length) return
+  const response = record(record(answer.source.replayState).response)
+  const responseId = nonempty(response.responseId)
+  if (!responseId || response.stopReason !== 'stop') return
+  const { body } = buildCreateBody(settings, { provider, model, messages: [answer] }, { transport: settings.transport })
+  if (body.input.some(item => item.role === 'assistant')) return { responseId, items: body.input }
+}
+
+async function v2(settings: Settings, options: GenerateOptions, body: CreateBody, requestId: string, answer?: Message): Promise<WindowResult | undefined> {
   const { provider, sessionId, signal } = options
   // Only this V2 request borrows the chat identity. Native summaries also use
   // purpose=compaction; keep their key and the standalone fallback untouched.
@@ -35,6 +49,7 @@ async function v2(settings: Settings, options: GenerateOptions, body: CreateBody
     for await (const event of runTransport(settings, settings.transport, {
       provider, sessionId, signal, requestId,
       purpose: cacheKey ? undefined : 'codex-compact-v2',
+      compactionTail: cacheKey ? continuationTail(settings, options, answer) : undefined,
       body: { ...body, prompt_cache_key: cacheKey, input: [...body.input, { type: 'compaction_trigger' }] },
     })) {
       if (event.type.startsWith('response.output')) outputStarted = true
@@ -84,14 +99,14 @@ async function standalone(settings: Settings, body: CreateBody, instructions: st
   return { output: result.output, usage: result.usage }
 }
 
-export async function remoteSummary(settings: Settings, options: GenerateOptions, projection: Projection) {
+export async function remoteSummary(settings: Settings, options: GenerateOptions, projection: Projection, answer?: Message) {
   if (settings.configurationError) throw Error(settings.configurationError)
   const { provider, model } = options
   const projected = await projectOptions(options, projection)
   const { body, requestId } = buildCreateBody(settings, projected, { transport: settings.transport, profile: projection.profile })
   const signal = options.signal ?? new AbortController().signal
   signal.throwIfAborted()
-  let result = await v2(settings, options, body, requestId)
+  let result = await v2(settings, options, body, requestId, answer)
   if (!result) {
     signal.throwIfAborted()
     const head = projected.messages[0]

@@ -13,6 +13,7 @@ interface Request {
   sessionId?: string
   provider?: string
   purpose?: string
+  compactionTail?: { responseId: string; items: Fields[] }
   signal?: AbortSignal
   onTransport?: (transport: ActiveTransport) => void
 }
@@ -107,8 +108,19 @@ async function acquire(settings: Settings, request: Request, fresh: boolean) {
       if (entry.key !== key) continue
       available ??= entry
       // Two concurrent requests may finish in either order. Prefer the matching branch.
-      const incremental = continuationBody(body, entry.continuation, sessionId)
-      if (incremental.previous_response_id) { remove(entry); return { entry, body: incremental } }
+      const state = entry.continuation
+      const tail = request.compactionTail
+      let candidate = body
+      if (tail) {
+        // DSH keeps the last answer outside the manual span. Rejoin only the
+        // original, complete response; never send extra tail items as a delta.
+        const trigger = body.input.at(-1)
+        if (trigger?.type !== 'compaction_trigger' || !state || state.responseId !== tail.responseId ||
+            state.inputLength !== body.input.length - 1 || state.prefix.length !== state.inputLength + tail.items.length) continue
+        candidate = { ...body, input: [...body.input.slice(0, -1), ...tail.items, trigger] }
+      }
+      const incremental = continuationBody(candidate, state, sessionId)
+      if (incremental.previous_response_id) { remove(entry); return { entry, body: incremental, replay: candidate } }
     }
     if (available) { remove(available); return { entry: available, body } }
   }
@@ -252,10 +264,12 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
 export async function* websocketEvents(settings: Settings, request: Request) {
   checkAbort(request.signal)
   // Snapshot the full request; callers cannot mutate the baseline while the stream is running.
-  const full = structuredClone(request.body)
+  let full = structuredClone(request.body)
   for (const key of ['type', 'stream', 'background', 'previous_response_id']) delete full[key]
   for (const fresh of [false, true]) {
-    const { entry, body } = await acquire(settings, { ...request, body: full }, fresh)
+    const { entry, body, replay } = await acquire(settings, { ...request, body: full }, fresh)
+    // A missing previous_response_id must retry the exact same logical input.
+    if (replay) full = replay
     entry.continuation = null
     let keep = false, retry = false, emittedOutput = false, started = false
     const buffered: ResponseEvent[] = []

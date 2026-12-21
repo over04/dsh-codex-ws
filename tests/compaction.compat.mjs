@@ -12,7 +12,7 @@ const { Context } = await load('@deepseek-ai/cordis')
 const { deriveEventMessage } = await load('@deepseek-ai/dsh-session')
 const ctx = new Context()
 ctx.logger.exporter({ export({ type, args }) { if (type === 'error') console.error(...args) } })
-const config = { provider: 'relay', model: 'demo' }
+const config = { provider: 'relay', model: 'demo', maxTokens: 8192, temperature: 0.2 }
 const providers = ['relay', 'other-relay']
 const route = { api: 'openai-responses' }
 let handler, native = 0, pruned = 0
@@ -103,6 +103,7 @@ function owner(active = false) {
     id: 'thread', surface: { nodes: [0, 1, 2, 3], replaceGeneration: 0 },
     get seq() { return log.length },
     eventAt: seq => log[seq], requestHeader: () => ({ config }), deriveEventMessage,
+    deriveMessages() { return this.surface.nodes.map(seq => deriveEventMessage(log[seq])).filter(Boolean) },
     append(type, data, meta) {
       const event = { type, data, seq: log.length }
       log.push(event)
@@ -116,8 +117,8 @@ function owner(active = false) {
   if (active) session.append('turn/start', { turn: 1 })
   return { session, runMaintenance: fn => fn(new AbortController().signal) }
 }
-async function enable(remoteCompact) {
-  const data = JSON.stringify({ provider: 'relay', transport: 'sse', remoteCompact })
+async function enable(remoteCompact, transport = 'sse') {
+  const data = JSON.stringify({ provider: 'relay', transport, remoteCompact })
   const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
   await handler({ method: 'POST', on(name, fn) {
     if (name === 'data') fn(Buffer.from(data))
@@ -137,6 +138,7 @@ const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
 const requests = []
 const replies = []
 const fetch = globalThis.fetch
+const previousWS = globalThis.WebSocket
 globalThis.fetch = async (url, init) => {
   requests.push({ url, body: JSON.parse(init.body), session: init.headers['session-id'], thread: init.headers['thread-id'] })
   assert.equal(init.headers.authorization, 'Bearer offline-only')
@@ -159,6 +161,8 @@ try {
   assert.deepEqual(other, ['false'])
   assert.deepEqual(requests[0].body.input.at(-1), { type: 'compaction_trigger' })
   assert.equal(requests[0].body.prompt_cache_key, 'thread')
+  assert.equal(requests[0].body.max_output_tokens, config.maxTokens)
+  assert.equal(requests[0].body.temperature, config.temperature)
   assert.deepEqual([requests[0].session, requests[0].thread], ['thread', 'thread'])
   const { session } = manual
   const messages = JSON.parse(JSON.stringify(session.surface.nodes.map(i => deriveEventMessage(session.eventAt(i)))))
@@ -193,8 +197,38 @@ try {
     pruner.pruneSession(untouched.session)
   }
   assert.deepEqual([native, pruned, requests.length], [3, 3, 5])
+  // Real /compact excludes the final answer even with retainTokens=0. The WS
+  // continuation may use it as context, but the durable span must not grow.
+  await enable(true, 'websocket')
+  const frames = []
+  globalThis.WebSocket = class extends EventTarget {
+    readyState = 0
+    constructor() { super(); queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')) }) }
+    send(data) {
+      frames.push(JSON.parse(data))
+      const output = frames.length === 1 ? [{ type: 'message', role: 'assistant', phase: 'final_answer',
+        content: [{ type: 'output_text', text: 'kept answer' }] }] : [checkpoint]
+      const event = completed(output)
+      event.response.id = 'reply-' + frames.length
+      this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+    }
+    close() { this.readyState = 3; this.dispatchEvent(new Event('close')) }
+  }
+  const idle = owner()
+  const history = idle.session.deriveMessages().slice(0, -1)
+  const chat = await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, sessionId: 'thread', messages: history, signal },
+    () => assert.fail('native chat')))
+  const answer = text('assistant', 'kept answer')
+  answer.source = { kind: 'model', provider: config.provider, model: config.model, replayState: chat.at(-1).replayState }
+  Object.assign(idle.session.eventAt(3), { type: 'assistant/message', data: { message: answer } })
+  await engine.compactNow(idle, signal, 'manual-ws')
+  assert.equal(frames.length, 2)
+  assert.deepEqual(frames[1], { ...frames[0], input: [{ type: 'compaction_trigger' }], previous_response_id: 'reply-1' })
+  assert.equal(idle.session.deriveMessages().at(-1), answer)
+  assert.deepEqual(idle.session.deriveMessages()[1].content.find(b => b.codexWs).codexWs.output, [frames[0].input[1], checkpoint])
 } finally {
   globalThis.fetch = fetch
+  globalThis.WebSocket = previousWS
   await plugin.dispose()
 }
 assert.equal(engine.summarize, original)

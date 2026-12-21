@@ -56,14 +56,14 @@ export function commitContinuation(body: CreateBody, response: unknown, sessionI
   const output = projectCompletedOutput(response)
   if (output === null || output.length === 0) return null
   return { sessionId, responseId: response.id, fingerprint: configFingerprint(body),
-    prefix: [...body.input, ...output].map(fingerprint) }
+    inputLength: body.input.length, prefix: [...body.input, ...output].map(fingerprint) }
 }
 
 export function continuationBody(body: CreateBody, state: ReturnType<typeof commitContinuation>, sessionId?: string): CreateBody {
-  // V2 may borrow the idle socket, never its response chain. The selected
-  // compaction range must reach the server in full, even on an exact prefix match.
+  // V2 follows the same strict input + completed output check as chat. The
+  // trigger may consume a chat baseline but can never create one (see above).
   if (!sessionId || state?.sessionId !== sessionId || !Array.isArray(body.input) ||
-      body.input.at(-1)?.type === 'compaction_trigger' ||
+      (body.input.at(-1)?.type === 'compaction_trigger' && !body.prompt_cache_key) ||
       body.input.length <= state.prefix.length || configFingerprint(body) !== state.fingerprint) return body
   if (!state.prefix.every((item, i) => fingerprint(body.input[i]) === item)) return body
   // A new checkpoint starts a window even if the retained prefix happens to match.

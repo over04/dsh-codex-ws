@@ -10,8 +10,9 @@ import type { registerStateRoute } from './state.ts'
 interface Session {
   id: GenerateOptions['sessionId']
   seq: number
-  eventAt(seq: number): { type: string; data: { compactionId?: string; sourceCommandId?: string } } | undefined
-  requestHeader(): { config: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort'> } | undefined
+  eventAt(seq: number): { type: string; data: { compactionId?: string; sourceCommandId?: string; turn?: number | null } } | undefined
+  requestHeader(): { config: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'maxTokens' | 'temperature'> } | undefined
+  deriveMessages?(): readonly Message[]
 }
 interface SummaryInput { messages: readonly Message[]; tools?: readonly ToolSchema[] }
 interface Owner { session: Session; options: { provider?: string; model?: string } }
@@ -35,6 +36,16 @@ function decorate<T extends object, K extends keyof T>(target: T, key: K, method
 
 type Engine = CompactionServices['compaction']
 type Pruner = CompactionServices['toolResultPruner']
+
+// Manual /compact keeps at least one surface node. Only offer a single completed
+// assistant turn as a WS continuation candidate, never an arbitrary retained range.
+function retainedAnswer(session: Session, input: SummaryInput) {
+  const history = session.deriveMessages?.()
+  if (!history || history.length !== input.messages.length + 1 ||
+      !input.messages.every((message, index) => message === history[index])) return
+  const last = history.at(-1)
+  if (last?.role === 'assistant' && last.content.every(b => b.type === 'text' || b.type === 'reasoning')) return last
+}
 
 // Cordis may return a new caller proxy on each serviceFor() lookup.
 const original = Symbol.for('cordis.original')
@@ -117,6 +128,7 @@ export function registerCompaction(
       // are keyed by command ID, automatic rows by compaction ID.
       const start = session.eventAt(session.seq - 1)
       const id = start?.type === 'compaction/start' ? start.data.sourceCommandId ?? start.data.compactionId : undefined
+      const answer = start?.type === 'compaction/start' && start.data.turn === null ? retainedAnswer(session, input) : undefined
       const finish = session.id && id ? compacting(session.id, id) : undefined
       try {
         const { settings } = await whileActive(runtime(route, preferences(route.provider)), signal)
@@ -124,8 +136,9 @@ export function registerCompaction(
         const options: GenerateOptions = {
           provider: route.provider, model, sessionId: session.id, signal, purpose: 'compaction',
           messages: [...input.messages], tools: input.tools && [...input.tools], reasoningEffort: config?.reasoningEffort,
+          maxTokens: config?.maxTokens, temperature: config?.temperature,
         }
-        return await whileActive(remoteSummary(settings, options, projection(route, model, signal)), signal)
+        return await whileActive(remoteSummary(settings, options, projection(route, model, signal), answer), signal)
       } finally {
         finish?.()
       }

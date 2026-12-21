@@ -74,7 +74,7 @@ test('branch selection, provider and purpose isolation, and WS-only fields', asy
 const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
 const compacted = { type: 'response.completed', response: { id: 'compact', output: [checkpoint] } }
 
-test('remote V2 borrows the conversation socket but sends the full prefix and starts a new window', async () => {
+test('remote V2 continues the exact conversation prefix, then starts a new window', async () => {
   const config = { ...settings, fast: 'fast', transport: 'websocket' }
   const chat = { ...options, sessionId: 'thread/one', reasoningEffort: 'xhigh', tools: [{ name: 'lookup' }] }
   const generate = messages => Array.fromAsync(interceptedStream({ ...chat, messages }, async () => ({ settings: config, transport: config.transport }), {}))
@@ -92,11 +92,59 @@ test('remote V2 borrows the conversation socket but sends the full prefix and st
   assert.equal(connections[0].headers['session-id'], key)
   assert.equal(connections[0].headers['thread-id'], key)
   assert.equal(compact.prompt_cache_key, key)
-  assert.deepEqual(compact, { ...before, input: [...before.input, ...snapshot('before', 'ok').response.output, { type: 'compaction_trigger' }] })
+  assert.deepEqual(compact, { ...before, previous_response_id: 'before', input: [{ type: 'compaction_trigger' }] })
   assert.equal(after.previous_response_id, undefined)
   assert.deepEqual(after.input, [...summary[0].codexWs.output, ...before.input])
   assert.equal(last.previous_response_id, 'after')
   assert.deepEqual(last.input, before.input)
+})
+
+test('manual V2 verifies the retained answer, retries a lost ID in full and keeps the checkpoint clean', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const chat = { ...options, maxTokens: 128000, temperature: 0.2 }
+  const output = [
+    { type: 'reasoning', summary: [], encrypted_content: 'think' },
+    { ...snapshot('prior', 'answer').response.output[0], phase: 'final_answer' },
+  ]
+  install(deliver({ type: 'response.completed', response: { id: 'prior', output } }),
+    deliver({ type: 'error', error: { code: 'previous_response_not_found' } }), deliver(compacted))
+  const chunks = await Array.fromAsync(interceptedStream(chat, async () => ({ settings: config, transport: 'websocket' }), {}))
+  const answer = { role: 'assistant', source: { kind: 'model', provider: chat.provider, model: chat.model,
+    replayState: chunks.at(-1).replayState }, content: chunks.filter(c => c.type === 'block-end').map(c => c.block) }
+  const { summary } = await remoteSummary(config, { ...chat, purpose: 'compaction' }, {}, answer)
+  assert.equal(connections.length, 2)
+  const [before, delta, replay] = sent.map(x => x.body)
+  assert.deepEqual(delta, { ...before, previous_response_id: 'prior', input: [{ type: 'compaction_trigger' }] })
+  assert.deepEqual(replay, { ...before, input: [...before.input, ...output, { type: 'compaction_trigger' }] })
+  assert.deepEqual(summary[0].codexWs.output, [checkpoint], 'retained answer must not inflate user retention budget')
+})
+
+test('manual V2 falls back to just the selected range on any stale tail, branch or configuration', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  for (const changed of ['text', 'extra', 'id', 'endpoint', 'prefix', 'limit', 'temperature', 'missing', 'reload']) {
+    const chat = { ...options, sessionId: changed, maxTokens: 128000, temperature: 0.2 }
+    install(deliver(snapshot('prior', 'answer')), deliver(compacted))
+    const chunks = await Array.fromAsync(interceptedStream(chat, async () => ({ settings: config, transport: 'websocket' }), {}))
+    const replayState = chunks.at(-1).replayState
+    if (changed === 'id') replayState.response.responseId = 'other'
+    if (changed === 'endpoint') replayState.response.endpoint = 'other'
+    if (changed === 'reload') closeIdleSockets()
+    const answer = { role: 'assistant', source: { kind: 'model', provider: chat.provider, model: chat.model, replayState },
+      content: [{ type: 'text', text: changed === 'text' ? 'edited' : 'answer' }] }
+    if (changed === 'extra') {
+      answer.content.push({ type: 'text', text: 'extra' })
+      replayState.blocks.push({ type: 'text' })
+    }
+    const selected = { ...chat, purpose: 'compaction' }
+    if (changed === 'prefix') selected.messages = [{ role: 'user', content: [{ type: 'text', text: 'different' }] }]
+    if (changed === 'limit') selected.maxTokens = 8192
+    if (changed === 'temperature') selected.temperature = 0.5
+    await remoteSummary(config, selected, {}, changed === 'missing' ? undefined : answer)
+    const body = sent.at(-1).body
+    assert.equal(body.previous_response_id, undefined, changed)
+    assert.deepEqual(body.input, [...buildCreateBody(config, selected, { transport: 'websocket' }).body.input,
+      { type: 'compaction_trigger' }], changed)
+  }
 })
 
 test('native compaction, other providers and opt-out sessions do not share the V2 lease', async () => {

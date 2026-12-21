@@ -6,7 +6,7 @@
 - [渠道选择](../src/host/providers.ts)从 `llm/listConfigurableProviders` 和脱敏设置确定路由，仅接管明确配置 `openai-responses` 的 API Key 渠道。[配置](../src/host/config.ts)按请求读取，覆盖地址和密钥必须成对。密钥仅供宿主使用。默认 WS 优先。SSE 且禁用加速与远程压缩、没有远程检查点时交还原适配器。
 - [压缩接入](../src/host/compaction.ts)通过 `agentPresets.serviceFor()` 获取 Web 预设隔离组中的服务，同一实例只接管一次，最后一个 Agent 离开或卸载时复原。宿主直接提供服务时仍用 `ctx.inject()`。开关独立于会话保存。[远程请求](../src/features/compact.ts)优先 Codex V2，仅明确拒绝触发项时使用独立压缩接口。[检查点](../src/features/checkpoint.ts)随 DSH 摘要块保存，按来源匹配后重放。
 - [请求](../src/features/responses.ts)处理文件、图片、工具与推理档位。[事件映射](../src/features/mapper.ts)输出 DSH 的内容块、用量和唯一终态。[回放](../src/features/replay.ts)只从匹配的来源恢复推理密文与消息阶段。图片依赖宿主附件服务。模型仅支持文本时使用占位内容。
-- [传输](../src/features/transport.ts)仅在建连失败时允许 auto 回退。连接按渠道、端点、凭据、会话标识与用途隔离。仅插件接管的 Codex V2 压缩在启用提示缓存且有会话标识时复用主对话的缓存键和空闲连接，始终完整发送待压缩区间，不读取或写入[增量续接](../src/features/continuation.ts)基线。DSH 原生压缩及其他辅助请求仍按用途隔离。
+- [传输](../src/features/transport.ts)仅在建连失败时允许 auto 回退。连接按渠道、端点、凭据、会话标识与用途隔离。启用提示缓存且有会话标识时，插件的 Codex V2 压缩复用对话缓存键和空闲连接，沿用请求头中的推理档、温度及输出上限。仅当上次输入和输出逐项一致、配置相同时，使用[增量续接](../src/features/continuation.ts)发送新增项和触发项。手动压缩若只保留最后一条回答，还须核对回答来源、同连接响应 ID 和内容；不扩大 DSH 的替换区间。没有匹配基线时全量发选区，响应 ID 明确失效且无输出时按原逻辑输入全量重试一次。压缩响应不建立对话基线，DSH 原生压缩及其他辅助请求仍按用途隔离。
 - [Web 适配](../src/client/adapter.ts)通过 `settings.models.provider-card` 在编辑提供商时显示选项。[状态路由](../src/host/state.ts)按提供商 ID 持久化选择。两个目标版本的插槽都没有编辑标志，[界面](../src/client/index.ts)通过同一行的编辑器和协议选项控制可见性。
 - 会话在 `conversation.input.right` 读取 `modelDirectories` 的当前选择。WS 优先模式通过[状态流](../src/host/status.ts)显示实际传输方式，忽略标题等辅助请求。
 

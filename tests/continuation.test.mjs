@@ -10,7 +10,16 @@ const completed = (id = 'r1', out = output) => ({ type: 'response.completed', re
 const state = commitContinuation(base, completed().response, 's1')
 assert.equal(continuationBody(next, state, 's1').previous_response_id, 'r1')
 const trigger = { ...base, input: [...base.input, ...output, { type: 'compaction_trigger' }] }
-assert.equal(continuationBody(trigger, state, 's1'), trigger, 'V2 needs the selected history, not just the trigger')
+assert.equal(continuationBody(trigger, state, 's1'), trigger, 'cache opt-out stays isolated')
+const keyed = { ...base, prompt_cache_key: 's1' }
+const keyedState = commitContinuation(keyed, completed().response, 's1')
+const compactTrigger = trigger.input.at(-1)
+const v2 = { ...trigger, prompt_cache_key: 's1' }
+assert.deepEqual(continuationBody(v2, keyedState, 's1'), { ...keyed, input: [compactTrigger], previous_response_id: 'r1' })
+for (const input of [[...base.input, compactTrigger], [user('edited'), ...output, compactTrigger],
+  [...base.input, ...output, { type: 'compaction', encrypted_content: 'new' }, compactTrigger]]) {
+  assert.equal(continuationBody({ ...v2, input }, keyedState, 's1').previous_response_id, undefined)
+}
 assert.equal(commitContinuation(trigger, completed().response, 's1'), null, 'even a malformed text-only V2 reply cannot seed chat')
 const compacted = { ...base, input: [...base.input, ...output, { type: 'compaction', encrypted_content: 'opaque' }] }
 assert.equal(continuationBody(compacted, state, 's1'), compacted, 'a new checkpoint starts a fresh window')
@@ -31,6 +40,9 @@ assert.equal(continuationBody({...next,input:[...base.input,...output]},state,'s
 assert.equal(continuationBody({...next,input:[user('hi'),{...output[0],content:[{type:'output_text',text:'edited'}]},user('again')]},state,'s1').previous_response_id,undefined)
 const call = { type: 'function_call', call_id: 'c1', name: 'tool', arguments: '{"x":1}' }
 const cs = commitContinuation(base, completed('r2', [call]).response, 's1')
+const toolState = commitContinuation(keyed, completed('tool', [call]).response, 's1')
+const toolDelta = [{ type: 'function_call_output', call_id: 'c1', output: 'yes' }, compactTrigger]
+assert.deepEqual(continuationBody({ ...keyed, input: [...base.input, call, ...toolDelta] }, toolState, 's1').input, toolDelta)
 assert.equal(continuationBody({ ...base, input: [...base.input, call, {type:'function_call_output',call_id:'c1',output:'yes'}] }, cs, 's1').previous_response_id, 'r2')
 
 let scripts = [], sockets = []
