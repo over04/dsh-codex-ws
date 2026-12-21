@@ -6,11 +6,12 @@ import { apply, inject } from '../lib/index.js'
 
 assert.ok(process.env.DSH_CLI && process.env.DSH_HOME, 'Use dsh-plugin-tools compat exec')
 const host = createRequire(process.env.DSH_CLI)
-const load = name => import(pathToFileURL(host.resolve(name)))
+const hostModule = name => pathToFileURL(host.resolve(name)).href
+const load = name => import(hostModule(name))
 const { Context } = await load('@deepseek-ai/cordis')
-const { default: Basic } = await load('@deepseek-ai/dsh-compaction-basic')
 const { deriveEventMessage } = await load('@deepseek-ai/dsh-session')
 const ctx = new Context()
+ctx.logger.exporter({ export({ type, args }) { if (type === 'error') console.error(...args) } })
 const config = { provider: 'relay', model: 'demo' }
 const route = { api: 'openai-responses' }
 let handler, native = 0, pruned = 0
@@ -19,7 +20,6 @@ ctx.provide('settings', { describe: () => [{ ns: 'relay', value: route }] })
 ctx.provide('connection', {})
 ctx.provide('sessions', { flush() {} })
 ctx.provide('sessionProjections', { register: async () => ({}) })
-ctx.provide('toolResultPruner', { pruneSession() { pruned++ } })
 ctx.provide('llm', {
   listProviders: () => [{ id: 'relay' }],
   listConfigurableProviders: () => [{ provider: 'relay', settingsNs: 'relay', settingsPath: [] }],
@@ -32,12 +32,64 @@ ctx.provide('tokenMeter', {
     nodes: session.surface.nodes.map(seq => ({ seq, tokens: 30000, heuristicTokens: 30000 })),
   }),
 })
-const engine = new Basic(ctx, { auto: false, retainTokens: 1 })
+
+// DSH Web isolates these services inside a preset, even from agent.ctx.get().
+const { default: Loader } = await load('@deepseek-ai/cordis-plugin-loader')
+const { default: Group } = await load('@deepseek-ai/cordis-plugin-group')
+const { AgentPresetRegistry } = await load('@deepseek-ai/dsh-agent-preset-registry')
+const { createScope, scopeTarget } = await load('@deepseek-ai/dsh-scope')
+const loader = new Loader(ctx)
+loader.builtins.group = Group
+const live = new Map()
+ctx.provide('agents', { list: () => [...live.values()], get: id => live.get(id) })
+const presets = new AgentPresetRegistry(ctx, {})
+const unregister = await presets.register({ id: 'standard', plugins: [{
+  id: 'compaction', name: 'cordis:group', group: true, isolate: { compaction: true, toolResultPruner: true },
+  config: [
+    { id: 'compaction-basic', name: hostModule('@deepseek-ai/dsh-compaction-basic'), config: { auto: false, retainTokens: 1 } },
+    { id: 'tool-result-pruner', name: hostModule('@deepseek-ai/dsh-compaction-tool-result-pruner') },
+  ],
+}] })
+const empty = await presets.register({ id: 'empty', plugins: [] })
+async function createAgent(id) {
+  const key = {}
+  const scope = createScope(ctx, key)
+  await presets.mount(scope.ctx, 'standard')
+  const agent = { id, ctx: scope.ctx }
+  live.set(id, agent)
+  const carrier = scopeTarget({}, key)
+  await ctx.serial(carrier, 'agent/created', { agent })
+  return { agent, async close() {
+    live.delete(id)
+    await ctx.serial(carrier, 'agent/disposed', { agent })
+    await scope.dispose()
+  } }
+}
+const first = await createAgent('existing')
+const engine = presets.serviceFor(first.agent, 'compaction')
+const pruner = presets.serviceFor(first.agent, 'toolResultPruner')
+assert.equal(ctx.get('compaction'), undefined)
+assert.equal(first.agent.ctx.get('compaction'), undefined)
 const original = engine.summarize = async () => { native++ }
+const originalPrune = pruner.pruneSession = () => { pruned++ }
 const plugin = ctx.plugin({ inject, apply: scope => apply(scope, {
   apiKey: 'offline-only', baseURL: 'https://test.invalid/v1/responses',
 }) })
 await plugin
+assert.notEqual(engine.summarize, original, 'existing Agent attached at plugin activation')
+const attached = engine.summarize
+const second = await createAgent('thread')
+assert.equal(engine.summarize, attached, 'shared preset is wrapped only once')
+await first.close()
+assert.equal(engine.summarize, attached)
+await presets.recompose(second.agent.ctx, 'empty')
+ctx.emit('agent-preset/selected', 'thread', 'empty')
+assert.equal(engine.summarize, original)
+assert.equal(pruner.pruneSession, originalPrune)
+await presets.recompose(second.agent.ctx, 'standard')
+ctx.emit('agent-preset/selected', 'thread', 'standard')
+assert.notEqual(engine.summarize, original)
+
 const text = (role, text) => ({ role, content: [{ type: 'text', text }] })
 function owner(active = false) {
   const log = [
@@ -96,10 +148,11 @@ const signal = AbortSignal.timeout(8000)
 try {
   await enable(true)
   const manual = owner()
+  assert.deepEqual(pruner.pruneSession(manual.session), { pruned: [], charsRemoved: 0 })
   const progress = await watchProgress('thread', 'command-1')
   const other = await watchProgress('other', 'command-1')
   replies.push(stream({ type: 'response.output_item.done', item: checkpoint }, completed([])))
-  await ctx.compaction.compactNow(manual, signal, 'command-1')
+  await engine.compactNow(manual, signal, 'command-1')
   assert.deepEqual(progress, ['false', 'true', 'false'])
   assert.deepEqual(other, ['false'])
   assert.deepEqual(requests[0].body.input.at(-1), { type: 'compaction_trigger' })
@@ -112,7 +165,7 @@ try {
   assert.equal(chunks.at(-1).reason.kind, 'stop')
   assert.deepEqual(requests[1].body.input.map(i => i.type === 'compaction' ? i : i.content[0].text), ['rules', 'task', checkpoint, 'tail'])
   await engine.summarize({}, manual)
-  ctx.toolResultPruner.pruneSession(session)
+  pruner.pruneSession(session)
   assert.deepEqual([native, pruned], [1, 1])
   await enable(true)
   const pressure = owner(true)
@@ -133,4 +186,8 @@ try {
   await plugin.dispose()
 }
 assert.equal(engine.summarize, original)
-console.log('DSH manual, replay, pressure, overflow failure, native routing and disposal passed')
+assert.equal(pruner.pruneSession, originalPrune)
+await second.close()
+await unregister()
+await empty()
+console.log('DSH isolated presets, lifecycle, manual, replay, pressure, overflow and native routing passed')

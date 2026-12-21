@@ -86,7 +86,6 @@ export const STATE_ROUTE = 'codex-ws/state'
 
 async function request(init?: RequestInit) {
   const response = await fetch(STATE_ROUTE, init)
-  if (response.status === 409) throw Error('COMPACTION_UNAVAILABLE')
   if (!response.ok) throw Error('Provider settings unavailable')
   const value: unknown = await response.json()
   if (!isRecord(value) || !Array.isArray(value.providers) || !value.providers.every(isProviderState)) {

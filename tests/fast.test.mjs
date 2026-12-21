@@ -42,8 +42,9 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
   assert.deepEqual((await app.request()).providers[0], { provider, transport: 'auto', fast: 'disabled', remoteCompact: false })
   await app.request({ provider, fast: 'ultrafast' })
   await app.request({ provider, transport: 'sse' })
+  assert.equal((await app.request({ provider, remoteCompact: true })).status, 200)
   const desired = [
-    { provider, transport: 'sse', fast: 'ultrafast', remoteCompact: false },
+    { provider, transport: 'sse', fast: 'ultrafast', remoteCompact: true },
     { provider: 'relay', transport: 'auto', fast: 'disabled', remoteCompact: false },
   ]
   for (const body of [{}, null, [], { fast: true }, { transport: 'auto' }, { provider }, { provider, fast: true },
@@ -79,7 +80,9 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
     ])
   } finally { globalThis.fetch = originalFetch }
   await app.request({ provider, fast: 'disabled' })
-  assert.equal(app.stream(), 'next', 'SSE without acceleration uses the native adapter')
+  assert.equal(typeof app.stream()[Symbol.asyncIterator], 'function', 'SSE handles remote compaction without fast mode')
+  await app.request({ provider, remoteCompact: false })
+  assert.equal(app.stream(), 'next', 'SSE with both options off uses the native adapter')
   assert.equal(typeof app.stream('relay')[Symbol.asyncIterator], 'function')
   assert.equal((await setup().request()).providers[0].fast, 'disabled')
 })

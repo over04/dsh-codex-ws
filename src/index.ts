@@ -15,7 +15,7 @@ export { Config } from './host/config.ts'
 
 export function apply(ctx: HostContext, config: unknown) {
   const { eligibleRoutes, runtime } = createRuntime(ctx, config)
-  const state = registerStateRoute(ctx, config, eligibleRoutes, () => canCompact())
+  const state = registerStateRoute(ctx, config, eligibleRoutes)
   const { routes, preferences, observe } = state
   const lifetime = new AbortController()
   ctx.effect(() => () => {
@@ -45,7 +45,7 @@ export function apply(ctx: HostContext, config: unknown) {
       return store.readImageRequest(ref, ctx.llm.imageRequestTarget(provider, model, ref), signal)
     },
   })
-  const canCompact = registerCompaction(ctx, state, runtime, projection, lifetime.signal)
+  registerCompaction(ctx, state, runtime, projection, lifetime.signal)
 
   /**
    * Use the channel configuration for every model on an eligible route.

@@ -4,7 +4,7 @@
 
 - [宿主](../src/index.ts)保留 Cordis 的 `codex-ws` 标识、`/codex-ws/state` 路由和 `$DSH_HOME/codex-ws/state.json`。包名和 Web 模块名都是 `dsh-codex-ws`。
 - [渠道选择](../src/host/providers.ts)从 `llm/listConfigurableProviders` 和脱敏设置确定路由，仅接管明确配置 `openai-responses` 的 API Key 渠道。[配置](../src/host/config.ts)按请求读取，覆盖地址和密钥必须成对。密钥仅供宿主使用。默认 WS 优先。SSE 且禁用加速与远程压缩、没有远程检查点时交还原适配器。
-- [压缩接入](../src/host/compaction.ts)按服务实例接管 `summarize` 和 `pruneSession`，保留宿主事务与触发策略，卸载时复原。[远程请求](../src/features/compact.ts)优先 Codex V2，仅明确拒绝触发项时使用独立压缩接口。[检查点](../src/features/checkpoint.ts)随 DSH 摘要块保存，按来源匹配后重放。
+- [压缩接入](../src/host/compaction.ts)通过 `agentPresets.serviceFor()` 获取 Web 预设隔离组中的服务，同一实例只接管一次，最后一个 Agent 离开或卸载时复原。宿主直接提供服务时仍用 `ctx.inject()`。开关独立于会话保存。[远程请求](../src/features/compact.ts)优先 Codex V2，仅明确拒绝触发项时使用独立压缩接口。[检查点](../src/features/checkpoint.ts)随 DSH 摘要块保存，按来源匹配后重放。
 - [请求](../src/features/responses.ts)处理文件、图片、工具与推理档位。[事件映射](../src/features/mapper.ts)输出 DSH 的内容块、用量和唯一终态。[回放](../src/features/replay.ts)只从匹配的来源恢复推理密文与消息阶段。图片依赖宿主附件服务。模型仅支持文本时使用占位内容。
 - [传输](../src/features/transport.ts)仅在建连失败时允许 auto 回退。连接按渠道、端点、凭据、宿主传入的会话标识与请求用途隔离。[增量续接](../src/features/continuation.ts)要求同一连接、相同请求配置和完整历史前缀。
 - [Web 适配](../src/client/adapter.ts)通过 `settings.models.provider-card` 在编辑提供商时显示选项。[状态路由](../src/host/state.ts)按提供商 ID 持久化选择。两个目标版本的插槽都没有编辑标志，[界面](../src/client/index.ts)通过同一行的编辑器和协议选项控制可见性。
@@ -15,7 +15,7 @@
 用 Node.js 24+ 执行 `npm ci && npm run check`。提交 [构建脚本](../scripts/build.ts)生成的两个入口及锁文件。新增安装资源时同步更新 `package.json` 和四个工作流的 `runtime`。
 
 - `npm test` 只跑离线测试，包括路由、提供商配置、状态显示、消息投影、续接和打包入口。
-- [压缩联调](../tests/compaction.compat.mjs)使用兼容环境的真实压缩服务与本地模拟响应：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
+- [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组和压缩服务，模拟会话与远端响应：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
 - `tests/probe.mjs` 和 `tests/continuation-live.mjs` 会发送真实请求并可能计费，默认测试不执行。

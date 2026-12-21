@@ -57,11 +57,7 @@ window.__ModuleLoader__?.load({
         setPending(true)
         setError('')
         try { await store.save(provider.provider, patch) }
-        catch (cause) {
-          setError(cause instanceof Error && cause.message === 'COMPACTION_UNAVAILABLE'
-            ? (zh ? '未检测到可接管的 DSH 压缩服务。' : 'A compatible DSH compaction service is required.')
-            : (zh ? '保存失败，请重试。' : 'Could not save. Please retry.'))
-        }
+        catch { setError(zh ? '保存失败，请重试。' : 'Could not save. Please retry.') }
         finally { setPending(false) }
       }
       const group = <T extends string>(label: string, options: readonly T[], names: Record<T, string>,

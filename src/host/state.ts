@@ -50,7 +50,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload))
 }
 
-export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRoutes: () => Route[], canCompact: () => boolean) {
+export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRoutes: () => Route[]) {
   const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'codex-ws')
   const stored = readState(join(dir, 'state.json'))
   const rows = Array.isArray(stored.providers) ? stored.providers.map(value => ({
@@ -125,10 +125,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           sendJson(res, 404, { error: 'Responses provider unavailable' })
           return
         }
-        if (body.remoteCompact === true && !canCompact()) {
-          sendJson(res, 409, { error: 'Remote compaction requires the DSH basic compaction service' })
-          return
-        }
+        // Preferences can be saved before the first Agent mounts a compression service.
         const previous = preferences(provider)
         const next = { ...previous }
         if (isTransport(body.transport)) next.transport = body.transport

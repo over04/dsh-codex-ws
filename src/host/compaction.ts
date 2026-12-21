@@ -2,7 +2,7 @@ import type { GenerateOptions, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { remoteSummary } from '../features/compact.ts'
 import { whileActive } from '../features/stream.ts'
 import type { Projection } from '../features/responses.ts'
-import type { HostContext } from './context.ts'
+import type { HostContext, PresetAgent } from './context.ts'
 import type { Route } from './providers.ts'
 import type { createRuntime } from './runtime.ts'
 import type { registerStateRoute } from './state.ts'
@@ -33,6 +33,63 @@ function decorate<T extends object, K extends keyof T>(target: T, key: K, method
   }
 }
 
+type Engine = CompactionServices['compaction']
+type Pruner = CompactionServices['toolResultPruner']
+
+// Cordis may return a new caller proxy on each serviceFor() lookup.
+const original = Symbol.for('cordis.original')
+function instance<T extends object>(service: T | undefined): T | undefined {
+  return (service as T & { [original]?: T } | undefined)?.[original] ?? service
+}
+
+/** A preset revision owns one isolated service pair, shared by its live Agents. */
+function bindPresetServices(scope: HostContext, attach: (engine: Engine, pruner?: Pruner) => () => void) {
+  const agents = scope.get('agents')
+  const presets = scope.get('agentPresets')
+  if (!agents || !presets) return
+  const bindings = new Map<PresetAgent, Engine>()
+  const mounted = new Map<Engine, { users: number; restore: () => void }>()
+
+  function release(agent: PresetAgent) {
+    const engine = bindings.get(agent)
+    if (!engine) return
+    bindings.delete(agent)
+    const entry = mounted.get(engine)!
+    if (--entry.users === 0) {
+      mounted.delete(engine)
+      entry.restore()
+    }
+  }
+
+  const bind = (agent: PresetAgent) => {
+    const engine = instance(presets.serviceFor(agent, 'compaction'))
+    if (engine === bindings.get(agent)) return
+    release(agent)
+    if (typeof engine?.summarize !== 'function') return
+    let entry = mounted.get(engine)
+    if (!entry) {
+      const pruner = instance(presets.serviceFor(agent, 'toolResultPruner'))
+      entry = { users: 0, restore: attach(engine, pruner) }
+      mounted.set(engine, entry)
+    }
+    entry.users++
+    bindings.set(agent, engine)
+  }
+
+  scope.effect(() => () => {
+    for (const entry of mounted.values()) entry.restore()
+    mounted.clear()
+    bindings.clear()
+  }, 'codex-ws: release preset compaction services')
+  scope.on('agent/created', ({ agent }) => bind(agent))
+  scope.on('agent/disposed', ({ agent }) => release(agent))
+  scope.on('agent-preset/selected', id => {
+    const agent = agents.get(id)
+    if (agent) bind(agent)
+  })
+  for (const agent of agents.list()) bind(agent)
+}
+
 export function registerCompaction(
   ctx: HostContext,
   { routes, preferences, compacting }: ReturnType<typeof registerStateRoute>,
@@ -40,58 +97,67 @@ export function registerCompaction(
   projection: (route: Route, model: string, signal: AbortSignal) => Projection,
   lifetime: AbortSignal,
 ) {
-  let ready = false
   function selected(provider?: string) {
     if (!provider || !preferences(provider).remoteCompact) return
     return routes().find(candidate => candidate.provider === provider)
   }
 
-  ctx.inject?.(['compaction'], scope => {
-    const service = scope.get('compaction')
-    if (!service || typeof service.summarize !== 'function') return
-    scope.effect(() => {
-      const native = service.summarize
-      const restore = decorate(service, 'summarize', async function (this: typeof service, input, owner, abort) {
-        const { session } = owner
-        const config = session.requestHeader()?.config
-        const { provider, model } = config ?? owner.options
-        const route = selected(provider)
-        if (!route) return native.call(this, input, owner, abort)
-        if (!model) throw Error('Codex 远程压缩缺少模型配置')
-        const signal = abort ? AbortSignal.any([abort, lifetime]) : lifetime
+  function wrapSummary(service: Engine) {
+    const native = service.summarize
+    return decorate(service, 'summarize', async function (this: Engine, input, owner, abort) {
+      const { session } = owner
+      const config = session.requestHeader()?.config
+      const { provider, model } = config ?? owner.options
+      const route = selected(provider)
+      if (!route) return native.call(this, input, owner, abort)
+      if (!model) throw Error('Codex 远程压缩缺少模型配置')
+      const signal = abort ? AbortSignal.any([abort, lifetime]) : lifetime
+      signal.throwIfAborted()
+      // DSH appends the start marker just before calling summarize. Manual rows
+      // are keyed by command ID, automatic rows by compaction ID.
+      const start = session.eventAt(session.seq - 1)
+      const id = start?.type === 'compaction/start' ? start.data.sourceCommandId ?? start.data.compactionId : undefined
+      const finish = session.id && id ? compacting(session.id, id) : undefined
+      try {
+        const { settings } = await whileActive(runtime(route, preferences(route.provider)), signal)
         signal.throwIfAborted()
-        // DSH appends the start marker just before calling summarize. Manual rows
-        // are keyed by command ID, automatic rows by compaction ID.
-        const start = session.eventAt(session.seq - 1)
-        const id = start?.type === 'compaction/start' ? start.data.sourceCommandId ?? start.data.compactionId : undefined
-        const finish = session.id && id ? compacting(session.id, id) : undefined
-        try {
-          const { settings } = await whileActive(runtime(route, preferences(route.provider)), signal)
-          signal.throwIfAborted()
-          const options: GenerateOptions = {
-            provider: route.provider, model, sessionId: session.id, signal, purpose: 'compaction',
-            messages: [...input.messages], tools: input.tools && [...input.tools], reasoningEffort: config?.reasoningEffort,
-          }
-          return await whileActive(remoteSummary(settings, options, projection(route, model, signal)), signal)
-        } finally {
-          finish?.()
+        const options: GenerateOptions = {
+          provider: route.provider, model, sessionId: session.id, signal, purpose: 'compaction',
+          messages: [...input.messages], tools: input.tools && [...input.tools], reasoningEffort: config?.reasoningEffort,
         }
-      })
-      ready = true
-      return () => { ready = false; restore() }
-    }, 'codex-ws: route compact checkpoints')
+        return await whileActive(remoteSummary(settings, options, projection(route, model, signal)), signal)
+      } finally {
+        finish?.()
+      }
+    })
+  }
+
+  function wrapPruner(pruner: Pruner) {
+    const native = pruner.pruneSession
+    return decorate(pruner, 'pruneSession', function (this: Pruner, session) {
+      if (selected(session.requestHeader()?.config.provider)) return { pruned: [], charsRemoved: 0 }
+      return native.call(this, session)
+    })
+  }
+
+  // Flat compositions provide both services in the host realm.
+  ctx.inject?.(['compaction'], scope => {
+    const engine = instance(scope.get('compaction'))
+    if (typeof engine?.summarize !== 'function') return
+    scope.effect(() => wrapSummary(engine), 'codex-ws: route host compaction')
+    scope.inject?.(['toolResultPruner'], child => {
+      const pruner = instance(child.get('toolResultPruner'))
+      if (typeof pruner?.pruneSession !== 'function') return
+      child.effect(() => wrapPruner(pruner), 'codex-ws: keep remote tool history intact')
+    })
   })
 
-  ctx.inject?.(['toolResultPruner'], scope => {
-    const pruner = scope.get('toolResultPruner')
-    if (!pruner || typeof pruner.pruneSession !== 'function') return
-    scope.effect(() => {
-      const native = pruner.pruneSession
-      return decorate(pruner, 'pruneSession', function (this: typeof pruner, session) {
-        if (ready && selected(session.requestHeader()?.config.provider)) return { pruned: [], charsRemoved: 0 }
-        return native.call(this, session)
-      })
-    }, 'codex-ws: keep remote tool history intact')
+  // In Web, even agent.ctx.get() sees the host, not the isolated preset group.
+  ctx.inject?.(['agents', 'agentPresets'], scope => {
+    bindPresetServices(scope, (engine, pruner) => {
+      const restore = wrapSummary(engine)
+      const restorePruner = typeof pruner?.pruneSession === 'function' ? wrapPruner(pruner) : undefined
+      return () => { restorePruner?.(); restore() }
+    })
   })
-  return () => ready
 }
