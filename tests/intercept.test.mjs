@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert'
 import { apply } from '../lib/index.js'
-import { TRANSPORTS } from '../src/shared/contracts.ts'
+import { createRuntime } from '../src/host/runtime.ts'
 
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -23,7 +23,7 @@ const registrations = []
  * service its apiKeyEnv reference resolves through — mirroring how llm-pi-ai
  * itself resolves the openai route.
  */
-const inheritedProfile = { providers: { openai: { baseURL: 'https://inherited.example/v1', apiKeyEnv: 'DSH_OPENAI_KEY' } } }
+const inheritedProfile = { providers: { openai: { api: 'openai-responses', baseURL: 'https://inherited.example/v1', apiKeyEnv: 'DSH_OPENAI_KEY' } } }
 const credentialsService = { resolve: async (ref) => (ref === 'DSH_OPENAI_KEY' ? { value: 'inherited-secret' } : undefined) }
 /**
  * A context shaped like the real Host's: services live behind ctx.get(name)
@@ -113,7 +113,7 @@ const post = async (transport) => {
   const req = {
     method: 'POST',
     on(event, cb) {
-      if (event === 'data') cb(Buffer.from(JSON.stringify({ transport })))
+      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider: 'openai', transport })))
       if (event === 'end') cb()
     },
   }
@@ -121,17 +121,17 @@ const post = async (transport) => {
   return { status: res.statusCode, body: jsonOf(res) }
 }
 
-let state = await get()
+const state = await get()
 assert.equal(state.status, 200)
-assert.equal(state.body.provider, 'openai')
-assert.equal(state.body.providerAvailable, true)
-assert.ok(typeof state.body.endpoint.hasKey === 'boolean')
-assert.ok(TRANSPORTS.includes(state.body.transport))
+assert.deepEqual(state.body, { providers: [{ provider: 'openai', transport: 'websocket', fast: 'disabled' }] })
 
-// --- inherited endpoint resolves from the DSH openai channel ------------------------------------
-state = await get()
-assert.equal(state.body.endpoint.baseURL, 'https://inherited.example/v1', 'baseURL inherited from the openai profile')
-assert.equal(state.body.endpoint.hasKey, true, 'credential reference resolved through the credentials service')
+async function inherited(ctx) {
+  const { eligibleRoutes, runtime } = createRuntime(ctx, {})
+  return (await runtime(eligibleRoutes()[0], state.body.providers[0])).settings
+}
+const resolved = await inherited(fakeCtx)
+assert.equal(resolved.baseURL, 'https://inherited.example/v1')
+assert.equal(resolved.apiKey, 'inherited-secret')
 
 // --- inherited mode fails closed when the channel credential cannot resolve ---------------------
 {
@@ -155,13 +155,9 @@ assert.equal(state.body.endpoint.hasKey, true, 'credential reference resolved th
   process.env.DSH_OPENAI_KEY = 'ambient-secret'
   try {
     const ambient = makeCtx({ launchEnvironment: { get: (name) => (name === 'DSH_OPENAI_KEY' ? { value: 'launch-env-secret' } : undefined) } })
-    apply(ambient, {})
-    const stateRoute = registrations[registrations.length - 1]
-    const res = mockRes()
-    await stateRoute.handler({ method: 'GET' }, res)
-    const body = JSON.parse(res.payload)
-    assert.equal(body.endpoint.baseURL, 'https://inherited.example/v1')
-    assert.equal(body.endpoint.hasKey, true, 'launch-environment snapshot supplies the ambient credential')
+    const settings = await inherited(ambient)
+    assert.equal(settings.baseURL, 'https://inherited.example/v1')
+    assert.equal(settings.apiKey, 'launch-env-secret')
   } finally {
     if (oldKey === undefined) delete process.env.DSH_OPENAI_KEY
     else process.env.DSH_OPENAI_KEY = oldKey
@@ -171,14 +167,14 @@ assert.equal(state.body.endpoint.hasKey, true, 'credential reference resolved th
 // --- openai + sse mode passes through to the normal adapter ----------------------------------
 const sse = await post('sse')
 assert.equal(sse.status, 200)
-assert.equal(sse.body.transport, 'sse')
+assert.equal(sse.body.providers[0].transport, 'sse')
 nextCalls = 0
 assert.equal(streamListener({ provider: 'openai', model: 'gpt-6-astra', messages: [] }, next), nextMarker)
 assert.equal(nextCalls, 1, 'sse mode passes openai through')
 
 // --- openai + websocket mode is taken over ----------------------------------------------------
 const ws = await post('websocket')
-assert.equal(ws.body.transport, 'websocket')
+assert.equal(ws.body.providers[0].transport, 'websocket')
 nextCalls = 0
 const takeover = streamListener({ provider: 'openai', model: 'gpt-6-astra', messages: [], tools: [] }, next)
 assert.equal(nextCalls, 0, 'WS mode does not call next')

@@ -7,7 +7,7 @@
  * Explicit plugin overrides must supply their own endpoint and credential pair.
  */
 
-import { isTransport, record, type Transport } from '../shared/contracts.ts'
+import { isTransport, record, type FastMode, type Transport } from '../shared/contracts.ts'
 import { readFileSync } from 'node:fs'
 
 // ---------------------------------------------------------------------------------------------
@@ -36,13 +36,6 @@ const SCHEMA = {
     },
     7: { type: 'string', meta: { default: '', description: '显式覆盖 Key 的环境变量名；留空不自动读取 OPENAI_API_KEY。使用 envFile 时留空默认读取其中的 OPENAI_API_KEY。' } },
     9: { type: 'string', meta: { default: '', description: '可选的 .env 文件绝对路径（KEY=VALUE，每行一条）。' } },
-    11: {
-      type: 'string',
-      meta: {
-        default: 'websocket',
-        description: "默认传输模式：websocket（WS 模式）/ sse（流式，Fast 关闭时走当前渠道原有适配器）/ auto（WS 优先，连接失败自动回退流式）。输入框旁的切换按钮会覆盖该默认值。",
-      },
-    },
     15: {
       type: 'string',
       meta: { default: '', description: '文本详细程度（low / medium / high），留空使用接口默认。' },
@@ -68,7 +61,6 @@ const SCHEMA = {
         apiKey: 5,
         apiKeyEnv: 7,
         envFile: 9,
-        transport: 11,
         verbosity: 15,
         streamIdleTimeoutMs: 17,
         connectTimeoutMs: 19,
@@ -119,7 +111,7 @@ export const Config = {
 // ---------------------------------------------------------------------------------------------
 
 export const TARGET_PROVIDER = 'openai'
-export type Settings = ReturnType<typeof resolveSettings> & { fast: boolean }
+export type Settings = ReturnType<typeof resolveSettings> & { fast: FastMode }
 export interface ProviderSettings { baseURL?: string; apiKey?: string }
 
 function text(value: unknown) {
@@ -162,6 +154,7 @@ export function hasOverride(config: unknown) {
   return ['baseURL', 'apiKey', 'apiKeyEnv', 'envFile'].some((key) => text(cfg[key]))
 }
 
+// Read the previous plugin default for existing installations. New choices belong to providers.
 export function configuredTransport(config: unknown): Transport {
   const value = text(record(config).transport).toLowerCase()
   return isTransport(value) ? value : 'websocket'

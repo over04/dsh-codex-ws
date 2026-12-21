@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "在对话输入框切换 WS、SSE 和 Fast 模式，沿用当前渠道的地址与密钥。"
+    "description": "在模型设置中为各个 OpenAI Responses 提供商配置 WebSocket、SSE 或自动回退，以及 Fast 和 Ultrafast。"
   }
 }

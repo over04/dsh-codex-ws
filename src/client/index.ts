@@ -1,174 +1,125 @@
-import { readState, registerToggle, type ToggleProps, type ViewState } from './adapter.ts'
+import { createProviderStore, registerViews, STATE_ROUTE, type CardProps, type StatusProps } from './adapter.ts'
+import { FAST_MODES, TRANSPORTS, record, type ActiveTransport, type Preferences } from '../shared/contracts.ts'
+
+const styles = `
+.dsh-codex-ws {
+  display:none; gap:10px; min-width:0; font-size:13px; line-height:20px;
+  color:var(--dsw-alias-label-primary); container-type:inline-size;
+}
+/* Both supported DSH versions mount the provider editor after its card slot only while editing. */
+li:has(> div input[aria-label]):not(:has(option[value="openai-responses"]:not(:checked))) > div ~ div > .dsh-codex-ws {
+  display:grid;
+}
+.dsh-codex-ws .choices { display:grid; grid-template-columns:1fr 1fr; gap:16px }
+.dsh-codex-ws .label { display:block; font-weight:500; margin-bottom:6px }
+.dsh-codex-ws .options {
+  display:flex; gap:2px; padding:3px; border-radius:10px;
+  background:var(--dsw-alias-interactive-bg-hover);
+}
+.dsh-codex-ws button {
+  flex:1 0 auto; min-height:32px; padding:4px 7px; border:0; border-radius:7px; background:transparent;
+  font:inherit; font-size:12px; color:var(--dsw-alias-label-secondary); cursor:pointer; white-space:nowrap;
+}
+.dsh-codex-ws button:hover { color:var(--dsw-alias-label-primary); background:var(--dsw-alias-interactive-bg-hover) }
+.dsh-codex-ws button[aria-pressed=true] {
+  background:var(--dsw-alias-button-primary-fill); color:var(--dsw-alias-label-primary-foreground); font-weight:500;
+}
+.dsh-codex-ws button:disabled { cursor:wait }
+.dsh-codex-ws button:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:1px }
+.dsh-codex-ws [role=alert] { color:var(--dsw-alias-state-error-primary) }
+@container (max-width: 510px) {
+  .dsh-codex-ws .choices { grid-template-columns:1fr; gap:10px }
+  .dsh-codex-ws button { min-height:36px }
+}
+@container (max-width: 255px) {
+  .dsh-codex-ws button { flex:1 1 auto; white-space:normal; padding:3px; overflow-wrap:anywhere }
+}`
 
 window.__ModuleLoader__?.load({
   id: 'dsh-codex-ws',
   factory(require) {
-    const React = require('react')
-    const h = React.createElement
-    const { useState, useEffect, useCallback, useSyncExternalStore } = React
+    const { createElement: h, useEffect, useState, useSyncExternalStore } = require('react')
+    const store = createProviderStore()
+    const useProviders = () => useSyncExternalStore(store.subscribe, store.getSnapshot)
+    const chinese = () => document.documentElement.lang.toLowerCase().startsWith('zh')
 
-    const STATE_ROUTE = 'codex-ws/state'
-    const CACHE_KEY = 'dsh-codex-ws:v4'
-    const subscribeNothing = () => () => {}
-    const snapshotNothing = () => null
-
-    const ICONS = {
-      ws: h(
-        'svg',
-        { viewBox: '0 0 24 24', width: 13, height: 13, 'aria-hidden': true },
-        h('path', { d: 'M13 2 3.5 13.5h6L8 22l10.5-12h-6L13.8 2z', fill: 'currentColor' }),
-      ),
-      sse: h(
-        'svg',
-        { viewBox: '0 0 24 24', width: 13, height: 13, 'aria-hidden': true },
-        h('path', {
-          d: 'M2.5 12h4l2.5-6.5L14 18.5 16.5 12h5',
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 2,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-        }),
-      ),
-    }
-
-    let mounts = 0
-    function ensureStyles() {
-      mounts++
-      if (document.getElementById('dsh-codex-ws-style')) return
-      const style = document.createElement('style')
-      style.id = 'dsh-codex-ws-style'
-      style.textContent = [
-        '.dsh-codex-ws-btn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 9px;border-radius:9999px;border:1px solid color-mix(in srgb,currentColor 28%,transparent);background:transparent;color:inherit;font-size:11px;font-weight:600;line-height:1;cursor:pointer;user-select:none;transition:opacity .15s,background .15s,border-color .15s;white-space:nowrap}',
-        '.dsh-codex-ws-btn:hover{border-color:color-mix(in srgb,currentColor 55%,transparent)}',
-        '.dsh-codex-ws-btn:focus-visible{outline:2px solid currentColor;outline-offset:2px}',
-        '.dsh-codex-ws-btn[data-pending="true"]{opacity:.55;cursor:wait}',
-        '.dsh-codex-ws-btn[data-mode="websocket"]{background:color-mix(in srgb,#10a37f 16%,transparent);border-color:color-mix(in srgb,#10a37f 55%,transparent);color:#10a37f}',
-        '.dsh-codex-ws-btn[data-mode="websocket"]:hover{background:color-mix(in srgb,#10a37f 26%,transparent)}',
-        '.dsh-codex-ws-btn[data-error="true"]{color:#e5484d;border-color:color-mix(in srgb,#e5484d 60%,transparent)}',
-      ].join('\n')
-      document.head.appendChild(style)
-    }
-
-    function TransportToggle({ providerStore }: ToggleProps) {
-      const [state, setState] = useState<ViewState | null>(null)
+    function ProviderCard({ provider, configured }: CardProps) {
+      const row = useProviders().find(item => item.provider === provider.provider)
       const [pending, setPending] = useState(false)
-      const [error, setError] = useState(false)
-      const provider = useSyncExternalStore(
-        providerStore ? (onChange) => providerStore.subscribe(onChange) : subscribeNothing,
-        providerStore ? () => providerStore.getSnapshot() : snapshotNothing,
-        snapshotNothing,
-      )
-
-      useEffect(() => {
-        ensureStyles()
-        let alive = true
-        fetch(STATE_ROUTE, { headers: { accept: 'application/json' } })
-          .then(response => response.ok ? response.json() : null)
-          .then(readState)
-          .then((data) => {
-            if (!alive || !data) return
-            setState(data)
-            try {
-              localStorage.setItem(CACHE_KEY, JSON.stringify(data))
-            } catch {}
-          })
-          .catch(() => {})
-        try {
-          const cached = localStorage.getItem(CACHE_KEY)
-          if (cached) setState(readState(JSON.parse(cached)))
-        } catch {}
-        return () => {
-          alive = false
-          if (--mounts === 0) document.getElementById('dsh-codex-ws-style')?.remove()
-        }
-      }, [])
-
-      useEffect(() => {
-        if (!error) return
-        const timer = setTimeout(() => setError(false), 1600)
-        return () => clearTimeout(timer)
-      }, [error])
-
-      const toggle = useCallback(async (field: 'fast' | 'transport') => {
-        if (!state || pending) return
-        const patch = field === 'fast'
-          ? { fast: state.fast !== true }
-          : { transport: state.transport === 'sse' ? 'websocket' : 'sse' }
+      const [failed, setFailed] = useState(false)
+      if (!configured || !row) return null
+      const zh = chinese()
+      const save = async (patch: Partial<Preferences>) => {
+        if (pending) return
         setPending(true)
-        setError(false)
-        try {
-          const response = await fetch(STATE_ROUTE, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(patch),
-          })
-          if (!response.ok) throw new Error(`HTTP ${response.status}`)
-          const data = readState(await response.json())
-          if (!data) throw Error('Invalid toggle state')
-          setState(data)
-          try {
-            localStorage.setItem(CACHE_KEY, JSON.stringify(data))
-          } catch {}
-        } catch {
-          setError(true)
-        } finally {
-          setPending(false)
-        }
-      }, [state, pending])
+        setFailed(false)
+        try { await store.save(provider.provider, patch) }
+        catch { setFailed(true) }
+        finally { setPending(false) }
+      }
+      const group = <T extends string>(label: string, options: readonly T[], names: Record<T, string>,
+        selected: T, change: (value: T) => void) =>
+        h('div', { role: 'group', 'aria-label': label },
+          h('span', { className: 'label' }, label),
+          h('div', { className: 'options' }, options.map(value =>
+            h('button', {
+              key: value, type: 'button', 'aria-pressed': selected === value, disabled: pending,
+              onClick: () => { if (selected !== value) change(value) },
+            }, names[value]))))
+      return h('div', { className: 'dsh-codex-ws', 'aria-busy': pending },
+        h('style', null, styles),
+        h('div', { className: 'choices' },
+          group(zh ? '传输方式' : 'Transport', TRANSPORTS, {
+            websocket: 'WebSocket', sse: 'SSE', auto: zh ? 'WS 优先' : 'WS first',
+          }, row.transport, transport => save({ transport })),
+          group(zh ? '加速模式' : 'Speed', FAST_MODES, {
+            disabled: zh ? '禁用' : 'Off', fast: 'Fast', ultrafast: 'Ultrafast',
+          }, row.fast, fast => save({ fast }))),
+        failed && h('div', { role: 'alert' }, zh ? '保存失败，请重试。' : 'Could not save. Please retry.'))
+    }
 
-      if (state === null) return null
-      const current = provider ?? state.defaultProvider
-      const route = state.providers.find((entry) => entry.provider === current)
-      if (!providerStore || !route) return null
-
-      const mode = state.transport === 'sse' ? 'sse' : 'ws'
-      const host = (() => {
-        try {
-          return new URL(route.endpoint?.baseURL ?? '').host
-        } catch {
-          return ''
+    function AutoStatus({ query }: { query: string }) {
+      const [active, setActive] = useState<ActiveTransport>('websocket')
+      useEffect(() => {
+        const stream = new EventSource(STATE_ROUTE + '?' + query)
+        stream.onmessage = ({ data }) => {
+          if (data === 'websocket' || data === 'sse') setActive(data)
         }
-      })()
-      const keyHint = route.endpoint?.hasKey === false ? '（尚未解析到 API Key，WS / Fast 不会生效）' : ''
-      const title =
-        state.transport === 'sse'
-          ? `SSE 流式（${state.fast ? 'Fast：插件 Responses 接口' : `${current} 渠道直连`}）· 点击改走 WS 模式${host ? `（${host}）` : ''}${keyHint}`
-          : `WS 模式 · ${current} 渠道经 ${host || '中转站'} WebSocket 传输 · 点击切回 SSE 流式${keyHint}`
-      return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 4 } }, h(
-        'button',
-        {
-          type: 'button',
-          className: 'dsh-codex-ws-btn',
-          'data-mode': state.transport === 'sse' ? 'sse' : 'websocket',
-          'data-pending': pending ? 'true' : 'false',
-          'data-error': error ? 'true' : 'false',
-          title,
-          disabled: pending,
-          'aria-pressed': state.transport !== 'sse',
-          onClick: () => toggle('transport'),
+        return () => stream.close()
+      }, [query])
+      return h(Badge, { active, auto: true })
+    }
+
+    function Badge({ active, auto }: { active: ActiveTransport; auto?: boolean }) {
+      const label = active === 'sse' ? 'SSE' : 'WS'
+      const title = (active === 'sse' ? 'SSE' : 'WebSocket') +
+        (auto ? (chinese() ? ' · WS 优先' : ' · WS first') : '')
+      return h('span', {
+        className: 'dsh-codex-ws-status', role: 'status', title,
+        style: {
+          display: 'inline-flex', alignItems: 'center', flexShrink: 0, userSelect: 'none',
+          fontSize: 11, fontWeight: 600, lineHeight: '19px', letterSpacing: '.02em', padding: '0 6px',
+          borderRadius: 6, background: 'var(--dsw-alias-interactive-bg-hover)', color: 'var(--dsw-alias-label-secondary)',
         },
-        ICONS[mode],
-        error ? '!' : mode === 'ws' ? 'WS' : 'SSE',
-      ), h('button', {
-        type: 'button',
-        className: 'dsh-codex-ws-btn',
-        'data-mode': state.fast === true ? 'websocket' : 'sse',
-        'data-pending': pending ? 'true' : 'false',
-        'data-error': error ? 'true' : 'false',
-        'aria-pressed': state.fast === true,
-        'aria-label': 'Fast 模式',
-        disabled: pending,
-        title: `Fast 模式${state.fast === true ? '已开启 · 点击关闭' : '已关闭 · 点击开启'}：优先处理（service_tier=priority），可能额外计费，需中转站支持。全局生效，下一次请求使用；SSE 下使用插件 Responses 接口。`,
-        onClick: () => toggle('fast'),
-      }, ICONS.ws, 'Fast'))
+      }, label)
+    }
+
+    const empty = () => null
+    const noopSubscribe = () => () => {}
+    function TransportStatus({ sessionId, directory }: StatusProps) {
+      const providers = useProviders()
+      const snapshot = useSyncExternalStore(directory?.subscribe ?? noopSubscribe, directory?.getSnapshot ?? empty)
+      const { provider, model } = record(record(snapshot).current)
+      const row = providers.find(item => item.provider === provider)
+      if (!row || !sessionId || typeof model !== 'string') return null
+      if (row.transport !== 'auto') return h(Badge, { active: row.transport })
+      const query = new URLSearchParams({ sessionId, provider: row.provider, model }).toString()
+      return h(AutoStatus, { key: query, query })
     }
 
     return {
-      inject: ['slots', 'sessions'],
-      apply(ctx) {
-        registerToggle(ctx, TransportToggle)
-      },
+      inject: ['slots', 'remote', 'modelDirectories'],
+      apply(ctx) { registerViews(ctx, ProviderCard, TransportStatus, store.refresh) },
     }
   },
 })

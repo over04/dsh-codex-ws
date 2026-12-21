@@ -1,133 +1,143 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { HostContext } from './context.ts'
+import type { Route } from './providers.ts'
+import { configuredTransport } from './config.ts'
 import { closeIdleSockets } from '../features/transport.ts'
-import { isRecord, isTransport, record, TRANSPORTS, type PublicState, type ToggleState } from '../shared/contracts.ts'
+import { isFastMode, isProviderState, isRecord, isTransport, record, type ProviderState } from '../shared/contracts.ts'
+import { createTransportStatus } from './status.ts'
 
-const STATE_PATH = '/codex-ws/state'
-
-function stateDir() {
-  return join(process.env.DSH_HOME && process.env.DSH_HOME !== '' ? process.env.DSH_HOME : join(homedir(), '.dsh'), 'codex-ws')
-}
-
-function readState() {
+function readState(path: string) {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(join(stateDir(), 'state.json'), 'utf8'))
+    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
     return record(parsed)
   } catch {
     return {}
   }
 }
 
-function writeState(state: Partial<ToggleState>) {
-  const dir = stateDir()
+function writeState(dir: string, providers: Map<string, ProviderState>) {
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'state.json'), `${JSON.stringify(state, null, 2)}\n`)
+  const temp = join(dir, 'state.' + process.pid + '.tmp')
+  try {
+    writeFileSync(temp, JSON.stringify({ providers: [...providers.values()] }, null, 2) + '\n', { mode: 0o600 })
+    renameSync(temp, join(dir, 'state.json'))
+  } finally {
+    rmSync(temp, { force: true })
+  }
 }
 
-export function createToggles() {
-  const stored = readState()
-  const state = {
-    transport: isTransport(stored.transport) ? stored.transport : undefined,
-    fast: stored.fast === true,
-  }
-  function persist(patch: Partial<ToggleState>) {
-    const next = { ...state, ...patch }
-    // An unsuccessful write must not change the in-memory state.
-    writeState(next)
-    Object.assign(state, next)
-    if (next.transport === 'sse') closeIdleSockets()
-  }
-  return { state, persist }
+function readBody(req: IncomingMessage) {
+  return new Promise<string>((resolve, reject) => {
+    let size = 0
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length
+      if (size > 4096) reject(new Error('body too large'))
+      else chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
 }
 
-export function registerStateRoute(
-  ctx: HostContext, publicState: () => Promise<PublicState>, persistState: (patch: Partial<ToggleState>) => void,
-) {
-  const { connection } = ctx
-  const sendJson = (res: ServerResponse, status: number, payload: unknown) => {
-    res.statusCode = status
-    res.setHeader('content-type', 'application/json; charset=utf-8')
-    res.setHeader('cache-control', 'no-store')
-    res.end(JSON.stringify(payload))
+function sendJson(res: ServerResponse, status: number, payload: unknown) {
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(JSON.stringify(payload))
+}
+
+export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRoutes: () => Route[]) {
+  const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'codex-ws')
+  const stored = readState(join(dir, 'state.json'))
+  const rows = Array.isArray(stored.providers) ? stored.providers.filter(isProviderState) : []
+  let saved = new Map(rows.map(({ provider, transport, fast }) => [provider, { provider, transport, fast }]))
+  const status = createTransportStatus()
+
+  // Snapshot legacy global choices only for the Responses routes present at upgrade.
+  // A provider configured later always starts with acceleration disabled.
+  let legacy = !Array.isArray(stored.providers) && (isTransport(stored.transport) || typeof stored.fast === 'boolean')
+  function routes() {
+    const routes = eligibleRoutes()
+    if (legacy && routes.length) {
+      legacy = false
+      for (const { provider } of routes) saved.set(provider, {
+        provider, transport: isTransport(stored.transport) ? stored.transport : configuredTransport(config),
+        fast: stored.fast === true ? 'fast' : 'disabled',
+      })
+      try { writeState(dir, saved) } catch { /* Retain the old file and retry persistence on the next edit. */ }
+    }
+    return routes
   }
 
-  /** Answer an untrusted or unauthenticated request; true when it was rejected. */
-  const rejected = (req: IncomingMessage, res: ServerResponse) => {
-    const rejection = connection?.requestRejection?.(req)
-    if (rejection === undefined) return false
-    res.statusCode = rejection
-    res.end()
-    return true
+  function preferences(provider: string): ProviderState {
+    return saved.get(provider) ?? { provider, transport: configuredTransport(config), fast: 'disabled' }
   }
+  const publicState = (available: Route[]) => ({ providers: available.map(({ provider }) => preferences(provider)) })
 
-  const readBody = (req: IncomingMessage) =>
-    new Promise<string>((resolve, reject) => {
-      let size = 0
-      const chunks: Buffer[] = []
-      req.on('data', (chunk: Buffer) => {
-        size += chunk.length
-        if (size > 4096) {
-          reject(new Error('body too large'))
-          req.destroy()
+  ctx.effect(() => {
+    const unregister = ctx.webServer.register({
+      kind: 'exact',
+      path: '/codex-ws/state',
+      handler: async (req, res) => {
+        const rejection = ctx.connection?.requestRejection?.(req)
+        if (rejection !== undefined) {
+          res.statusCode = rejection
+          res.end()
           return
         }
-        chunks.push(chunk)
-      })
-      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-      req.on('error', reject)
+        if (req.method === 'GET') {
+          const state = publicState(routes())
+          if (req.headers?.accept === 'text/event-stream') {
+            status.watch(req, res, state.providers)
+          } else sendJson(res, 200, state)
+          return
+        }
+        if (req.method !== 'POST') {
+          res.statusCode = 405
+          res.setHeader('allow', 'GET, POST')
+          res.end()
+          return
+        }
+        let body: unknown
+        try { body = JSON.parse(await readBody(req)) } catch { /* invalid request */ }
+        if (!isRecord(body) || typeof body.provider !== 'string' ||
+            !('transport' in body || 'fast' in body) ||
+            ('transport' in body && !isTransport(body.transport)) ||
+            ('fast' in body && !isFastMode(body.fast)) ||
+            Object.keys(body).some(key => !['provider', 'transport', 'fast'].includes(key))) {
+          sendJson(res, 400, { error: 'Expected a provider and a valid transport or fast mode' })
+          return
+        }
+        // Re-check the live protocol after reading the body, before applying any partial update.
+        const available = routes()
+        const { provider } = body
+        if (!available.some(route => route.provider === provider)) {
+          sendJson(res, 404, { error: 'Responses provider unavailable' })
+          return
+        }
+        const previous = preferences(provider)
+        const next = { ...previous }
+        if (isTransport(body.transport)) next.transport = body.transport
+        if (isFastMode(body.fast)) next.fast = body.fast
+        const updated = new Map(saved).set(provider, next)
+        try { writeState(dir, updated) } catch {
+          sendJson(res, 500, { error: 'Could not save provider settings' })
+          return
+        }
+        saved = updated
+        if (previous.transport !== next.transport) {
+          if (next.transport !== 'auto') status.reset(provider, next.transport)
+          if (next.transport === 'sse') closeIdleSockets(provider)
+        }
+        sendJson(res, 200, publicState(available))
+      },
     })
+    return () => { status.dispose(); unregister() }
+  }, 'codex-ws: /codex-ws/state')
 
-  ctx.effect(
-    () =>
-      ctx.webServer.register({
-        kind: 'exact',
-        path: STATE_PATH,
-        handler: async (req, res) => {
-          try {
-            if (rejected(req, res)) return
-            if (req.method === 'GET') {
-              sendJson(res, 200, await publicState())
-              return
-            }
-            if (req.method !== 'POST') {
-              res.statusCode = 405
-              res.setHeader('allow', 'GET, POST')
-              res.end()
-              return
-            }
-            const body: unknown = JSON.parse(await readBody(req))
-            if (!isRecord(body) ||
-                (!Object.hasOwn(body, 'transport') && !Object.hasOwn(body, 'fast'))) {
-              sendJson(res, 400, { error: 'transport or fast is required' })
-              return
-            }
-            const patch: Partial<ToggleState> = {}
-            if (Object.hasOwn(body, 'transport')) {
-              const transport = typeof body.transport === 'string' ? body.transport.toLowerCase() : ''
-              if (!isTransport(transport)) {
-                sendJson(res, 400, { error: `transport must be one of ${TRANSPORTS.join(', ')}` })
-                return
-              }
-              patch.transport = transport
-            }
-            if (Object.hasOwn(body, 'fast')) {
-              if (typeof body.fast !== 'boolean') {
-                sendJson(res, 400, { error: 'fast must be a boolean' })
-                return
-              }
-              patch.fast = body.fast
-            }
-            persistState(patch)
-            sendJson(res, 200, await publicState())
-          } catch (error) {
-            if (!res.headersSent) sendJson(res, 400, { error: error instanceof Error ? error.message : 'bad request' })
-            else res.end()
-          }
-        },
-      }),
-    `codex-ws: ${STATE_PATH}`,
-  )
+  return { routes, preferences, observe: status.observe }
 }

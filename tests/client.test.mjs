@@ -1,98 +1,112 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
 import vm from 'node:vm'
+import { createProviderStore } from '../src/client/adapter.ts'
 
-let plugin, Component, registration, cursor = 0
-let values = [], effects = [], provider = 'openai', model = 'gpt-6-astra', fail = false
-let server = {
-  transport: 'websocket', fast: false, providerAvailable: false,
-  defaultProvider: 'relay', defaultModel: 'custom-model',
-  providers: [
-    { provider: 'openai', endpoint: { baseURL: 'https://openai.example/v1', hasKey: true } },
-    { provider: 'relay', endpoint: { baseURL: 'https://relay.example/v1', hasKey: true } },
-    { provider: 'no-key', endpoint: { baseURL: 'https://missing.example/v1', hasKey: false } },
-  ],
-}
-const writes = []
-const React = {
-  createElement: (type, props, ...children) => ({ type, props, children }),
-  useState(initial) {
-    const i = cursor++
-    if (!(i in values)) values[i] = initial
-    return [values[i], (value) => { values[i] = value }]
-  },
-  useEffect(fn) { effects.push(fn) },
-  useCallback: (fn) => fn,
-  useSyncExternalStore: (_, snapshot) => snapshot(),
-}
-vm.runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
-  window: { __ModuleLoader__: { load: (entry) => { plugin = entry.factory(() => React) } } },
-  document: { getElementById: () => true },
-  localStorage: { getItem: () => null, setItem() {} },
-  URL, setTimeout: () => 0,
-  fetch: async (_, init) => {
-    if (init?.method === 'POST') {
-      const patch = JSON.parse(init.body)
-      writes.push(patch)
-      if (fail) return { ok: false, status: 500 }
-      server = { ...server, ...patch }
-    }
-    return { ok: true, json: async () => ({ ...server }) }
-  },
+const primary = { provider: 'relay', transport: 'websocket', fast: 'disabled' }
+const second = { provider: 'other', transport: 'sse', fast: 'fast' }
+const ok = providers => ({ ok: true, json: async () => ({ providers }) })
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+test('installed client registers the provider card and a read-only status before the model', async () => {
+  let plugin, dispose, selection = { provider: primary.provider, model: 'a/b' }
+  const slots = new Map()
+  const listeners = new Map()
+  const off = []
+  const listen = (name, cb) => { listeners.set(name, cb); return () => listeners.delete(name) }
+  const directory = { getSnapshot: () => ({ current: selection }), subscribe: () => () => {} }
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: value => [value, () => {}],
+    useSyncExternalStore(subscribe, snapshot) {
+      off.push(subscribe(() => {}))
+      return snapshot()
+    },
+  }
+  vm.runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+    window: {
+      __ModuleLoader__: { load: entry => { plugin = entry.factory(() => React) } },
+      addEventListener: listen, removeEventListener: name => listeners.delete(name),
+    },
+    document: { documentElement: { lang: 'zh-CN' } },
+    URLSearchParams, fetch: async () => ok([primary, second]),
+  })
+  plugin.apply({
+    slots: {
+      inject: (_, setup) => setup(),
+      register: (options, component) => slots.set(options.name, { component, options }),
+    },
+    effect: setup => { dispose = setup() }, on: listen, remote: { $on: listen },
+    modelDirectories: { directoryFor: id => {
+      if (id !== 'active') throw Error('detached')
+      return { store: directory }
+    } },
+  })
+  assert.deepEqual([...slots.keys()], ['settings.models.provider-card', 'conversation.input.right'])
+  const card = slots.get('settings.models.provider-card')
+  assert.equal(card.options.key, 'llm-pi-ai')
+  const status = slots.get('conversation.input.right')
+  const props = status.options.inject('active')
+  assert.equal(status.component(props), null)
+  await tick()
+  const label = () => {
+    const node = status.component(props)
+    const badge = node.type(node.props)
+    assert.equal(badge.type, 'span')
+    assert.equal(badge.props.onClick, undefined)
+    return badge.children[0]
+  }
+  assert.equal(label(), 'WS')
+  selection = { provider: 'other', model: 'a/b' }
+  assert.equal(label(), 'SSE')
+  selection = { provider: 'completions', model: 'a/b' }
+  assert.equal(status.component(props), null)
+  assert.equal(status.component(status.options.inject('closed')), null)
+  const view = (provider, configured = true) => card.component({ provider: { provider }, configured })
+  assert.equal(view('relay', false), null)
+  assert.equal(view('completions'), null)
+  const controls = view('relay').children[1]
+  assert.deepEqual(controls.children.map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
+    ['WebSocket', 'SSE', 'WS 优先'], ['禁用', 'Fast', 'Ultrafast'],
+  ])
+  for (const unsub of off) unsub()
+  dispose()
+  assert.equal(listeners.size, 0)
 })
-const face = { subscribe: (callback) => { face.listener = callback; return () => {} }, getSnapshot: () => ({ next: { provider, model } }) }
-plugin.apply({
-  slots: {
-    inject: (_, fn) => fn(),
-    register: (options, component) => { registration = options; Component = component },
-  },
-  sessions: { binding: () => ({ session: { projections: { faceOf: () => face } } }) },
+
+test('provider saves merge independent rows, preserve failed edits and ignore older reads', async t => {
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  let delayed
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    assert.equal(url, 'codex-ws/state')
+    if (!init) return ok([primary, second])
+    const update = JSON.parse(init.body)
+    calls.push(update)
+    if (update.fast === 'fast') return { ok: false, status: 500 }
+    if (update.provider === 'relay') return new Promise(resolve => { delayed = resolve })
+    return ok([primary, { ...second, ...update }])
+  }
+  const store = createProviderStore()
+  const unsub = store.subscribe(() => {})
+  await tick()
+  const first = store.save('relay', { fast: 'ultrafast' })
+  await store.save('other', { transport: 'auto' })
+  delayed(ok([{ ...primary, fast: 'ultrafast' }, second]))
+  await first
+  await assert.rejects(store.save('relay', { fast: 'fast' }))
+  assert.deepEqual(calls, [
+    { provider: 'relay', fast: 'ultrafast' }, { provider: 'other', transport: 'auto' }, { provider: 'relay', fast: 'fast' },
+  ])
+  assert.deepEqual(store.getSnapshot(), [{ ...primary, fast: 'ultrafast' }, { ...second, transport: 'auto' }])
+  globalThis.fetch = () => new Promise(resolve => { delayed = resolve })
+  const read = store.refresh()
+  globalThis.fetch = async () => ok([second])
+  await store.refresh()
+  delayed(ok([primary]))
+  await read
+  assert.deepEqual(store.getSnapshot(), [second])
+  unsub()
 })
-const { providerStore: store } = registration.inject('session-one')
-function render() { cursor = 0; return Component({ providerStore: store }) }
-assert.equal(render(), null)
-effects[0]()
-await new Promise((resolve) => setImmediate(resolve))
-let tree = render()
-assert.deepEqual(tree.children.map((node) => node.type), ['button', 'button'])
-assert.equal(tree.children[1].children[1], 'Fast')
-assert.equal(tree.children[1].props['aria-pressed'], false)
-const change = tree.children[1].props.onClick()
-assert.ok(render().children.every((node) => node.props.disabled))
-await change
-assert.deepEqual(writes.at(-1), { fast: true })
-assert.equal(render().children[1].props['aria-pressed'], true)
-await render().children[0].props.onClick()
-assert.deepEqual(writes.at(-1), { transport: 'sse' })
-assert.equal(render().children[1].props['aria-pressed'], true)
-fail = true
-await render().children[1].props.onClick()
-assert.equal(render().children[1].props['aria-pressed'], true, 'failed save preserves state')
-assert.equal(render().children[1].props['data-error'], 'true')
-provider = 'relay'
-assert.equal(render().children.length, 2, 'a supported third-party channel gets both buttons')
-assert.match(render().children[0].props.title, /relay\.example/)
-assert.doesNotMatch(render().children[0].props.title, /openai\.example/)
-for (const id of ['o3', 'claude-sonnet-4', 'custom/team-model', 'openai/gpt-5.4', null]) {
-  model = id
-  assert.equal(store.getSnapshot(), 'relay')
-  assert.equal(render().children.length, 2, 'the channel alone controls visibility for ' + id)
-}
-provider = 'anthropic'
-model = 'gpt-6-astra'
-assert.equal(render(), null, 'unsupported route remains hidden even with a GPT-like model name')
-provider = 'no-key'
-assert.match(render().children[0].props.title, /尚未解析到 API Key/)
-provider = null
-model = null
-assert.equal(render().children.length, 2, 'blank session uses the default provider')
-assert.match(render().children[0].props.title, /relay\.example/)
-provider = 'no-key'
-assert.match(render().children[0].props.title, /missing\.example/, 'selected provider wins even without a model')
-cursor = 0
-assert.equal(Component({}), null, 'missing projection binding stays hidden')
-let notifications = 0
-store.subscribe(() => { notifications += 1 })
-face.listener()
-assert.equal(notifications, 1)
-console.log('client.mjs: multi-provider visibility, model changes and interactions passed')

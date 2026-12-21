@@ -8,7 +8,6 @@ import type LlmRuntime from '@deepseek-ai/dsh-llm'
 interface OptionalServices {
   credentials: { resolve(key: string): Promise<{ value: unknown } | undefined> }
   launchEnvironment: { get(key: string): { value: unknown } | undefined }
-  agentDefaultModel: { currentSelection(): { provider: unknown; model: unknown } | undefined }
   attachments: {
     readImageRequest(ref: ImageAttachmentRef, target: ImageRequestTarget, signal?: AbortSignal): Promise<RequestImageAttachment>
   }

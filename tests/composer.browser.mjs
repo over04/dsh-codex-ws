@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +17,30 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const spec = process.env.DSH_PLUGIN_SPEC ?? root
 const env = { ...process.env, DEMO_PROVIDER_KEY: 'offline-test-only' }
 execFileSync(process.execPath, [cli, 'plugin', '--profile', 'web', 'add', spec, '--store-dir', store, '--ignore-scripts'], { env, cwd: dir })
+const { WebSocketServer } = createRequire(cli)('ws')
+const sockets = new WebSocketServer({ noServer: true })
+const requests = []
+let allowWS = false
+let handshakes = 0
+const reply = (method, body) => {
+  requests.push({ method, body })
+  const output = [{ type: 'message', role: 'assistant', id: 'msg', content: [{ type: 'output_text', text: 'Local ' + method + ' reply' }] }]
+  return JSON.stringify({ type: 'response.completed', response: { id: 'res_' + requests.length, status: 'completed', output } })
+}
+const relay = createServer(async (req, res) => {
+  if (req.method !== 'POST' || req.url !== '/v1/responses') return res.writeHead(404).end()
+  let body = ''
+  for await (const chunk of req) body += chunk
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  res.end('data: ' + reply('SSE', JSON.parse(body)) + '\n\n')
+})
+relay.on('upgrade', (req, socket, head) => {
+  handshakes++
+  if (!allowWS) return socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n')
+  sockets.handleUpgrade(req, socket, head, ws => ws.on('message', frame => ws.send(reply('WS', JSON.parse(frame)))))
+})
+relay.listen(0, '127.0.0.1')
+await once(relay, 'listening')
 const patch = join(dir, 'demo.patch.yml')
 await writeFile(patch, `- id: agent-default-model
   config:
@@ -28,10 +54,19 @@ await writeFile(patch, `- id: agent-default-model
         models:
           - id: custom-model
             name: Custom Model
-            contextWindow: 8192
+            contextWindow: 128000
             maxTokens: 1024
         apiKeyEnv: DEMO_PROVIDER_KEY
-        baseURL: http://127.0.0.1:1/v1
+        baseURL: http://127.0.0.1:${relay.address().port}/v1
+      completions-relay:
+        api: openai-completions
+        models:
+          - id: other-model
+            name: Other Model
+            contextWindow: 128000
+            maxTokens: 1024
+        apiKeyEnv: DEMO_PROVIDER_KEY
+        baseURL: http://127.0.0.1:${relay.address().port}/v1
 - id: session-telemetry-otel
   disabled: true
 - id: session-log-deepseek
@@ -66,45 +101,125 @@ try {
     const welcome = page.getByRole('button', { name: /^(继续|Continue|下一步)$/ })
     const input = page.locator('[data-composer-input]:visible').first()
     const card = page.locator('[data-composer-card]:visible').first()
-    const buttons = card.locator('.dsh-codex-ws-btn')
-    const transport = buttons.first()
-    const fast = buttons.nth(1)
+    const badge = card.locator('.dsh-codex-ws-status')
+    const button = name => page.getByRole('button', { name, exact: true })
+    const settings = page.getByRole('dialog', { name: '设置' })
+    const panel = settings.locator('.dsh-codex-ws')
+    const click = async target => mode === 'mobile' ? target.tap() : target.click()
+    const openSettings = async () => {
+      if (mode === 'mobile') await click(page.locator('[data-sidebar-opener]:visible'))
+      await click(button('账号菜单'))
+      await click(page.getByText('设置', { exact: true }).first())
+      await click(settings.getByText('模型', { exact: true }).first())
+      const edit = settings.getByRole('button', { name: /编辑 demo-relay/ })
+      await edit.waitFor()
+      assert.equal(await panel.isVisible(), false, 'keep the provider list free of controls')
+      await click(edit)
+      await panel.first().waitFor()
+      assert.deepEqual(await panel.locator('.label,button').allTextContents(), [
+        '传输方式', 'WebSocket', 'SSE', 'WS 优先', '加速模式', '禁用', 'Fast', 'Ultrafast',
+      ])
+      assert.equal(await panel.locator('.choices ~ *').count(), 0)
+      assert.equal(await panel.count(), 1)
+      const other = settings.getByRole('listitem').filter({ hasText: 'completions-relay' })
+      await other.waitFor()
+      assert.equal(await other.locator('.dsh-codex-ws').count(), 0)
+    }
+    const closeSettings = async () => {
+      await click(settings.getByRole('button', { name: '关闭', exact: true }))
+      await settings.waitFor({ state: 'hidden' })
+      if (mode === 'mobile') {
+        const sidebar = page.getByRole('dialog', { name: '导航' })
+        if (await sidebar.isVisible()) await click(sidebar.locator('[data-sidebar-toggle]'))
+        await sidebar.waitFor({ state: 'hidden' })
+      }
+    }
+    const selected = name => panel.getByRole('button', { name, exact: true, pressed: true }).waitFor()
+    const change = async name => {
+      await click(panel.getByRole('button', { name, exact: true }))
+      await selected(name)
+    }
+    const save = async (target, name) => {
+      if (process.argv[2]) await target.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
+    }
+    const status = async text => {
+      await badge.filter({ hasText: new RegExp('^' + text + '$') }).waitFor()
+      assert.equal(await badge.evaluate(el => el.closest('button') === null), true)
+      const model = card.getByRole('button', { name: /Custom Model/ })
+      const rect = await badge.boundingBox()
+      assert.ok(rect.x + rect.width <= (await model.boundingBox()).x + 1)
+    }
     try {
       if (await welcome.waitFor({ timeout: 4500 }).then(() => true, () => false)) {
         await welcome.click()
         await welcome.waitFor({ state: 'hidden' })
       }
       await input.waitFor()
-      await transport.waitFor()
-      assert.equal(await buttons.count(), 2)
-      assert.equal(await transport.innerText(), 'WS')
-      const save = async name => {
-        if (process.argv[2]) await card.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
-      }
-      await transport.click({ trial: true })
-      await save('ws')
-      const click = async (button, pressed) => {
-        if (mode === 'mobile') await button.tap()
-        else await button.click()
-        await button.and(page.locator('[data-pending="false"][aria-pressed="' + pressed + '"]')).waitFor()
-      }
-      await click(transport, false)
-      assert.equal(await transport.innerText(), 'SSE')
-      await click(fast, true)
-      await save('fast')
-      await page.evaluate(() => localStorage.removeItem('dsh-codex-ws:v4'))
+      await status('WS')
+      assert.equal(await card.locator('.dsh-codex-ws-btn').count(), 0)
+      await save(card, 'ws')
+      await openSettings()
+      await selected('WebSocket')
+      await selected('禁用')
+      const editProvider = provider => click(settings.getByRole('button', { name: new RegExp('编辑 ' + provider) }))
+      const cancel = () => click(settings.getByRole('button', { name: '取消', exact: true }))
+      await click(settings.getByText(/^(高级设置|自定义设置)$/).first())
+      const protocol = settings.getByRole('combobox', { name: 'API 协议' })
+      await protocol.selectOption('openai-completions')
+      await panel.waitFor({ state: 'hidden' })
+      await protocol.selectOption('openai-responses')
+      await panel.waitFor()
+      await cancel()
+      await panel.waitFor({ state: 'hidden' })
+      await editProvider('completions-relay')
+      assert.equal(await panel.isVisible(), false, 'editing another protocol keeps controls hidden')
+      await cancel()
+      await editProvider('demo-relay')
+      await change('SSE')
+      await change('Fast')
+      await closeSettings()
+      await status('SSE')
       await page.reload({ waitUntil: 'domcontentloaded' })
-      await fast.waitFor()
-      assert.equal(await transport.innerText(), 'SSE')
-      assert.equal(await fast.getAttribute('aria-pressed'), 'true')
-      await click(fast, false)
-      await click(transport, true)
+      await status('SSE')
+      await openSettings()
+      await selected('SSE')
+      await selected('Fast')
+      await change('WS 优先')
+      await change('Ultrafast')
+      await save(panel, 'fast')
+      await closeSettings()
+      await status('WS')
+      if (mode === 'desktop') {
+        const send = async (transport, message) => {
+          await input.fill(message)
+          await click(button('发送消息'))
+          await page.getByText('Local ' + transport + ' reply', { exact: true }).first().waitFor()
+          await status(transport)
+          assert.ok(requests.some(req => req.method === transport && req.body.service_tier === 'ultrafast'))
+        }
+        await send('SSE', 'First local test')
+        assert.ok(handshakes > 0)
+        allowWS = true
+        await send('WS', 'Second local test')
+      }
+      await openSettings()
+      await change('禁用')
+      await change('WebSocket')
+      await closeSettings()
+      await status('WS')
       assert.deepEqual(errors, [])
-      console.log(mode, 'WS → SSE, Fast, reload and restore passed')
+      console.log(mode, 'provider controls, protocol filter, reload, read-only status and restore passed')
+    } catch (error) {
+      console.log('UI errors', errors, 'handshakes', handshakes, 'requests', requests.map(r => r.method))
+      console.log((await page.locator('body').ariaSnapshot()).slice(-1300))
+      throw error
     } finally { await page.close() }
   }
 } finally {
   await browser?.close()
   server.kill('SIGTERM')
   await exited
+  for (const socket of sockets.clients) socket.terminate()
+  sockets.close()
+  relay.close()
 }

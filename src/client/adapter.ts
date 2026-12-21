@@ -1,28 +1,34 @@
 import type { ReactElement } from 'react'
-import { isRecord, isTransport, record, type Endpoint, type PublicState } from '../shared/contracts.ts'
+import { isProviderState, isRecord, type Preferences, type ProviderState } from '../shared/contracts.ts'
 
-interface Projection {
+interface Directory {
   subscribe(onChange: () => void): () => void
   getSnapshot(): unknown
 }
-interface ToggleProps {
-  providerStore?: ReturnType<typeof providerStoreOf>
+export interface CardProps {
+  provider: { provider: string }
+  configured: boolean
+}
+export interface StatusProps {
+  sessionId?: string
+  directory?: Directory
 }
 
 interface WebContext {
-  slots?: {
+  slots: {
     inject(name: string, setup: () => unknown): void
-    register(options: {
+    register<Props>(options: {
       name: string
-      id: string
-      order: number
-      label: string
-      inject(sessionId: unknown): ToggleProps
-    }, component: (props: ToggleProps) => ReactElement | null): unknown
+      key?: string
+      id?: string
+      order?: number
+      inject?(sessionId: unknown): Props
+    }, component: (props: Props) => ReactElement | null): unknown
   }
-  sessions: {
-    binding(id: string): { session: { projections: { faceOf(name: string): Projection | undefined } } }
-  }
+  modelDirectories: { directoryFor(sessionId: string): { store: Directory } }
+  remote: { $on(name: string, callback: () => void): () => void }
+  on(name: string, callback: () => void): () => void
+  effect(setup: () => () => void, label: string): void
 }
 
 declare global {
@@ -39,59 +45,86 @@ declare global {
   }
 }
 
-const stringOrNull = (value: unknown) => typeof value === 'string' ? value : null
-
-function providerStoreOf(source: Projection) {
-  return {
-    subscribe: (onChange: () => void) => source.subscribe(onChange),
-    getSnapshot() {
-      const selection = record(record(source.getSnapshot()).next)
-      return stringOrNull(selection.provider)
-    },
-  }
-}
-
-export function registerToggle(ctx: WebContext, component: (props: ToggleProps) => ReactElement | null) {
+export function registerViews(ctx: WebContext, Card: (props: CardProps) => ReactElement | null,
+  Status: (props: StatusProps) => ReactElement | null, refresh: () => void) {
   const { slots } = ctx
   if (typeof slots?.inject !== 'function' || typeof slots.register !== 'function') return
-  const name = 'conversation.input.right'
-  slots.inject(name, () => slots.register({
-    name, id: 'codex-ws-transport', order: 40, label: 'Codex WS',
+  const card = 'settings.models.provider-card'
+  slots.inject(card, () => slots.register({ name: card, key: 'llm-pi-ai' }, Card))
+  const right = 'conversation.input.right'
+  slots.inject(right, () => slots.register<StatusProps>({
+    name: right, id: 'codex-ws-status', order: 1000,
     inject(sessionId) {
       if (typeof sessionId !== 'string') return {}
       try {
-        const face = ctx.sessions.binding(sessionId).session.projections.faceOf('modelSelection')
-        if (typeof face?.subscribe === 'function' && typeof face.getSnapshot === 'function') {
-          return { providerStore: providerStoreOf(face) }
-        }
-      } catch { /* Sessions may detach before the slot unmounts. */ }
-      return {}
+        const directory = ctx.modelDirectories.directoryFor(sessionId).store
+        return { sessionId, directory }
+      } catch { return {} } // A session may detach while its composer is unmounting.
     },
-  }, component))
-}
+  }, Status))
 
-function isEndpoint(value: unknown): value is Endpoint {
-  return isRecord(value) && typeof value.baseURL === 'string' && typeof value.hasKey === 'boolean'
-}
-
-type ViewState = Pick<PublicState, 'transport' | 'fast' | 'providers' | 'defaultProvider'>
-export type { ToggleProps, ViewState }
-
-/** Normalize both the current response and the original single-provider cache. */
-export function readState(value: unknown): ViewState | null {
-  if (!isRecord(value) || !isTransport(value.transport)) return null
-  const providers: ViewState['providers'] = []
-  if (Array.isArray(value.providers)) {
-    for (const item of value.providers) {
-      if (isRecord(item) && typeof item.provider === 'string' && isEndpoint(item.endpoint)) {
-        providers.push({ provider: item.provider, endpoint: item.endpoint })
-      }
+  ctx.effect(() => {
+    const disposers = [
+      ctx.remote.$on('settings/document-updated', refresh),
+      ctx.remote.$on('llm/adapters-updated', refresh),
+      ctx.on('connection/reset', refresh),
+    ]
+    window.addEventListener('focus', refresh)
+    return () => {
+      window.removeEventListener('focus', refresh)
+      for (const dispose of disposers) dispose()
     }
-  } else if (value.providerAvailable !== false && isEndpoint(value.endpoint)) {
-    providers.push({ provider: 'openai', endpoint: value.endpoint })
+  }, 'codex-ws: refresh provider settings')
+}
+
+export const STATE_ROUTE = 'codex-ws/state'
+
+async function request(init?: RequestInit) {
+  const response = await fetch(STATE_ROUTE, init)
+  if (!response.ok) throw Error('Provider settings unavailable')
+  const value: unknown = await response.json()
+  if (!isRecord(value) || !Array.isArray(value.providers) || !value.providers.every(isProviderState)) {
+    throw Error('Unexpected provider settings')
   }
+  return value.providers
+}
+
+/** The settings cards and the read-only composer observe the same host snapshot. */
+export function createProviderStore() {
+  let snapshot: ProviderState[] = []
+  let revision = 0
+  const listeners = new Set<() => void>()
+  const publish = (rows: ProviderState[]) => {
+    snapshot = rows
+    for (const listener of listeners) listener()
+  }
+
+  async function refresh() {
+    if (!listeners.size) return
+    const version = ++revision
+    const rows = await request().catch(() => [])
+    if (version === revision) publish(rows)
+  }
+
+  async function save(provider: string, patch: Partial<Preferences>) {
+    const rows = await request({
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ provider, ...patch }),
+    })
+    const updated = rows.find(row => row.provider === provider)
+    if (!updated) throw Error('Provider unavailable')
+    // Only merge the edited row. Concurrent writes to different cards can arrive out of order.
+    revision++
+    publish(snapshot.map(row => row.provider === provider ? updated : row))
+  }
+
   return {
-    transport: value.transport, fast: value.fast === true, providers,
-    defaultProvider: stringOrNull(value.defaultProvider),
+    refresh, save,
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      if (listeners.size === 1) void refresh()
+      return () => { listeners.delete(listener) }
+    },
   }
 }

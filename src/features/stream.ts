@@ -1,6 +1,6 @@
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { Settings } from '../host/config.ts'
-import type { Transport } from '../shared/contracts.ts'
+import type { ActiveTransport, Transport } from '../shared/contracts.ts'
 import { ResponseStreamMapper, buildCreateBody, projectOptions, abortedFinish, errorFinish, type Projection } from './responses.ts'
 import { runTransport, TransportError } from './transport.ts'
 
@@ -21,6 +21,7 @@ export async function* interceptedStream(
   options: GenerateOptions,
   resolveRuntime: () => Promise<{ settings: Settings; transport: Transport }>,
   projection: Projection,
+  onTransport?: (transport: ActiveTransport) => void,
 ): AsyncGenerator<StreamChunk> {
   let secret: string | undefined
   let transport: Transport | undefined
@@ -43,7 +44,7 @@ export async function* interceptedStream(
     signal?.throwIfAborted()
     const { body, requestId } = buildCreateBody(settings, projected, { transport, profile: projection.profile })
     let finish: StreamChunk | undefined
-    for await (const event of runTransport(settings, transport, { body, requestId, sessionId, provider, purpose, signal })) {
+    for await (const event of runTransport(settings, transport, { body, requestId, sessionId, provider, purpose, signal, onTransport })) {
       signal?.throwIfAborted()
       for (const chunk of mapper.handleEvent(event)) {
         signal?.throwIfAborted()
@@ -69,7 +70,7 @@ export async function* interceptedStream(
     }
     if (error instanceof TransportError && error.phase === 'connect' && transport === 'websocket') {
       yield errorFinish(new TransportError(
-        error.message + ' — WebSocket 连接失败，可在输入框切到 SSE，或将插件 transport 设为 auto',
+        error.message + ' — WebSocket 连接失败，可在「设置 → 模型」中将该渠道切换为 SSE 或 WebSocket 优先',
         { code: error.code },
       ), { secret })
       return

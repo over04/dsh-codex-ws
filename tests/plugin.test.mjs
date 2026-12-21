@@ -7,7 +7,7 @@ import { Config, apply, inject, name } from 'dsh-codex-ws'
 test('installed exports retain the Cordis identity, Web entry, locales and icon', () => {
   assert.equal(name, 'codex-ws')
   assert.equal(typeof apply, 'function')
-  assert.equal(Config.dict.transport.meta.default, 'websocket')
+  assert.equal(Config.dict.transport, undefined, 'transport is edited only on Responses provider cards')
   assert.ok(inject.includes('llm'))
   const readExport = key => readFileSync(fileURLToPath(import.meta.resolve('dsh-codex-ws/' + key)), 'utf8')
   assert.match(readExport('client'), /__ModuleLoader__/)

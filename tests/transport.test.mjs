@@ -5,7 +5,7 @@ import { interceptedStream } from '../src/features/stream.ts'
 import { resolveSettings } from '../src/host/config.ts'
 
 const settings = { ...resolveSettings({ baseURL: 'https://relay.invalid/v1', apiKey: 'test-only' }),
-  fast: false, connectTimeoutMs: 80, streamIdleTimeoutMs: 100 }
+  fast: 'disabled', connectTimeoutMs: 80, streamIdleTimeoutMs: 100 }
 const req = { sessionId: 'same', requestId: 'r', provider: 'a', body: { input: [{ role: 'user', content: 'A' }] } }
 const options = { provider: 'a', model: 'custom', sessionId: 'same', messages: [{ role: 'user', content: [{ type: 'text', text: 'A' }] }] }
 const snapshot = (id, text) => ({ type: 'response.completed', response: { id, output: [
@@ -184,4 +184,18 @@ test('cancellation while a DSH credential is pending terminates without opening 
   assert.equal(chunks.length, 1)
   assert.equal(chunks[0].reason.kind, 'aborted')
   assert.equal(connections.length, 0)
+})
+
+test('switching a provider to SSE leaves other providers and their continuations intact', async () => {
+  const seen = []
+  install(deliver(snapshot('a', 'one')), deliver(snapshot('b', 'two')), deliver(snapshot('b2', 'three')))
+  await run({ ...req, onTransport: mode => seen.push(mode) })
+  await run({ ...req, provider: 'b' })
+  closeIdleSockets('a')
+  assert.equal(connections[0].readyState, 3)
+  assert.equal(connections[1].readyState, 1)
+  await run({ ...extend('b', 'two'), provider: 'b' })
+  assert.equal(sent[2].socket, connections[1])
+  assert.equal(sent[2].body.previous_response_id, 'b')
+  assert.deepEqual(seen, ['websocket'])
 })

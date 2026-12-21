@@ -1,7 +1,7 @@
 {
   "name": "dsh-codex-ws",
   "version": "0.0.1",
-  "description": "在 DSH 对话输入框切换 WS、SSE 和 Fast 模式。",
+  "description": "在 DSH 模型设置中为各个 OpenAI Responses 提供商配置传输方式和加速档位。",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
@@ -34,7 +34,9 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-conversation"
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-settings-models"
       ]
     }
   },

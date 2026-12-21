@@ -155,7 +155,8 @@ export function buildCreateBody(
   const effort = wireEffort(options.reasoningEffort ?? profile.reasoning, record(modelProfile).reasoningEfforts)
   const body: CreateBody = {
     model: options.model,
-    ...(settings.fast === true ? { service_tier: 'priority' } : {}),
+    ...(settings.fast === 'fast' ? { service_tier: 'priority' } : {}),
+    ...(settings.fast === 'ultrafast' ? { service_tier: 'ultrafast' } : {}),
     store: false,
     instructions: instructions.length > 0 ? instructions.join('\n\n') : undefined,
     input: items,

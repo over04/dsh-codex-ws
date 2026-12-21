@@ -1,21 +1,29 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { test } from 'node:test'
 import { apply } from '../lib/index.js'
 import { buildCreateBody } from '../src/features/responses.ts'
 import { configFingerprint } from '../src/features/continuation.ts'
 
-process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-fast-'))
-function setup() {
+function setup(ids = ['openai', 'relay']) {
   let listener, handler
+  const profiles = Object.fromEntries(ids.map(id => [id, { api: 'openai-responses', apiKeyEnv: 'TEST_KEY' }]))
   apply({
     on: (_, fn) => { listener = fn }, effect: (fn) => fn(),
     webServer: { register: (entry) => { handler = entry.handler } },
-    llm: { listProviders: () => [{ id: 'openai' }] },
+    llm: {
+      listProviders: () => Object.keys(profiles).map(id => ({ id })),
+      listConfigurableProviders: () => Object.keys(profiles).map(provider => ({
+        provider, settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider],
+      })),
+    },
+    settings: { describe: () => [{ ns: 'llm-pi-ai', value: { providers: profiles } }] },
   }, { apiKey: 'test-only', baseURL: 'https://example.invalid/v1' })
   return {
-    stream: (provider = 'openai') => listener({ provider, model: 'test', messages: [], tools: [] }, () => 'next'),
+    profiles,
+    stream: (provider = 'openai', model = 'test') => listener({ provider, model, messages: [], tools: [] }, () => 'next'),
     async request(body) {
       const res = { setHeader() {}, end(text) { this.body = JSON.parse(text) } }
       await handler({ method: body === undefined ? 'GET' : 'POST', on(event, fn) {
@@ -26,41 +34,82 @@ function setup() {
     },
   }
 }
-const app = setup()
-assert.equal((await app.request()).fast, false)
-assert.equal((await app.request({ fast: true })).transport, 'websocket')
-assert.equal((await app.request({ transport: 'sse' })).fast, true)
-assert.equal(app.stream('anthropic'), 'next')
-for (const body of [{}, null, [], { fast: 'true' }, { fast: null }, { fast: 1 }, { fast: false, transport: 'bad' }]) {
-  assert.equal((await app.request(body)).status, 400)
-  assert.equal((await app.request()).fast, true)
-}
-assert.equal((await setup().request()).fast, true, 'restart restores fast')
-assert.deepEqual(JSON.parse(readFileSync(join(process.env.DSH_HOME, 'codex-ws/state.json'))), { transport: 'sse', fast: true })
 
-const originalFetch = globalThis.fetch
-let captured
-try {
-  globalThis.fetch = async (url, init) => {
-    captured = JSON.parse(init.body)
-    return new Response('data: {"type":"response.completed","response":{"id":"test","output":[]}}\n\n', {
-      headers: { 'content-type': 'text/event-stream' },
-    })
+test('provider preferences survive restart, reject unscoped edits and ignore inactive protocols', async () => {
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-fast-'))
+  const app = setup()
+  const provider = 'openai'
+  assert.deepEqual((await app.request()).providers[0], { provider, transport: 'websocket', fast: 'disabled' })
+  await app.request({ provider, fast: 'ultrafast' })
+  await app.request({ provider, transport: 'sse' })
+  const desired = [
+    { provider, transport: 'sse', fast: 'ultrafast' },
+    { provider: 'relay', transport: 'websocket', fast: 'disabled' },
+  ]
+  for (const body of [{}, null, [], { fast: true }, { transport: 'auto' }, { provider }, { provider, fast: true },
+    { provider, fast: null }, { provider, fast: 'turbo', transport: 'auto' }, { provider, fast: 'fast', transport: 'bad' },
+    { provider, model: 'one', fast: 'disabled' }, { provider: 5, fast: 'fast' }]) {
+    assert.equal((await app.request(body)).status, 400)
   }
-  const chunks = []
-  for await (const chunk of app.stream()) chunks.push(chunk)
-  assert.equal(captured.service_tier, 'priority')
-  assert.equal(captured.stream, true)
-  assert.ok(chunks.some((c) => c.type === 'finish'))
-} finally { globalThis.fetch = originalFetch }
-assert.equal((await app.request({ fast: false })).transport, 'sse')
-assert.equal(app.stream(), 'next', 'SSE without fast preserves original adapter')
-assert.equal((await setup().request()).fast, false)
-for (const transport of ['websocket', 'auto', 'sse']) {
-  const normal = buildCreateBody({ verbosity: '', fast: false }, { model: 'test' }, { transport }).body
-  const fast = buildCreateBody({ verbosity: '', fast: true }, { model: 'test' }, { transport }).body
-  assert.equal(fast.service_tier, 'priority')
-  assert.ok(!Object.hasOwn(normal, 'service_tier'))
-  assert.notEqual(configFingerprint(normal), configFingerprint(fast), 'toggle invalidates continuation')
-}
-console.log('fast.mjs: all assertions passed')
+  assert.deepEqual((await setup().request()).providers, desired)
+  assert.deepEqual(JSON.parse(readFileSync(join(process.env.DSH_HOME, 'codex-ws/state.json'))), { providers: [desired[0]] })
+  app.profiles.openai.api = 'openai-completions'
+  assert.deepEqual((await app.request()).providers, [desired[1]])
+  assert.equal((await app.request({ provider, fast: 'fast' })).status, 404)
+  assert.equal(app.stream(), 'next')
+  delete app.profiles.openai.api
+  assert.equal(app.stream(), 'next')
+  app.profiles.openai.api = 'openai-responses'
+  assert.deepEqual((await app.request()).providers, desired)
+  assert.equal(app.stream('anthropic'), 'next')
+  const originalFetch = globalThis.fetch
+  const captured = []
+  try {
+    globalThis.fetch = async (_, init) => {
+      captured.push(JSON.parse(init.body))
+      return new Response('data: {"type":"response.completed","response":{"id":"test","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}\n\n')
+    }
+    for (const model of ['custom', 'a/b']) {
+      const chunks = await Array.fromAsync(app.stream(provider, model))
+      assert.ok(chunks.some(c => c.type === 'finish' && c.reason.kind === 'stop'), JSON.stringify(chunks))
+    }
+    assert.deepEqual(captured.map(b => [b.model, b.service_tier, b.stream]), [
+      ['custom', 'ultrafast', true], ['a/b', 'ultrafast', true],
+    ])
+  } finally { globalThis.fetch = originalFetch }
+  await app.request({ provider, fast: 'disabled' })
+  assert.equal(app.stream(), 'next', 'SSE without acceleration uses the native adapter')
+  assert.equal(typeof app.stream('relay')[Symbol.asyncIterator], 'function')
+  assert.equal((await setup().request()).providers[0].fast, 'disabled')
+})
+
+test('legacy global boolean is migrated once, never applied to a later provider', async () => {
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-migrate-'))
+  const dir = join(process.env.DSH_HOME, 'codex-ws')
+  mkdirSync(dir)
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ transport: 'auto', fast: true }))
+  assert.deepEqual((await setup(['relay']).request()).providers, [{ provider: 'relay', transport: 'auto', fast: 'fast' }])
+  assert.deepEqual((await setup().request()).providers, [
+    { provider: 'openai', transport: 'websocket', fast: 'disabled' },
+    { provider: 'relay', transport: 'auto', fast: 'fast' },
+  ])
+})
+
+test('failed disk write keeps the previous provider settings', async () => {
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-save-'))
+  writeFileSync(join(process.env.DSH_HOME, 'codex-ws'), 'not a directory')
+  const app = setup()
+  const initial = await app.request()
+  assert.equal((await app.request({ provider: 'relay', fast: 'ultrafast' })).status, 500)
+  assert.deepEqual(await app.request(), initial)
+})
+
+test('each speed has a distinct wire payload and continuation fingerprint on all transports', () => {
+  for (const transport of ['websocket', 'auto', 'sse']) {
+    const build = fast => buildCreateBody({ verbosity: '', fast }, { model: 'test' }, { transport }).body
+    const bodies = ['disabled', 'fast', 'ultrafast'].map(build)
+    assert.equal(Object.hasOwn(bodies[0], 'service_tier'), false)
+    assert.deepEqual(bodies.map(body => body.service_tier), [undefined, 'priority', 'ultrafast'])
+    assert.equal(new Set(bodies.map(configFingerprint)).size, 3)
+  }
+})

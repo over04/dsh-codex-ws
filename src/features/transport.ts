@@ -1,6 +1,6 @@
 import { poolKey, continuationBody, commitContinuation, missingPreviousResponse } from './continuation.ts'
 import { eventError, nonempty, parseEvent, terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
-import { isRecord, record, type Fields, type Transport } from '../shared/contracts.ts'
+import { isRecord, record, type ActiveTransport, type Fields, type Transport } from '../shared/contracts.ts'
 import type { Settings } from '../host/config.ts'
 import { providerHeaders } from '../host/attribution.ts'
 
@@ -14,12 +14,14 @@ interface Request {
   provider?: string
   purpose?: string
   signal?: AbortSignal
+  onTransport?: (transport: ActiveTransport) => void
 }
 interface Lease {
   key: string
   socket: Socket
   createdAt: number
-  generation: number
+  provider?: string
+  generation: symbol
   continuation: ReturnType<typeof commitContinuation>
   timer?: NodeJS.Timeout
   retire?: () => void
@@ -72,7 +74,7 @@ function requestHeaders(settings: Settings, { requestId, body }: Request) {
 // Only idle leases are retained globally. Acquisition removes a lease before any await,
 // so concurrent requests (including within one session) always own separate sockets.
 const idle = new Set<Lease>()
-let generation = 0
+const generations = new Map<string | undefined, symbol>()
 function remove(entry: Lease, close = false) {
   idle.delete(entry)
   clearTimeout(entry.timer)
@@ -84,7 +86,7 @@ function remove(entry: Lease, close = false) {
   if (close) { entry.continuation = null; closeSocket(entry.socket) }
 }
 function release(entry: Lease, keep: boolean) {
-  if (!keep || entry.generation !== generation || !reusable(entry)) { remove(entry, true); return }
+  if (!keep || entry.generation !== generations.get(entry.provider) || !reusable(entry)) { remove(entry, true); return }
   idle.add(entry)
   entry.retire = () => remove(entry, true)
   for (const type of ['error', 'close', 'message']) entry.socket.addEventListener(type, entry.retire)
@@ -110,7 +112,8 @@ async function acquire(settings: Settings, request: Request, fresh: boolean) {
     }
     if (available) { remove(available); return { entry: available, body } }
   }
-  const epoch = generation
+  const epoch = generations.get(provider) ?? Symbol()
+  generations.set(provider, epoch)
   const createdAt = Date.now()
   const socket = await connect(settings, request).catch(error => {
     if (fresh && error instanceof TransportError && error.phase === 'connect') {
@@ -119,7 +122,7 @@ async function acquire(settings: Settings, request: Request, fresh: boolean) {
     }
     throw error
   })
-  const entry: Lease = { key, socket, createdAt, generation: epoch, continuation: null }
+  const entry: Lease = { key, socket, createdAt, provider, generation: epoch, continuation: null }
   return { entry, body }
 }
 function connect(settings: Settings, request: Request): Promise<Socket> {
@@ -262,6 +265,7 @@ export async function* websocketEvents(settings: Settings, request: Request) {
     const finished: Fields[] = []
     let consistent = true
     try {
+      request.onTransport?.('websocket')
       for await (const event of exchange(entry, settings, body, fresh, request.signal)) {
         const terminal = terminalType(event)
         if (!fresh && !emittedOutput && terminal === 'failed') {
@@ -306,9 +310,13 @@ export async function* websocketEvents(settings: Settings, request: Request) {
   }
 }
 
-export function closeIdleSockets() {
-  generation++ // In-flight leases from the previous mode may finish but cannot repopulate the pool.
-  for (const entry of [...idle]) remove(entry, true)
+export function closeIdleSockets(provider?: string) {
+  // In-flight requests can finish, but cannot repopulate a disabled provider's pool.
+  if (provider === undefined) generations.clear()
+  else generations.delete(provider)
+  for (const entry of [...idle]) {
+    if (provider === undefined || entry.provider === provider) remove(entry, true)
+  }
 }
 
 // SSE is used for Fast over HTTP and for auto before any WebSocket send.
@@ -339,6 +347,7 @@ export async function* sseEvents(settings: Settings, request: Request) {
   signal?.addEventListener('abort', cancel, { once: true })
   try {
     arm()
+    request.onTransport?.('sse')
     const response = await fetch(settings.sseUrl, {
       method: 'POST', redirect: 'error', headers, body: JSON.stringify({ ...body, stream: true }), signal: controller.signal,
     })

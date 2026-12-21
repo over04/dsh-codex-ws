@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "Switch between WebSocket and SSE and toggle Fast mode using the selected provider’s endpoint and credentials."
+    "description": "Configure WebSocket, SSE, automatic fallback, and Fast or Ultrafast per OpenAI Responses provider in Models settings."
   }
 }

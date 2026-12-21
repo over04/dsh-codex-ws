@@ -42,6 +42,7 @@ const tools = [{ name: 'add', description: 'example', parameters: { type: 'objec
 const disposers = []
 const profile = { baseURL, apiKeyEnv: 'RELAY_KEY', api: 'openai-responses' }
 let key = 'offline-test-key'
+let handler
 try {
   class Route extends LlmAdapter {
     async resolveModel(provider, id) { return { provider, id, name: id, defaultMaxTokens: 256 } }
@@ -54,7 +55,7 @@ try {
   apply({
     llm, on: (name, listener) => disposers.push(ctx.on(name, listener)),
     effect: (setup, label) => disposers.push(ctx.effect(setup, label)),
-    webServer: { register() { return () => {} } },
+    webServer: { register(route) { handler = route.handler; return () => {} } },
     settings: { describe: () => [{ ns: 'llm-pi-ai', value: { providers: { [provider]: profile } } }] },
     get: name => name === 'credentials' ? { resolve: async ref => ref === 'RELAY_KEY' ? { value: key } : undefined } : undefined,
   }, { transport: 'websocket' })
@@ -146,7 +147,19 @@ try {
   assert.notEqual(requests[6].socket, requests[7].socket)
   assert.equal(actions.length, 0)
   assert.equal(requests.length, 8)
-  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'real llm/stream, WS headers, tool continuation, auxiliary call, recovery, key rotation, binary, abort and disconnect passed')
+  assert.equal(body.service_tier, undefined)
+  for (const [fast, expected] of [['fast', 'priority'], ['ultrafast', 'ultrafast'], ['disabled', undefined]]) {
+    const res = { setHeader() {}, end() {} }
+    await handler({ method: 'POST', on(event, cb) {
+      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider, fast, transport: 'auto' })))
+      if (event === 'end') cb()
+    } }, res)
+    assert.equal(res.statusCode, 200)
+    actions.push(send(completed(fast, [message(fast)])))
+    assert.equal((await run([user('speed')])).finish.kind, 'stop')
+    assert.equal(requests.at(-1).body.service_tier, expected)
+  }
+  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'real llm/stream, WS headers, tool continuation, auxiliary call, recovery, key rotation, binary, abort, disconnect and all speed tiers passed')
 } finally {
   for (const dispose of disposers.reverse()) await dispose()
   for (const socket of connections) socket.terminate()

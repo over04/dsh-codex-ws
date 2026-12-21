@@ -1,6 +1,6 @@
 # Codex WS · DSH Web
 
-在电脑或手机的对话输入框里切换 WS、SSE 和 Fast 模式。
+为每个 OpenAI Responses 提供商单独配置传输方式和加速模式。
 
 [![DSH >=0.2.2-rc.5 <0.3.0-0 || 0.3.0-rc.4](https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.5%20%3C0.3.0--0%20%7C%7C%200.3.0--rc.4-6d28d9)](docs/compatibility.md)
 
@@ -16,11 +16,11 @@ dsh plugin --profile web add git+https://github.com/over04/dsh-codex-ws.git#dev
 
 ## 使用
 
-在 DSH 中选择 **OpenAI Responses** 协议，并确认服务商支持 **WebSocket** 连接。
+打开 **设置 → 模型**，在已配置 **OpenAI Responses** 协议和 API 密钥的提供商旁点击 **编辑**。
 
-| 截图 | 介绍 |
+| 截图 | 操作 |
 | --- | --- |
-| <a href="docs/screenshots/ws.webp"><img src="docs/screenshots/ws.webp" alt="WS 已开启" width="280"></a> | **WS / SSE**<br>点击切换传输方式，默认使用 WS。 |
-| <a href="docs/screenshots/fast.webp"><img src="docs/screenshots/fast.webp" alt="Fast 已开启" width="280"></a> | **Fast**<br>开启后请求优先处理，默认关闭。<br>需服务商支持，可能额外收费。 |
+| <a href="docs/screenshots/fast.webp"><img src="docs/screenshots/fast.webp" alt="提供商编辑中的传输方式与加速模式" width="280"></a> | **传输方式**可选 WebSocket、SSE 或 WS 优先。WS 优先在建连失败时回退到 SSE。<br>**加速模式**可选禁用、Fast 或 Ultrafast。 |
+| <a href="docs/screenshots/ws.webp"><img src="docs/screenshots/ws.webp" alt="会话中模型名左侧的 WS 标记" width="280"></a> | 在模型名左侧查看 **WS** 或 **SSE**。选择 WS 优先后，首次请求前显示 WS，发起请求后显示实际使用的方式。 |
 
-所有会话共用这两个开关。设置从下一次请求生效，重启后保留。
+选项切换后自动保存，从下一次请求生效。同一提供商下的所有模型共用设置。

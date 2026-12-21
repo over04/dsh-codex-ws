@@ -17,7 +17,7 @@ const entry = (provider) => ({
 })
 const entries = ['openai', 'alpha', 'beta', 'completions', 'anthropic', 'openai-codex', 'custom-auth', 'ambient-only'].map(entry)
 const profiles = {
-  openai: { baseURL: 'https://openai.example/v1', apiKeyEnv: 'OPENAI_TEST_KEY' },
+  openai: { api: 'openai-responses', baseURL: 'https://openai.example/v1', apiKeyEnv: 'OPENAI_TEST_KEY' },
   alpha: { baseURL: 'https://alpha.example/v1', apiKeyEnv: 'ALPHA_KEY', api: 'openai-responses' },
   beta: { baseURL: 'https://beta.example/v1/', apiKeyEnv: 'BETA_KEY', api: 'openai-responses' },
   completions: { baseURL: 'https://completions.example/v1', apiKeyEnv: 'COMPLETIONS_KEY', api: 'openai-completions' },
@@ -29,7 +29,11 @@ const profiles = {
 entries.find(({ provider }) => provider === 'openai-codex').nativeAuth = { env: [], oauth: true }
 const registered = entries.map(({ provider }) => ({ id: provider }))
 const routes = eligibleProviderRoutes(entries, registered, (item) => profiles[item.provider])
-assert.deepEqual(routes.map(({ provider }) => provider), ['openai', 'alpha', 'beta', 'completions'])
+assert.deepEqual(routes.map(({ provider }) => provider), ['openai', 'alpha', 'beta'])
+const standalone = { ...entry('beta'), settingsNs: 'my-provider-row', settingsPath: [] }
+assert.equal(eligibleProviderRoutes([standalone], registered, () => profiles.beta)[0].provider, 'beta')
+const overridden = eligibleProviderRoutes(entries, registered, item => profiles[item.provider], true)
+assert.deepEqual(overridden.map(({ provider }) => provider), ['openai', 'alpha', 'beta', 'ambient-only'])
 assert.equal(eligibleProviderRoutes(entries, registered.filter(({ id }) => id !== 'alpha'), (item) => profiles[item.provider]).some(({ provider }) => provider === 'alpha'), false)
 
 const credentials = {
@@ -58,12 +62,9 @@ apply({
       resolvedRefs.push(ref)
       return credentials[ref] === undefined ? undefined : { value: credentials[ref] }
     },
-  } : name === 'agentDefaultModel' ? {
-    currentSelection: () => ({ provider: 'alpha', model: 'openai/gpt-6' }),
   } : undefined,
-}, { transport: 'sse', fast: true })
+}, { transport: 'sse' })
 
-let stateResponse
 const state = async (method, body) => {
   let payload
   await handler({
@@ -75,22 +76,16 @@ const state = async (method, body) => {
   }, { setHeader() {}, end(text) { payload = JSON.parse(text) } })
   return payload
 }
-stateResponse = await state('POST', { fast: true, transport: 'sse' })
-assert.equal(stateResponse.fast, true)
-assert.equal(stateResponse.transport, 'sse')
-await handler({ method: 'GET' }, {
-  setHeader() {},
-  end(payload) { stateResponse = JSON.parse(payload) },
-})
-assert.deepEqual(stateResponse.providers, [
-  { provider: 'openai', endpoint: { baseURL: 'https://openai.example/v1', hasKey: true } },
-  { provider: 'alpha', endpoint: { baseURL: 'https://alpha.example/v1', hasKey: true } },
-  { provider: 'beta', endpoint: { baseURL: 'https://beta.example/v1', hasKey: true } },
-  { provider: 'completions', endpoint: { baseURL: 'https://completions.example/v1', hasKey: true } },
-])
-assert.equal(stateResponse.defaultProvider, 'alpha')
-assert.equal(stateResponse.defaultModel, 'openai/gpt-6')
-assert.equal(stateResponse.endpoint.baseURL, 'https://openai.example/v1', 'legacy endpoint remains the OpenAI endpoint')
+for (const provider of ['openai', 'alpha', 'beta']) {
+  const response = await state('POST', { provider, fast: 'fast' })
+  assert.equal(response.providers.find(row => row.provider === provider).fast, 'fast')
+}
+const stateResponse = await state('GET')
+assert.deepEqual(stateResponse.providers, ['openai', 'alpha', 'beta'].map(provider => ({
+  provider, transport: 'sse', fast: 'fast',
+})))
+assert.deepEqual(resolvedRefs, [], 'opening settings must not resolve credentials')
+assert.equal(listener({ provider: 'completions', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
 assert.equal(JSON.stringify(stateResponse).includes('secret'), false, 'public state never serializes credentials')
 assert.equal(listener({ provider: 'anthropic', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
 assert.equal(listener({ provider: 'openai-codex', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
@@ -114,7 +109,7 @@ try {
       headers: { 'content-type': 'text/event-stream' },
     })
   }
-  for (const [provider, model] of [['alpha', 'glm-5.3'], ['beta', 'custom/team-model'], ['openai', 'gpt-5.4'], ['completions', 'claude-sonnet']]) {
+  for (const [provider, model] of [['alpha', 'glm-5.3'], ['beta', 'custom/team-model'], ['openai', 'gpt-5.4']]) {
     const chunks = []
     for await (const chunk of listener({ provider, model, messages: [], tools: [], sessionId: `${provider}-session` }, () => 'native')) chunks.push(chunk)
     assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason.kind === 'stop'))
@@ -127,18 +122,17 @@ assert.deepEqual(requests.map(({ url }) => url), [
   'https://alpha.example/v1/responses',
   'https://beta.example/v1/responses',
   'https://openai.example/v1/responses',
-  'https://completions.example/v1/responses',
 ])
-assert.deepEqual(requests.map(({ authorization }) => authorization), ['Bearer alpha-secret', 'Bearer beta-secret', 'Bearer openai-secret', 'Bearer completions-test-key'])
-assert.deepEqual(requests.map(({ body }) => body.model), ['glm-5.3', 'custom/team-model', 'gpt-5.4', 'claude-sonnet'])
+assert.deepEqual(requests.map(({ authorization }) => authorization), ['Bearer alpha-secret', 'Bearer beta-secret', 'Bearer openai-secret'])
+assert.deepEqual(requests.map(({ body }) => body.model), ['glm-5.3', 'custom/team-model', 'gpt-5.4'])
 assert.ok(resolvedRefs.includes('ALPHA_KEY') && resolvedRefs.includes('BETA_KEY') && resolvedRefs.includes('OPENAI_TEST_KEY'))
 
-await state('POST', { transport: 'websocket', fast: false })
+await state('POST', { provider: 'alpha', transport: 'websocket', fast: 'disabled' })
 const wsStream = listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native')
 assert.equal(typeof wsStream[Symbol.asyncIterator], 'function', 'WS handles a non-GPT model on a compatible channel')
-await state('POST', { transport: 'sse', fast: false })
+await state('POST', { provider: 'alpha', transport: 'sse', fast: 'disabled' })
 assert.equal(listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native'), 'native', 'plain SSE keeps the native adapter')
-await state('POST', { transport: 'sse', fast: true })
+await state('POST', { provider: 'alpha', transport: 'sse', fast: 'fast' })
 
 const overrideRequests = []
 let overrideListener
@@ -198,6 +192,11 @@ try {
   else process.env.BETA_KEY = previousAmbient
 }
 
+profiles.openai.api = 'openai-completions'
+assert.equal(listener({ provider: 'openai', model: 'test', messages: [] }, () => 'native'), 'native')
+delete profiles.openai.api
+assert.equal(listener({ provider: 'openai', model: 'test', messages: [] }, () => 'native'), 'native')
+profiles.openai.api = 'openai-responses'
 profiles.openai.headers = { 'x-route': 'configured-by-provider' }
 assert.equal(listener({ provider: 'openai', model: 'test', messages: [] }, () => 'native'), 'native')
 delete profiles.openai.headers
