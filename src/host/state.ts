@@ -50,11 +50,16 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload))
 }
 
-export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRoutes: () => Route[]) {
+export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRoutes: () => Route[], canCompact: () => boolean) {
   const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'codex-ws')
   const stored = readState(join(dir, 'state.json'))
-  const rows = Array.isArray(stored.providers) ? stored.providers.filter(isProviderState) : []
-  let saved = new Map(rows.map(({ provider, transport, fast }) => [provider, { provider, transport, fast }]))
+  const rows = Array.isArray(stored.providers) ? stored.providers.map(value => ({
+    remoteCompact: false, ...record(value),
+  })).filter(isProviderState) : []
+  let saved = new Map<string, ProviderState>()
+  for (const { provider, transport, fast, remoteCompact } of rows) {
+    saved.set(provider, { provider, transport, fast, remoteCompact })
+  }
   const status = createTransportStatus()
 
   // Snapshot legacy global choices only for the Responses routes present at upgrade.
@@ -66,7 +71,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
       legacy = false
       for (const { provider } of routes) saved.set(provider, {
         provider, transport: isTransport(stored.transport) ? stored.transport : configuredTransport(config),
-        fast: stored.fast === true ? 'fast' : 'disabled',
+        fast: stored.fast === true ? 'fast' : 'disabled', remoteCompact: false,
       })
       try { writeState(dir, saved) } catch { /* Retain the old file and retry persistence on the next edit. */ }
     }
@@ -74,7 +79,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
   }
 
   function preferences(provider: string): ProviderState {
-    return saved.get(provider) ?? { provider, transport: configuredTransport(config), fast: 'disabled' }
+    return saved.get(provider) ?? { provider, transport: configuredTransport(config), fast: 'disabled', remoteCompact: false }
   }
   const publicState = (available: Route[]) => ({ providers: available.map(({ provider }) => preferences(provider)) })
 
@@ -105,11 +110,12 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         let body: unknown
         try { body = JSON.parse(await readBody(req)) } catch { /* invalid request */ }
         if (!isRecord(body) || typeof body.provider !== 'string' ||
-            !('transport' in body || 'fast' in body) ||
+            !('transport' in body || 'fast' in body || 'remoteCompact' in body) ||
+            ('remoteCompact' in body && typeof body.remoteCompact !== 'boolean') ||
             ('transport' in body && !isTransport(body.transport)) ||
             ('fast' in body && !isFastMode(body.fast)) ||
-            Object.keys(body).some(key => !['provider', 'transport', 'fast'].includes(key))) {
-          sendJson(res, 400, { error: 'Expected a provider and a valid transport or fast mode' })
+            Object.keys(body).some(key => !['provider', 'transport', 'fast', 'remoteCompact'].includes(key))) {
+          sendJson(res, 400, { error: 'Expected a provider and valid Codex preferences' })
           return
         }
         // Re-check the live protocol after reading the body, before applying any partial update.
@@ -119,10 +125,15 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           sendJson(res, 404, { error: 'Responses provider unavailable' })
           return
         }
+        if (body.remoteCompact === true && !canCompact()) {
+          sendJson(res, 409, { error: 'Remote compaction requires the DSH basic compaction service' })
+          return
+        }
         const previous = preferences(provider)
         const next = { ...previous }
         if (isTransport(body.transport)) next.transport = body.transport
         if (isFastMode(body.fast)) next.fast = body.fast
+        if (typeof body.remoteCompact === 'boolean') next.remoteCompact = body.remoteCompact
         const updated = new Map(saved).set(provider, next)
         try { writeState(dir, updated) } catch {
           sendJson(res, 500, { error: 'Could not save provider settings' })
@@ -139,5 +150,5 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     return () => { status.dispose(); unregister() }
   }, 'codex-ws: /codex-ws/state')
 
-  return { routes, preferences, observe: status.observe }
+  return { routes, preferences, observe: status.observe, compacting: status.compacting }
 }

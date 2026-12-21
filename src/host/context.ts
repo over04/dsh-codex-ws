@@ -2,10 +2,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { FileAttachmentRef, ImageAttachmentRef, ImageRequestTarget, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type LlmRuntime from '@deepseek-ai/dsh-llm'
+import type { CompactionServices } from './compaction.ts'
 
 // Only these services are available on every supported DSH composition.
 // Optional services must be retrieved via get() on the Cordis context proxy.
-interface OptionalServices {
+interface OptionalServices extends CompactionServices {
   credentials: { resolve(key: string): Promise<{ value: unknown } | undefined> }
   launchEnvironment: { get(key: string): { value: unknown } | undefined }
   attachments: {
@@ -29,6 +30,7 @@ export interface HostContext {
     }): () => void
   }
   get<K extends keyof OptionalServices>(key: K): OptionalServices[K] | undefined
+  inject?(services: (keyof CompactionServices)[], setup: (scope: HostContext) => void): void
   on(name: 'llm/stream', listener: (options: GenerateOptions, next: () => Stream) => Stream): void
   effect(setup: () => () => void, label: string): void
 }

@@ -9,6 +9,8 @@ const next = { ...base, input: [...base.input, ...output, user('again')] }
 const completed = (id = 'r1', out = output) => ({ type: 'response.completed', response: { id, output: out } })
 const state = commitContinuation(base, completed().response, 's1')
 assert.equal(continuationBody(next, state, 's1').previous_response_id, 'r1')
+const compacted = { ...base, input: [...base.input, ...output, { type: 'compaction', encrypted_content: 'opaque' }] }
+assert.equal(continuationBody(compacted, state, 's1'), compacted, 'a new checkpoint starts a fresh window')
 const picture = (url) => ({ type: 'message', role: 'user', content: [{ type: 'input_image', image_url: url }] })
 const imageBase = { ...base, input: [picture('data:image/png;base64,AQ==')] }
 const imageState = commitContinuation(imageBase, completed('image1').response, 's1')

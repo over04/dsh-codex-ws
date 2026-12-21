@@ -59,7 +59,7 @@ function closeSocket(socket: Socket, reason = 'done') {
 function reusable(entry: Lease) {
   return entry.socket.readyState === 1 && Date.now() - entry.createdAt < MAX_SOCKET_AGE_MS
 }
-function requestHeaders(settings: Settings, { requestId, body }: Request) {
+export function requestHeaders(settings: Settings, { requestId, body }: Request) {
   const cacheKey = nonempty(body.prompt_cache_key)
   const session = cacheKey && /^[a-zA-Z0-9_-]{1,64}$/.test(cacheKey) ? cacheKey : undefined
   return {

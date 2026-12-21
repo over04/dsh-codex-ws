@@ -1,4 +1,5 @@
 import { createProviderStore, registerViews, STATE_ROUTE, type CardProps, type StatusProps } from './adapter.ts'
+import { registerProgress } from './progress.ts'
 import { FAST_MODES, TRANSPORTS, record, type ActiveTransport, type Preferences } from '../shared/contracts.ts'
 
 const styles = `
@@ -11,6 +12,7 @@ li:has(> div input[aria-label]):not(:has(option[value="openai-responses"]:not(:c
   display:grid;
 }
 .dsh-codex-ws .choices { display:grid; grid-template-columns:1fr 1fr; gap:16px }
+.dsh-codex-ws .choices > :last-child { grid-column:1 / -1 }
 .dsh-codex-ws .label { display:block; font-weight:500; margin-bottom:6px }
 .dsh-codex-ws .options {
   display:flex; gap:2px; padding:3px; border-radius:10px;
@@ -38,7 +40,8 @@ li:has(> div input[aria-label]):not(:has(option[value="openai-responses"]:not(:c
 window.__ModuleLoader__?.load({
   id: 'dsh-codex-ws',
   factory(require) {
-    const { createElement: h, useEffect, useState, useSyncExternalStore } = require('react')
+    const React = require('react')
+    const { createElement: h, useEffect, useState, useSyncExternalStore } = React
     const store = createProviderStore()
     const useProviders = () => useSyncExternalStore(store.subscribe, store.getSnapshot)
     const chinese = () => document.documentElement.lang.toLowerCase().startsWith('zh')
@@ -46,15 +49,19 @@ window.__ModuleLoader__?.load({
     function ProviderCard({ provider, configured }: CardProps) {
       const row = useProviders().find(item => item.provider === provider.provider)
       const [pending, setPending] = useState(false)
-      const [failed, setFailed] = useState(false)
+      const [error, setError] = useState('')
       if (!configured || !row) return null
       const zh = chinese()
       const save = async (patch: Partial<Preferences>) => {
         if (pending) return
         setPending(true)
-        setFailed(false)
+        setError('')
         try { await store.save(provider.provider, patch) }
-        catch { setFailed(true) }
+        catch (cause) {
+          setError(cause instanceof Error && cause.message === 'COMPACTION_UNAVAILABLE'
+            ? (zh ? '未检测到可接管的 DSH 压缩服务。' : 'A compatible DSH compaction service is required.')
+            : (zh ? '保存失败，请重试。' : 'Could not save. Please retry.'))
+        }
         finally { setPending(false) }
       }
       const group = <T extends string>(label: string, options: readonly T[], names: Record<T, string>,
@@ -70,12 +77,15 @@ window.__ModuleLoader__?.load({
         h('style', null, styles),
         h('div', { className: 'choices' },
           group(zh ? '传输方式' : 'Transport', TRANSPORTS, {
-            websocket: 'WebSocket', sse: 'SSE', auto: zh ? 'WS 优先' : 'WS first',
+            auto: zh ? 'WS 优先' : 'WS first', websocket: 'WebSocket', sse: 'SSE',
           }, row.transport, transport => save({ transport })),
           group(zh ? '加速模式' : 'Speed', FAST_MODES, {
             disabled: zh ? '禁用' : 'Off', fast: 'Fast', ultrafast: 'Ultrafast',
-          }, row.fast, fast => save({ fast }))),
-        failed && h('div', { role: 'alert' }, zh ? '保存失败，请重试。' : 'Could not save. Please retry.'))
+          }, row.fast, fast => save({ fast })),
+          group(zh ? '远程压缩' : 'Remote compaction', ['off', 'on'] as const, {
+            off: zh ? '禁用' : 'Off', on: zh ? '启用' : 'On',
+          }, row.remoteCompact ? 'on' : 'off', value => save({ remoteCompact: value === 'on' }))),
+        error && h('div', { role: 'alert' }, error))
     }
 
     function AutoStatus({ query }: { query: string }) {
@@ -119,7 +129,10 @@ window.__ModuleLoader__?.load({
 
     return {
       inject: ['slots', 'remote', 'modelDirectories'],
-      apply(ctx) { registerViews(ctx, ProviderCard, TransportStatus, store.refresh) },
+      apply(ctx) {
+        registerViews(ctx, ProviderCard, TransportStatus, store.refresh)
+        registerProgress(ctx.slots, React, chinese)
+      },
     }
   },
 })

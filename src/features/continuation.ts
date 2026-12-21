@@ -62,6 +62,8 @@ export function continuationBody(body: CreateBody, state: ReturnType<typeof comm
   if (!sessionId || state?.sessionId !== sessionId || !Array.isArray(body.input) ||
       body.input.length <= state.prefix.length || configFingerprint(body) !== state.fingerprint) return body
   if (!state.prefix.every((item, i) => fingerprint(body.input[i]) === item)) return body
+  // A new checkpoint starts a window even if the retained prefix happens to match.
+  if (body.input.slice(state.prefix.length).some(item => item.type === 'compaction')) return body
   return { ...body, previous_response_id: state.responseId, input: body.input.slice(state.prefix.length) }
 }
 

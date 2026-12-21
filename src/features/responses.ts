@@ -7,6 +7,7 @@ import { assistantText, readSignature, reasoningItem, replayBlocks, wireCallId }
 import type { Settings } from '../host/config.ts'
 import { record, type Fields, type Transport } from '../shared/contracts.ts'
 import type { CreateBody } from './wire.ts'
+import { replayCheckpoint } from './checkpoint.ts'
 
 export { ResponseStreamMapper } from './mapper.ts'
 export { classifyFailure, errorFinish, abortedFinish } from './failure.ts'
@@ -105,6 +106,13 @@ export function buildCreateBody(
         break
       }
       case 'user': {
+        const window = replayCheckpoint(message, {
+          provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
+        })
+        if (window) {
+          items.push(...window)
+          break
+        }
         const content = inputParts(blocks)
         if (content.length > 0) items.push({ type: 'message', role: 'user', content })
         break

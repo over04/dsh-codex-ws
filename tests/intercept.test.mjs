@@ -123,7 +123,7 @@ const post = async (transport) => {
 
 const state = await get()
 assert.equal(state.status, 200)
-assert.deepEqual(state.body, { providers: [{ provider: 'openai', transport: 'websocket', fast: 'disabled' }] })
+assert.deepEqual(state.body, { providers: [{ provider: 'openai', transport: 'auto', fast: 'disabled', remoteCompact: false }] })
 
 async function inherited(ctx) {
   const { eligibleRoutes, runtime } = createRuntime(ctx, {})

@@ -10,7 +10,7 @@ export interface ReplayRoute {
   source?: string
 }
 
-function endpoint(route: ReplayRoute) {
+export function endpoint(route: ReplayRoute) {
   return createHash('sha256').update(route.baseURL ?? '').digest('hex')
 }
 

@@ -82,7 +82,7 @@ for (const provider of ['openai', 'alpha', 'beta']) {
 }
 const stateResponse = await state('GET')
 assert.deepEqual(stateResponse.providers, ['openai', 'alpha', 'beta'].map(provider => ({
-  provider, transport: 'sse', fast: 'fast',
+  provider, transport: 'sse', fast: 'fast', remoteCompact: false,
 })))
 assert.deepEqual(resolvedRefs, [], 'opening settings must not resolve credentials')
 assert.equal(listener({ provider: 'completions', model: 'gpt-6', messages: [] }, () => 'native'), 'native')

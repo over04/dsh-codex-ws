@@ -1,5 +1,6 @@
 import type { ReactElement } from 'react'
 import { isProviderState, isRecord, type Preferences, type ProviderState } from '../shared/contracts.ts'
+import type { ChatEntry } from './progress.ts'
 
 interface Directory {
   subscribe(onChange: () => void): () => void
@@ -14,16 +15,20 @@ export interface StatusProps {
   directory?: Directory
 }
 
-interface WebContext {
+export interface WebContext {
   slots: {
     inject(name: string, setup: () => unknown): void
+    entriesOfSlot(name: string): readonly ChatEntry[]
+    subscribe(name: string, callback: () => void): () => void
     register<Props>(options: {
       name: string
       key?: string
       id?: string
       order?: number
-      inject?(sessionId: unknown): Props
-    }, component: (props: Props) => ReactElement | null): unknown
+      priority?: number
+      locale?: string
+      inject?(sessionId: unknown): object
+    }, component: (props: Props) => ReactElement | null): () => void
   }
   modelDirectories: { directoryFor(sessionId: string): { store: Directory } }
   remote: { $on(name: string, callback: () => void): () => void }
@@ -81,6 +86,7 @@ export const STATE_ROUTE = 'codex-ws/state'
 
 async function request(init?: RequestInit) {
   const response = await fetch(STATE_ROUTE, init)
+  if (response.status === 409) throw Error('COMPACTION_UNAVAILABLE')
   if (!response.ok) throw Error('Provider settings unavailable')
   const value: unknown = await response.json()
   if (!isRecord(value) || !Array.isArray(value.providers) || !value.providers.every(isProviderState)) {

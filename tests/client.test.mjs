@@ -4,8 +4,8 @@ import { test } from 'node:test'
 import vm from 'node:vm'
 import { createProviderStore } from '../src/client/adapter.ts'
 
-const primary = { provider: 'relay', transport: 'websocket', fast: 'disabled' }
-const second = { provider: 'other', transport: 'sse', fast: 'fast' }
+const primary = { provider: 'relay', transport: 'websocket', fast: 'disabled', remoteCompact: false }
+const second = { provider: 'other', transport: 'sse', fast: 'fast', remoteCompact: true }
 const ok = providers => ({ ok: true, json: async () => ({ providers }) })
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -68,11 +68,56 @@ test('installed client registers the provider card and a read-only status before
   assert.equal(view('completions'), null)
   const controls = view('relay').children[1]
   assert.deepEqual(controls.children.map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
-    ['WebSocket', 'SSE', 'WS 优先'], ['禁用', 'Fast', 'Ultrafast'],
+    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'],
   ])
+  assert.equal(controls.children[2].children[1].children[0][0].props['aria-pressed'], true)
+  assert.equal(view('other').children[1].children[2].children[1].children[0][1].props['aria-pressed'], true)
   for (const unsub of off) unsub()
   dispose()
   assert.equal(listeners.size, 0)
+})
+
+test('only a matching remote compaction changes the native running label', () => {
+  let plugin, stream, state, cleanup
+  const rows = new Map()
+  const originals = ['compaction', 'manual-compaction'].map(key => ({
+    options: { key }, locale: 'chat', component: () => null, inject: () => ({}),
+  }))
+  const React = {
+    createElement: (type, props) => ({ type, props }),
+    useState: () => [state, value => { state = value }],
+    useEffect: setup => { cleanup ??= setup() },
+  }
+  vm.runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
+    window: { __ModuleLoader__: { load: entry => { plugin = entry.factory(() => React) } } },
+    document: { documentElement: { lang: 'zh-CN' } }, URLSearchParams,
+    EventSource: class { constructor(url) { this.url = url; stream = this } close() {} },
+  })
+  plugin.apply({ effect() {}, slots: {
+    inject(name, setup) { if (name === 'conversation.chat.node') setup() },
+    entriesOfSlot: () => originals,
+    register(options, render) { rows.set(options.key, { options, render }); return () => {} },
+  } })
+  for (const entry of originals) {
+    state = ''; cleanup = undefined
+    const { options, render } = rows.get(entry.options.key)
+    assert.equal(options.inject, entry.inject)
+    const data = entry.options.key === 'compaction' ? { kind: 'compaction-progress', status: 'running' }
+      : { command: { outcome: null }, compaction: null }
+    const props = { sessionId: 'thread', node: { id: 'job', data }, t: key => key }
+    const label = 'message.compaction.running'
+    assert.equal(render(props).props.t, props.t)
+    assert.equal(stream.url, 'codex-ws/state?sessionId=thread&compaction=job')
+    stream.onmessage({ data: 'true' })
+    const row = render(props)
+    assert.equal(row.type, entry.component)
+    assert.equal(row.props.t(label), '远程压缩进行中...')
+    assert.equal(row.props.t('message.compaction.completed'), 'message.compaction.completed')
+    assert.equal(render({ ...props, sessionId: 'other' }).props.t, props.t)
+    stream.onmessage({ data: 'false' })
+    assert.equal(render(props).props.t, props.t)
+    cleanup()
+  }
 })
 
 test('provider saves merge independent rows, preserve failed edits and ignore older reads', async t => {

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "Configure WebSocket, SSE, automatic fallback, and Fast or Ultrafast per OpenAI Responses provider in Models settings."
+    "description": "Choose WS first, WebSocket or SSE, set Fast or Ultrafast, and enable Codex remote compaction per OpenAI Responses provider."
   }
 }

@@ -39,15 +39,16 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
   process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-fast-'))
   const app = setup()
   const provider = 'openai'
-  assert.deepEqual((await app.request()).providers[0], { provider, transport: 'websocket', fast: 'disabled' })
+  assert.deepEqual((await app.request()).providers[0], { provider, transport: 'auto', fast: 'disabled', remoteCompact: false })
   await app.request({ provider, fast: 'ultrafast' })
   await app.request({ provider, transport: 'sse' })
   const desired = [
-    { provider, transport: 'sse', fast: 'ultrafast' },
-    { provider: 'relay', transport: 'websocket', fast: 'disabled' },
+    { provider, transport: 'sse', fast: 'ultrafast', remoteCompact: false },
+    { provider: 'relay', transport: 'auto', fast: 'disabled', remoteCompact: false },
   ]
   for (const body of [{}, null, [], { fast: true }, { transport: 'auto' }, { provider }, { provider, fast: true },
     { provider, fast: null }, { provider, fast: 'turbo', transport: 'auto' }, { provider, fast: 'fast', transport: 'bad' },
+    { provider, remoteCompact: 'true' }, { provider, remoteCompact: null },
     { provider, model: 'one', fast: 'disabled' }, { provider: 5, fast: 'fast' }]) {
     assert.equal((await app.request(body)).status, 400)
   }
@@ -83,15 +84,24 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
   assert.equal((await setup().request()).providers[0].fast, 'disabled')
 })
 
+test('existing per-provider transport survives the new remote opt-in', async () => {
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-legacy-'))
+  const dir = join(process.env.DSH_HOME, 'codex-ws')
+  mkdirSync(dir)
+  const row = { provider: 'relay', transport: 'websocket', fast: 'fast' }
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ providers: [row] }))
+  assert.deepEqual((await setup(['relay']).request()).providers, [{ ...row, remoteCompact: false }])
+})
+
 test('legacy global boolean is migrated once, never applied to a later provider', async () => {
   process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-migrate-'))
   const dir = join(process.env.DSH_HOME, 'codex-ws')
   mkdirSync(dir)
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ transport: 'auto', fast: true }))
-  assert.deepEqual((await setup(['relay']).request()).providers, [{ provider: 'relay', transport: 'auto', fast: 'fast' }])
+  assert.deepEqual((await setup(['relay']).request()).providers, [{ provider: 'relay', transport: 'auto', fast: 'fast', remoteCompact: false }])
   assert.deepEqual((await setup().request()).providers, [
-    { provider: 'openai', transport: 'websocket', fast: 'disabled' },
-    { provider: 'relay', transport: 'auto', fast: 'fast' },
+    { provider: 'openai', transport: 'auto', fast: 'disabled', remoteCompact: false },
+    { provider: 'relay', transport: 'auto', fast: 'fast', remoteCompact: false },
   ])
 })
 

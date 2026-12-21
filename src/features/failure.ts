@@ -22,7 +22,7 @@ export function classifyFailure(message: unknown, code: unknown, status?: number
   return 'PROVIDER_ERROR'
 }
 
-function safeMessage(value: unknown, secret?: string): string {
+export function safeMessage(value: unknown, secret?: string): string {
   const text = nonempty(value) ?? 'provider failure'
   const masked = secret ? text.replaceAll(secret, '[redacted]') : text
   return masked.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 500)

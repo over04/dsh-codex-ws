@@ -117,7 +117,7 @@ try {
       await click(edit)
       await panel.first().waitFor()
       assert.deepEqual(await panel.locator('.label,button').allTextContents(), [
-        '传输方式', 'WebSocket', 'SSE', 'WS 优先', '加速模式', '禁用', 'Fast', 'Ultrafast',
+        '传输方式', 'WS 优先', 'WebSocket', 'SSE', '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
       ])
       assert.equal(await panel.locator('.choices ~ *').count(), 0)
       assert.equal(await panel.count(), 1)
@@ -159,8 +159,9 @@ try {
       assert.equal(await card.locator('.dsh-codex-ws-btn').count(), 0)
       await save(card, 'ws')
       await openSettings()
-      await selected('WebSocket')
-      await selected('禁用')
+      await selected('WS 优先')
+      assert.equal(await panel.getByRole('button', { name: '禁用', exact: true, pressed: true }).count(), 2)
+      await change('启用')
       const editProvider = provider => click(settings.getByRole('button', { name: new RegExp('编辑 ' + provider) }))
       const cancel = () => click(settings.getByRole('button', { name: '取消', exact: true }))
       await click(settings.getByText(/^(高级设置|自定义设置)$/).first())
@@ -184,6 +185,9 @@ try {
       await openSettings()
       await selected('SSE')
       await selected('Fast')
+      await selected('启用')
+      await click(panel.getByRole('group', { name: '远程压缩' }).getByRole('button', { name: '禁用' }))
+      await selected('禁用')
       await change('WS 优先')
       await change('Ultrafast')
       await save(panel, 'fast')
@@ -203,8 +207,9 @@ try {
         await send('WS', 'Second local test')
       }
       await openSettings()
-      await change('禁用')
-      await change('WebSocket')
+      await click(panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用' }))
+      await panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用', pressed: true }).waitFor()
+      await change('WS 优先')
       await closeSettings()
       await status('WS')
       assert.deepEqual(errors, [])

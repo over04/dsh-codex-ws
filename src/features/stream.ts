@@ -5,7 +5,7 @@ import { ResponseStreamMapper, buildCreateBody, projectOptions, abortedFinish, e
 import { runTransport, TransportError } from './transport.ts'
 
 // Some host services (notably credential resolution) have no signal parameter.
-async function whileActive<T>(pending: Promise<T>, signal?: AbortSignal) {
+export async function whileActive<T>(pending: Promise<T>, signal?: AbortSignal) {
   if (!signal) return pending
   let abort: (() => void) | undefined
   const cancelled = new Promise<never>((_, reject) => {

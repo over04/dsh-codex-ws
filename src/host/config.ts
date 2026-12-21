@@ -7,7 +7,7 @@
  * Explicit plugin overrides must supply their own endpoint and credential pair.
  */
 
-import { isTransport, record, type FastMode, type Transport } from '../shared/contracts.ts'
+import { TRANSPORTS, isTransport, record, type FastMode, type Transport } from '../shared/contracts.ts'
 import { readFileSync } from 'node:fs'
 
 // ---------------------------------------------------------------------------------------------
@@ -157,7 +157,7 @@ export function hasOverride(config: unknown) {
 // Read the previous plugin default for existing installations. New choices belong to providers.
 export function configuredTransport(config: unknown): Transport {
   const value = text(record(config).transport).toLowerCase()
-  return isTransport(value) ? value : 'websocket'
+  return isTransport(value) ? value : TRANSPORTS[0]
 }
 
 /** Resolve one request without mixing endpoint and credentials from different sources.

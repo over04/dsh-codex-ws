@@ -8,7 +8,7 @@ export function record(value: unknown): Fields {
   return isRecord(value) ? value : {}
 }
 
-export const TRANSPORTS = ['websocket', 'sse', 'auto'] as const
+export const TRANSPORTS = ['auto', 'websocket', 'sse'] as const
 export type Transport = typeof TRANSPORTS[number]
 export type ActiveTransport = Exclude<Transport, 'auto'>
 export function isTransport(value: unknown): value is Transport {
@@ -24,6 +24,7 @@ export function isFastMode(value: unknown): value is FastMode {
 export interface Preferences {
   transport: Transport
   fast: FastMode
+  remoteCompact: boolean
 }
 
 export interface ProviderState extends Preferences {
@@ -32,5 +33,5 @@ export interface ProviderState extends Preferences {
 
 export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
-    isTransport(value.transport) && isFastMode(value.fast)
+    isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean'
 }
