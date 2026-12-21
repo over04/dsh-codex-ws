@@ -1,7 +1,0 @@
-node_modules/
-.dsh/
-.env
-.env.*
-*.log
-*.tgz
-.DS_Store

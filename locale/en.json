@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Codex WS",
-    "description": "Switch between WebSocket and SSE and toggle Fast mode for GPT requests using the selected provider’s endpoint and credentials."
-  }
-}

@@ -1,6 +1,0 @@
-# Keep the Cordis id stable for existing profiles.
-- insert:
-    - id: codex-ws
-      name: dsh-codex-ws
-      config:
-        transport: websocket
