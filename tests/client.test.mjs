@@ -49,11 +49,14 @@ test('installed client registers the provider card and a read-only status before
   assert.equal(card.options.key, 'llm-pi-ai')
   const status = slots.get('conversation.input.right')
   const props = status.options.inject('active')
-  assert.equal(status.component(props), null)
+  const transport = () => status.component(props).children[0] ?? null
+  const menu = () => option.component({ ...option.options.inject('active'), locked: true })
+  assert.equal(transport(), null)
   await tick()
-  assert.equal(option.component(option.options.inject('active')), null, 'explicit per-model permission required')
+  assert.equal(menu().props.allowPersistent, false, 'panel does not imply Persistent permission')
+  assert.equal(menu().props.locked, true, 'locked selections retain the panel')
   const label = () => {
-    const node = status.component(props)
+    const node = transport()
     const badge = node.type(node.props)
     assert.equal(badge.type, 'span')
     assert.equal(badge.props.onClick, undefined)
@@ -63,7 +66,9 @@ test('installed client registers the provider card and a read-only status before
   selection = { provider: 'other', model: 'a/b' }
   assert.equal(label(), 'SSE')
   selection = { provider: 'completions', model: 'a/b' }
-  assert.equal(status.component(props), null)
+  assert.equal(transport(), null)
+  assert.equal(menu().props.choice.provider, 'completions')
+  assert.equal(menu().props.allowPersistent, false)
   assert.equal(status.component(status.options.inject('closed')), null)
   const view = (provider, configured = true) => card.component({ provider: { provider }, configured })
   assert.equal(view('relay', false), null)

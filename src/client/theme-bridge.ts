@@ -10,6 +10,7 @@ export function createThemeBridge(React: typeof import('react'), portal: Portal,
     const anchor = React.useRef<HTMLSpanElement>(null)
     const [target, setTarget] = React.useState<HTMLElement>()
     const model = React.useRef<HTMLButtonElement | null>(null)
+    const effort = React.useRef<HTMLButtonElement | null>(null)
     const open = React.useCallback(() => model.current?.click(), [])
     React.useLayoutEffect(() => {
       const card = anchor.current?.closest<HTMLElement>('[data-composer-card]')
@@ -19,8 +20,9 @@ export function createThemeBridge(React: typeof import('react'), portal: Portal,
         const seat = card.querySelector('.dsh-claude-model-seat:has(.dsh-claude-effort-btn)')
         const picker = seat?.querySelector<HTMLButtonElement>('.dsh-claude-model-btn')
         const host = document.querySelector<HTMLElement>('.dsh-claude-effort-popover[data-dsh-claude-model-owner="composer"]')
-        if (!picker || !host || !card.getClientRects().length) return
+        if (!seat || !picker || !host || !card.getClientRects().length) return
         model.current = picker
+        effort.current = seat.querySelector<HTMLButtonElement>('.dsh-claude-effort-btn')
         setTarget(host)
       }
       locate()
@@ -29,6 +31,7 @@ export function createThemeBridge(React: typeof import('react'), portal: Portal,
       return () => { for (const name of events) card.removeEventListener(name, locate, true) }
     }, [])
     return React.createElement(React.Fragment, null, React.createElement('span', { ref: anchor, hidden: true }),
-      target && portal(React.createElement(Panel, { ...props, openModels: open }), target))
+      target && portal(React.createElement(Panel, { ...props, openModels: open,
+        locked: props.locked || !!model.current?.disabled || !!effort.current?.disabled }), target))
   }
 }

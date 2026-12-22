@@ -1,12 +1,14 @@
-import type { ChangeEvent, KeyboardEvent, PointerEvent } from 'react'
+import type { ChangeEvent, KeyboardEvent } from 'react'
 import { isRecord, record, validId } from '../shared/contracts.ts'
 import { selectPersistent, type MenuProps } from './adapter.ts'
 import { powerStyle } from './power-style.ts'
+import { bindSlider, position } from './slider.ts'
 
 export type Choice = { provider: string; model: string; sessionId: string }
 export interface PowerProps extends Pick<MenuProps, 'locked' | 'selectEffort'> {
   choice: Choice
   snapshot: unknown
+  allowPersistent: boolean
   active?: boolean
   reportFailure?: (message: string) => void
   openModels?: () => void
@@ -31,18 +33,13 @@ function readSelection(snapshot: unknown, choice: Choice, zh: boolean) {
   })
   const standard = validId(reasoning.defaultEffort) ? reasoning.defaultEffort : undefined
   const id = current.reasoningEffort ?? standard
-  return { name, levels, standard, index: levels.findIndex(level => level.id === id),
+  return { name, levels, standard, hasReasoning: isRecord(model.reasoning), index: levels.findIndex(level => level.id === id),
     busy: !!state.pending || state.status === 'selecting' || state.routable === false }
 }
 
 // Preserve custom display names. Only humanize mechanical GPT slugs, never infer support.
 function shortName(name: string) {
   return /^gpt-\d/i.test(name) ? name.slice(4).replace(/-([a-z\d])/gi, (_, ch: string) => ' ' + ch.toUpperCase()) : name
-}
-
-function position(index: number, count: number) {
-  if (count <= 1) return '50%'
-  return `calc(13px + (100% - 26px) * ${index / (count - 1)})`
 }
 
 // Native DSH places the options slot next to its own Model and Effort rows. Only
@@ -90,23 +87,23 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
   }, h('path', { d: path }))
 
-  return function PowerPanel({ choice, snapshot, active, locked, selectEffort, reportFailure, openModels }: PowerProps) {
+  return function PowerPanel({ choice, snapshot, allowPersistent, active, locked, selectEffort, reportFailure, openModels }: PowerProps) {
     const zh = chinese()
-    const { name, levels, index, standard, busy } = readSelection(snapshot, choice, zh)
+    const { name, levels, index, standard, busy, hasReasoning } = readSelection(snapshot, choice, zh)
     const root = useRef<HTMLDivElement>(null)
+    const row = useRef<HTMLDivElement>(null)
     const resumeFocus = useRef<HTMLElement | null>(null)
     const [native, setNative] = useState<HTMLButtonElement>()
     const [pending, setPending] = useState(false)
     const [preview, setPreview] = useState<number>()
     const [error, setError] = useState('')
-    const dragging = useRef(false)
     useLayoutEffect(() => {
       const picker = root.current && !openModels && nativePicker(root.current)
       if (!picker) return
       setNative(picker.button)
       return navigate(picker.menu)
     }, [openModels])
-    const blocked = busy || locked || pending || active === undefined
+    const blocked = busy || locked || pending || (allowPersistent && active === undefined)
     useLayoutEffect(() => {
       if (blocked || !resumeFocus.current) return
       if (root.current === document.activeElement) resumeFocus.current.focus({ preventScroll: true })
@@ -114,7 +111,8 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     }, [blocked])
     const shown = preview ?? index
     const count = levels.length
-    const label = active ? 'Persistent' : levels[shown]?.label ?? (zh ? '默认' : 'Default')
+    const infinite = active && preview === undefined
+    const label = infinite ? 'Persistent' : levels[shown]?.label ?? (zh ? '默认' : 'Default')
     const reset = zh ? '恢复默认推理等级' : 'Reset to default effort'
     const mode = active ? (zh ? '退出持续推理' : 'Turn off Persistent') : (zh ? '开启持续推理' : 'Turn on Persistent')
     const effort = zh ? '推理等级' : 'Reasoning effort'
@@ -142,64 +140,61 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
       const result = await selectEffort({ provider: choice.provider, model: choice.model, ...(id ? { reasoningEffort: id } : {}) })
       if (!result?.ok) throw Error(result?.error?.message ?? 'Selection failed')
     }
-    const restore = () => change(async () => {
+    const selectLevel = (id?: string) => change(async () => {
+      // Keep Persistent on if the directory rejects a new level. Returning to
+      // the saved level only needs the mode change, not a duplicate selection.
+      if (levels[index]?.id !== id) await choose(id)
       if (active) await setPersistent(false)
-      if (levels[index]?.id !== standard) await choose(standard)
     })
     const commit = (next: number) => {
-      if (blocked || active || index === next || !levels[next]) { setPreview(undefined); return }
+      if (blocked || (!active && index === next) || !levels[next]) { setPreview(undefined); return }
       setPreview(next)
-      void change(() => choose(levels[next].id))
+      void selectLevel(levels[next].id)
     }
-    const slide = (e: ChangeEvent<HTMLInputElement>) => {
-      const value = e.currentTarget.valueAsNumber
-      if (dragging.current) setPreview(value)
-      else commit(value)
-    }
-    const release = (e: PointerEvent<HTMLInputElement>) => {
-      if (!dragging.current) return
-      dragging.current = false
-      commit(e.currentTarget.valueAsNumber)
-    }
-    const cancel = () => { dragging.current = false; setPreview(undefined) }
+    const disabled = blocked || !selectEffort || !count || (!active && count === 1 && index === 0)
+    const settle = useRef(commit)
+    useLayoutEffect(() => { settle.current = commit })
+    useLayoutEffect(() => {
+      if (!row.current || disabled) return
+      return bindSlider(row.current, { count, index, active: !!active, preview: setPreview, commit: next => settle.current(next) })
+    }, [disabled, count, index, active])
     const open = openModels ?? (native ? () => native.click() : undefined)
     const title = zh ? `切换模型：${name}` : `Change model: ${name}`
-    const disabled = blocked || active || !selectEffort || !count || (count === 1 && index === 0)
-    const slider = h('div', { className: 'cw-rail', 'data-paused': active || !count || undefined,
-      style: { '--cw-pos': position(Math.max(0, shown), count) } },
+    const fixed = !allowPersistent && (!count || (count === 1 && levels[0].id === standard))
+    const lock = zh ? '推理等级已锁定' : 'Reasoning effort locked'
+    const slider = h('div', { className: 'cw-rail', 'data-paused': fixed || (locked && !busy) || !count || undefined,
+      style: { '--cw-stop': infinite ? 'calc(100% + var(--cw-dock))' : position(Math.max(0, shown), count) } },
       shown >= 0 && h('div', { className: 'cw-fill' }),
       levels.map(({ id }, i) => h('span', { key: id, className: 'cw-point', 'data-lit': i < shown || undefined,
         style: { left: position(i, count) } })),
-      shown >= 0 && h('span', { className: 'cw-knob' }),
-      h('span', { className: 'cw-sky', 'aria-hidden': true }, active && stars.map((style, key) =>
+      count > 0 && h('span', { className: 'cw-knob' }),
+      allowPersistent && h('span', { className: 'cw-sky', 'aria-hidden': true }, infinite && stars.map((style, key) =>
         h('span', { key, className: 'cw-star', style }))),
-      h('input', { type: 'range', min: 0, max: Math.max(count - 1, 0), step: 1, disabled,
-        value: Math.max(0, shown), 'aria-label': effort, 'aria-valuetext': label, onChange: slide,
-        onPointerDown: (event: PointerEvent<HTMLInputElement>) => {
-          if (event.button !== 0 || disabled) return
-          dragging.current = true
-          event.currentTarget.setPointerCapture(event.pointerId)
-        },
-        onPointerUp: release, onPointerCancel: cancel, onLostPointerCapture: () => { if (dragging.current) cancel() },
+      h('input', { type: 'range', min: 0, max: infinite ? count : Math.max(count - 1, 0), step: 1, disabled,
+        value: infinite ? count : Math.max(0, shown), 'aria-label': effort, 'aria-valuetext': label,
+        onChange: (event: ChangeEvent<HTMLInputElement>) => commit(event.currentTarget.valueAsNumber),
         onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
           if (event.key.startsWith('Arrow') || ['Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) event.stopPropagation()
         },
       }))
 
     return h('div', { className: 'cw-power', ref: root, tabIndex: -1, role: 'group', 'aria-label': effort, 'aria-busy': pending,
-      'data-infinite': active || undefined,
-      'data-surface': openModels ? 'effort' : native ? 'native' : 'inline', 'data-efforts': count ? '' : undefined,
+      'data-infinite': infinite || undefined,
+      'data-surface': openModels ? 'effort' : native ? 'native' : 'inline', 'data-efforts': hasReasoning ? '' : undefined,
     },
     h('style', null, powerStyle),
     h('div', { className: 'cw-title', 'aria-live': 'polite', title: label }, label),
     h(open ? 'button' : 'div', { className: 'cw-model', title: name,
       ...(open ? { type: 'button', role: 'menuitem', 'aria-label': title, disabled: locked || pending, onClick: open } : {}),
     }, h('span', null, shortName(name)), open && icon('M9 5l7 7-7 7', 10, 2.5)),
-    h('button', { className: 'cw-reset', type: 'button', role: 'menuitem', title: reset, 'aria-label': reset,
-      disabled: blocked || (!active && levels[index]?.id === standard), onClick: restore,
-    }, icon('M3.5 4.5v6h6 M4 10a8.5 8.5 0 1 1 1.5 7.4', 16)),
-    h('div', { className: 'cw-row' }, slider,
-      h('button', { className: 'cw-infinity', type: 'button', role: 'switch', 'aria-label': 'Persistent', title: mode,
+    fixed || (locked && !busy)
+      ? h('span', { className: 'cw-lock', role: 'img', title: lock, 'aria-label': lock },
+        icon('M6 10h12a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3', 16))
+      : h('button', { className: 'cw-reset', type: 'button', role: 'menuitem', title: reset, 'aria-label': reset,
+        disabled: blocked || (!active && levels[index]?.id === standard), onClick: () => selectLevel(standard),
+      }, icon('M3.5 4.5v6h6 M4 10a8.5 8.5 0 1 1 1.5 7.4', 16)),
+    (count > 0 || allowPersistent) && h('div', { className: 'cw-row', ref: row }, slider,
+      allowPersistent && h('button', { className: 'cw-infinity', type: 'button', role: 'switch', 'aria-label': 'Persistent', title: mode,
         'aria-checked': active === true, disabled: blocked, onClick: () => change(() => setPersistent(!active)),
       }, icon('M12 12c-2.2-2.7-3.5-4.4-5.9-4.4a4.4 4.4 0 1 0 0 8.8c4.2 0 7.6-8.8 11.8-8.8a4.4 4.4 0 1 1 0 8.8c-2.4 0-3.7-1.7-5.9-4.4Z', 17, 1.6))),
     error && h('div', { className: 'cw-error', role: 'alert' }, error))

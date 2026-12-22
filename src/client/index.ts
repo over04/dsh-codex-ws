@@ -1,8 +1,7 @@
 import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
 import { createPersistentControls, modelSeats, modeQuery, persistentStyles, type ModelSeat } from './persistent.ts'
-import type { PowerProps } from './power.ts'
 import { registerProgress } from './progress.ts'
-import { allowsPersistent, FAST_MODES, TRANSPORTS, record, type ActiveTransport, type PreferencePatch } from '../shared/contracts.ts'
+import { allowsPersistent, FAST_MODES, TRANSPORTS, record, validId, type ActiveTransport, type PreferencePatch } from '../shared/contracts.ts'
 
 const styles = `
 .dsh-codex-ws {
@@ -148,8 +147,7 @@ window.__ModuleLoader__?.load({
         error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 
-    function LiveStatus({ query, fixed, power }: { query: string; fixed?: ActiveTransport; power?: PowerProps }) {
-      const modes = !!power
+    function LiveStatus({ query, fixed, modes }: { query: string; fixed?: ActiveTransport; modes: boolean }) {
       const [active, setActive] = useState<ActiveTransport>(fixed ?? 'websocket')
       const persistent = controls.useMode(query)
       useEffect(() => {
@@ -168,8 +166,7 @@ window.__ModuleLoader__?.load({
           [data-composer-card]:has(.cw-persistent-on) button[aria-haspopup="menu"] > span:has(> [data-model-id][data-provider-id]) + span:not(:has(*)),
           [data-composer-card]:has(.cw-persistent-on) .dsh-claude-effort-btn-label { display:none }
           [data-composer-card]:has(.cw-persistent-on) .dsh-claude-effort-btn::after { content:"∞"; font-size:16px }
-        `),
-        power && h(controls.ThemeBridge, { ...power, active: persistent }))
+        `))
     }
 
     function Badge({ active, auto, persistent }: { active: ActiveTransport; auto?: boolean; persistent?: boolean }) {
@@ -192,34 +189,35 @@ window.__ModuleLoader__?.load({
       const providers = useSyncExternalStore(sessionId ? store.subscribe : noopSubscribe, store.getSnapshot)
       const snapshot = useSyncExternalStore(directory?.subscribe ?? noopSubscribe, directory?.getSnapshot ?? empty)
       const { provider, model } = record(record(snapshot).current)
-      return { row: providers.find(item => item.provider === provider && item.enabled), model, snapshot }
+      const choice = sessionId && validId(provider) && validId(model) ? { sessionId, provider, model } : undefined
+      const row = providers.find(item => item.provider === provider && item.enabled)
+      const allowPersistent = !!choice && allowsPersistent(row, choice.model)
+      return { row, choice, snapshot, allowPersistent }
     }
 
     function TransportStatus(props: StatusProps) {
-      const { sessionId } = props
-      const { row, model, snapshot } = useSelected(props)
-      if (!row || !sessionId || typeof model !== 'string') return null
-      const modes = allowsPersistent(row, model)
-      const fixed = row.transport !== 'auto' ? row.transport : undefined
-      if (fixed && !modes) return h(Badge, { active: fixed })
-      const choice = { sessionId, provider: row.provider, model }
-      const query = modes ? modeQuery(choice) : new URLSearchParams(choice).toString()
-      const power = modes ? { choice, snapshot, selectEffort: props.selectEffort, locked: false } : undefined
-      return h(LiveStatus, { key: query, query, power, fixed })
+      const { row, choice, snapshot, allowPersistent } = useSelected(props)
+      if (!choice) return null
+      const fixed = row?.transport !== 'auto' ? row?.transport : undefined
+      const query = allowPersistent ? modeQuery(choice) : new URLSearchParams(choice).toString()
+      // The theme has a separate effort popup even for providers with no Codex route.
+      return h(React.Fragment, null,
+        row && (fixed && !allowPersistent ? h(Badge, { active: fixed })
+          : h(LiveStatus, { key: query, query, modes: allowPersistent, fixed })),
+        h(controls.ThemeBridge, { key: 'panel:' + query, choice, snapshot, allowPersistent, selectEffort: props.selectEffort, locked: false }))
     }
 
-    function PersistentOption(props: MenuProps) {
-      const { sessionId, locked, reportFailure, selectEffort } = props
-      const { row, model, snapshot } = useSelected(props)
-      if (!sessionId || !row || typeof model !== 'string' || !allowsPersistent(row, model)) return null
-      const choice = { sessionId, provider: row.provider, model }
-      return h(controls.Option, { key: modeQuery(choice), choice, locked, reportFailure, snapshot, selectEffort })
+    function ModelOption(props: MenuProps) {
+      const { locked, reportFailure, selectEffort } = props
+      const { choice, snapshot, allowPersistent } = useSelected(props)
+      if (!choice) return null
+      return h(controls.Option, { key: JSON.stringify(choice), choice, locked, reportFailure, snapshot, selectEffort, allowPersistent })
     }
 
     return {
       inject: ['slots', 'remote', 'modelDirectories'],
       apply(ctx) {
-        registerViews(ctx, ProviderCard, TransportStatus, PersistentOption, store.refresh)
+        registerViews(ctx, ProviderCard, TransportStatus, ModelOption, store.refresh)
         registerProgress(ctx.slots, React, chinese, function useRemoteEnabled(sessionId) {
           return useSelected(sessionDirectory(ctx, sessionId)).row?.remoteCompact === true
         })

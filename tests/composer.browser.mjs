@@ -57,7 +57,7 @@ await writeFile(patch, `- id: agent-default-model
         api: openai-responses
         models:
           - id: custom-model
-            name: ${powerOnly ? '6.3 Astra' : 'Custom Model'}
+            name: ${powerOnly ? 'gpt-6.2-sol' : 'Custom Model'}
             contextWindow: 128000
             maxTokens: 1024
             reasoningEfforts: { low: low, medium: medium, high: high, xhigh: xhigh, max: max }
@@ -98,7 +98,7 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  for (const mode of powerOnly ? ['desktop'] : ['desktop', 'mobile']) {
+  for (const mode of skin ? ['desktop'] : ['desktop', 'mobile']) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
       locale: 'zh-CN', colorScheme: 'light',
@@ -119,7 +119,7 @@ try {
     const toggle = panel.getByRole('switch', { name: 'Codex 模式' })
     const modelTrigger = card.getByRole('button', { name: /Custom Model/ })
     const menuToggle = page.getByRole('switch', { name: 'Persistent', exact: true })
-    const effort = page.getByRole('menuitem', { name: /推理等级/ })
+    const effort = page.locator('.cw-power:visible').getByRole('slider', { name: '推理等级' })
     const modelOption = number => settings.getByRole('button', { name: '模型选项 ' + number, exact: true })
     // Command-line patch rows can be inherited rather than editable. Populate the
     // draft through the real editor in that case, using the same two catalog IDs.
@@ -146,7 +146,7 @@ try {
       if (enabled) assert.ok(await slider.isEnabled())
       await click(menuToggle)
       await switchFor(enabled).waitFor()
-      assert.equal(await slider.isDisabled(), enabled)
+      assert.ok(await slider.isEnabled())
       assert.ok(await menuToggle.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
       if (enabled) await save(menuToggle.locator('xpath=ancestor::*[@role="menu"][1]'), 'persistent-menu')
       await click(modelTrigger)
@@ -215,6 +215,41 @@ try {
       }
       await input.waitFor()
       if (powerOnly) {
+        const trigger = skin ? page.locator('.dsh-claude-effort-btn:visible').first() : card.getByRole('button', { name: /gpt-6.2-sol/ })
+        const picker = page.locator('.cw-power:visible').first()
+        const range = picker.getByRole('slider')
+        const infinity = picker.getByRole('switch', { name: 'Persistent' })
+        const surface = picker.locator(skin ? 'xpath=ancestor::*[contains(@class,"dsh-claude-effort-popover")][1]' : 'xpath=ancestor::*[@role="menu"][1]')
+        const ready = () => picker.getByRole('slider', { disabled: false }).waitFor()
+        const drag = async (from, to, persistent) => {
+          const track = await range.boundingBox()
+          const x = f => track.x + 13 + (track.width - 26) * f
+          const y = track.y + track.height / 2
+          await page.mouse.move(from, y)
+          await page.mouse.down()
+          await page.mouse.move(x(.375), y, { steps: 8 })
+          const knob = await picker.locator('.cw-knob').boundingBox()
+          assert.ok(Math.abs(knob.x + knob.width / 2 - x(.375)) < 2, 'thumb follows pointer between stops')
+          if (persistent) assert.equal(await infinity.getAttribute('aria-checked'), 'true', 'preview does not commit')
+          await page.mouse.move(x(to), y)
+          await page.mouse.up()
+        }
+        if (mode === 'desktop') {
+          await click(trigger)
+          await ready()
+          assert.equal(await infinity.count(), 0)
+          assert.equal(await badge.count(), 0)
+          await range.press('End')
+          await picker.getByText('最高', { exact: true }).waitFor()
+          await ready()
+          const track = await range.boundingBox()
+          await drag(track.x + track.width - 13, .5, false)
+          await picker.getByText('高', { exact: true }).waitFor()
+          await ready()
+          await save(surface, 'ordinary')
+          await click(input)
+          await picker.waitFor({ state: 'hidden' })
+        }
         await page.evaluate(async () => {
           for (const patch of [{ enabled: true }, { model: 'custom-model', allowPersistent: true }]) {
             const response = await fetch('codex-ws/state', { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -224,41 +259,59 @@ try {
           window.dispatchEvent(new Event('focus'))
         })
         await badge.waitFor()
-        const trigger = skin ? page.locator('.dsh-claude-effort-btn:visible').first() : card.getByRole('button', { name: /6.3 Astra/ })
         await click(trigger)
-        const picker = page.locator('.cw-power:visible').first()
-        await picker.waitFor()
-        const range = picker.getByRole('slider')
-        const infinity = picker.getByRole('switch', { name: 'Persistent' })
-        const surface = picker.locator(skin ? 'xpath=ancestor::*[contains(@class,"dsh-claude-effort-popover")][1]' : 'xpath=ancestor::*[@role="menu"][1]')
+        await infinity.waitFor()
         const levels = picker.locator('.cw-point')
         assert.equal(await picker.getAttribute('data-surface'), skin ? 'effort' : 'native')
         assert.equal(await levels.count(), 5)
-        await picker.getByRole('slider', { disabled: false }).waitFor()
-        await range.press('End')
-        await picker.getByText('最高', { exact: true }).waitFor()
-        await picker.getByRole('slider', { disabled: false }).waitFor()
+        await ready()
         const rect = await range.boundingBox()
-        await range.click({ position: { x: 13 + (rect.width - 26) * 0.75, y: 17 } })
+        const stop = fraction => ({ x: 13 + (rect.width - 26) * fraction, y: rect.height / 2 })
+        if (mode === 'mobile') await range.tap({ position: stop(.75) })
+        else await range.click({ position: stop(.75) })
         await picker.getByText('极高', { exact: true }).waitFor()
-        await picker.getByRole('slider', { disabled: false }).waitFor()
+        await ready()
         await save(surface, 'effort')
         await click(infinity)
         await picker.getByText('Persistent', { exact: true }).waitFor()
-        assert.ok(await range.isDisabled())
+        await ready()
         assert.ok(await picker.locator('.cw-star').count() >= 20)
         assert.ok(await picker.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
         await save(surface, 'persistent')
+        if (mode === 'mobile') {
+          await range.tap({ position: stop(.25) })
+        } else {
+          const orb = await infinity.boundingBox()
+          await drag(orb.x + orb.width / 2, .25, true)
+        }
+        await picker.getByRole('switch', { checked: false, disabled: false }).waitFor()
+        await picker.getByText('中', { exact: true }).waitFor()
+        await badge.getByLabel('Persistent').waitFor({ state: 'hidden' })
+        if (mode === 'desktop') {
+          await page.mouse.wheel(0, -100)
+          await picker.getByText('高', { exact: true }).waitFor()
+          await picker.locator('.cw-row:not([style*="--cw-drag"])').waitFor()
+          await ready()
+        }
         await click(infinity)
-        await picker.getByText('极高', { exact: true }).waitFor()
+        await picker.getByRole('switch', { checked: true, disabled: false }).waitFor()
+        await click(infinity)
+        const restored = mode === 'desktop' ? '高' : '中'
+        await picker.getByText(restored, { exact: true }).waitFor()
         await click(picker.locator('.cw-reset'))
-        await picker.getByRole('slider', { disabled: false }).waitFor()
-        assert.notEqual(await range.getAttribute('aria-valuetext'), '极高')
+        await ready()
+        assert.notEqual(await range.getAttribute('aria-valuetext'), restored)
         await click(picker.locator('.cw-model'))
         if (skin) await page.locator('.dsh-claude-model-popover[data-open=true]').first().waitFor()
-        else await page.getByRole('menuitemradio', { name: /Second Model/ }).waitFor()
+        else if (mode === 'desktop') await page.getByRole('menuitemradio', { name: /Second Model/ }).waitFor()
+        else {
+          await click(page.getByRole('menuitemradio', { name: /Second Model/ }))
+          await click(card.getByRole('button', { name: /Second Model/ }))
+          await picker.locator('.cw-lock').waitFor()
+          assert.equal(await infinity.count(), 0)
+        }
         assert.deepEqual(errors, [])
-        console.log(mode, skin ? 'Claude' : 'DSH', 'levels, pointer, Persistent, restore, reset and model navigation passed')
+        console.log(mode, skin ? 'Claude' : 'DSH', 'ordinary model, Persistent slide back, restore and navigation passed')
         continue
       }
       assert.equal(await badge.count(), 0)

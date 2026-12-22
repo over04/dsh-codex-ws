@@ -9,7 +9,8 @@
 - [传输](../src/features/transport.ts)在 WS 优先模式使用会话级恢复，显式 WebSocket 和 SSE 固定协议。连接按渠道、端点、凭据、会话、用途及实际握手身份隔离。完成后到达的连接级限额通知可以忽略，其他意外帧淘汰连接。
 - [Web 适配](../src/client/adapter.ts)在 `settings.models.provider-card` 插槽内取得当前行。两个版本没有独立的高级设置插槽，[界面](../src/client/index.ts)用宿主 React Portal 挂载到该行的原生折叠区（新版 FoldSection，旧版 details），跟随编辑器挂载、折叠和草稿协议；卸载断开行内观察器。
 - [状态路由](../src/host/state.ts)按提供商 ID 保存 `enabled` 和三个独立偏好。旧记录缺失 `enabled` 时按关闭处理，改变选项不会隐式开启。关闭或切换协议时按渠道清理连接和传输状态，已提交请求沿用发起时的配置。
-- Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[卡片与菜单](../src/client/persistent.ts)复用模型展开区和 `conversation.input.model.options`。在[推理面板](../src/client/power.ts)中，滑杆与重置使用会话模型目录的 `select`，切换 ∞ 不覆盖普通档位。[主题适配](../src/client/theme-bridge.ts)只在当前输入框有独立推理入口时挂载，不修改主题文件。
+- [推理面板](../src/client/power.ts)通过 `conversation.input.model.options` 为所有当前模型展示，普通档位直接使用会话模型目录的 `select`，不依赖 Codex 渠道。[滑块](../src/client/slider.ts)连续更新位置，跨档时更新预览，松手或滚轮停下后提交一次。[主题适配](../src/client/theme-bridge.ts)只在当前输入框有独立推理入口时挂载，不修改主题文件。
+- Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[模型开关](../src/client/persistent.ts)决定面板是否显示 ∞。点击 ∞ 不覆盖普通档位；从 ∞ 拖回时先选档，再退出持续推理。
 - 持续推理使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，确保 WS 增量、断线全量和 SSE 的顺序一致，不作为本地工具执行。
 - 会话在 `conversation.input.right` 读取 `modelDirectories` 的当前选择。只在该提供商开启 Codex 模式时显示标记，远程压缩进度订阅还要求启用远程压缩。WS 优先模式通过[状态流](../src/host/status.ts)显示实际传输方式，忽略标题等辅助请求。
 

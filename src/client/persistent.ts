@@ -51,7 +51,7 @@ export const modeQuery = (choice: Choice) => new URLSearchParams({ ...choice, pe
 export function createPersistentControls(React: typeof import('react'), chinese: () => boolean, portal: Portal) {
   const { createElement: h, useState, useSyncExternalStore } = React
   const Power = createPowerPanel(React, chinese)
-  const ThemeBridge = createThemeBridge(React, portal, Power)
+  const ThemeBridge = createThemeBridge(React, portal, Option)
   // One stream per visible composer, shared with its portaled options. Until the host
   // confirms the selection, the switch cannot overwrite another browser’s choice.
   const modes = new Map<string, boolean>()
@@ -91,7 +91,7 @@ export function createPersistentControls(React: typeof import('react'), chinese:
 
   function Option(props: Omit<PowerProps, 'active'>) {
     const active = useMode(modeQuery(props.choice))
-    return h(Power, { ...props, active })
+    return h(Power, { ...props, active: props.allowPersistent ? active : false })
   }
 
   function Caption() {
