@@ -1,5 +1,6 @@
 // Run with compat exec: real Cordis + DSH compaction transactions, no live model.
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { apply, inject } from '../lib/index.js'
@@ -10,9 +11,11 @@ const hostModule = name => pathToFileURL(host.resolve(name)).href
 const load = name => import(hostModule(name))
 const { Context } = await load('@deepseek-ai/cordis')
 const { deriveEventMessage } = await load('@deepseek-ai/dsh-session')
+const { BlockAssembler, AssistantStreamAccumulator } = await load('@deepseek-ai/dsh-llm')
 const ctx = new Context()
 ctx.logger.exporter({ export({ type, args }) { if (type === 'error') console.error(...args) } })
-const config = { provider: 'relay', model: 'demo', maxTokens: 8192, temperature: 0.2 }
+const config = { provider: 'relay', model: 'demo', reasoningEffort: 'high', maxTokens: 8192, temperature: 0.2 }
+const tools = [{ name: 'lookup', description: 'stable schema', parameters: { type: 'object', properties: {} } }]
 const providers = ['relay', 'other-relay']
 const route = { api: 'openai-responses' }
 let handler, native = 0, pruned = 0
@@ -73,9 +76,11 @@ assert.equal(ctx.get('compaction'), undefined)
 assert.equal(first.agent.ctx.get('compaction'), undefined)
 const original = engine.summarize = async () => { native++ }
 const originalPrune = pruner.pruneSession = () => { pruned++ }
-const plugin = ctx.plugin({ inject, apply: scope => apply(scope, {
-  apiKey: 'offline-only', baseURL: 'https://test.invalid/v1/responses',
+let baseURL = 'https://test.invalid/v1/responses'
+const mount = (loadPlugin = apply) => ctx.plugin({ inject, apply: scope => loadPlugin(scope, {
+  apiKey: 'offline-only', baseURL,
 }) })
+let plugin = mount()
 await plugin
 assert.notEqual(engine.summarize, original, 'existing Agent attached at plugin activation')
 const attached = engine.summarize
@@ -102,7 +107,7 @@ function owner(active = false) {
   const session = {
     id: 'thread', surface: { nodes: [0, 1, 2, 3], replaceGeneration: 0 },
     get seq() { return log.length },
-    eventAt: seq => log[seq], requestHeader: () => ({ config }), deriveEventMessage,
+    eventAt: seq => log[seq], requestHeader: () => ({ config, tools }), deriveEventMessage,
     deriveMessages() { return this.surface.nodes.map(seq => deriveEventMessage(log[seq])).filter(Boolean) },
     append(type, data, meta) {
       const event = { type, data, seq: log.length }
@@ -139,6 +144,7 @@ const requests = []
 const replies = []
 const fetch = globalThis.fetch
 const previousWS = globalThis.WebSocket
+let server
 globalThis.fetch = async (url, init) => {
   requests.push({ url, body: JSON.parse(init.body), session: init.headers['session-id'], thread: init.headers['thread-id'] })
   assert.equal(init.headers.authorization, 'Bearer offline-only')
@@ -155,8 +161,12 @@ try {
   assert.deepEqual(pruner.pruneSession(manual.session), { pruned: [], charsRemoved: 0 })
   const progress = await watchProgress('thread', 'command-1')
   const other = await watchProgress('other', 'command-1')
-  replies.push(stream({ type: 'response.output_item.done', item: checkpoint }, completed([])))
-  await engine.compactNow(manual, signal, 'command-1')
+  const usage = { input_tokens: 12000, input_tokens_details: { cached_tokens: 10500, cache_write_tokens: 500 }, output_tokens: 80 }
+  replies.push(stream({ type: 'response.output_item.done', item: checkpoint }, { ...completed([]), usage }))
+  const manualResult = await engine.compactNow(manual, signal, 'command-1')
+  const stored = manual.session.eventAt(manualResult.summarySeq).data
+  assert.equal(stored.summary[0].codexWs.requestPath, 'sse')
+  assert.deepEqual(stored.usage, { inputTokens: 1000, outputTokens: 80, cacheReadTokens: 10500, cacheWriteTokens: 500, totalTokens: 12080 })
   assert.deepEqual(progress, ['false', 'true', 'false'])
   assert.deepEqual(other, ['false'])
   assert.deepEqual(requests[0].body.input.at(-1), { type: 'compaction_trigger' })
@@ -168,9 +178,11 @@ try {
   const messages = JSON.parse(JSON.stringify(session.surface.nodes.map(i => deriveEventMessage(session.eventAt(i)))))
   await enable(false)
   replies.push(stream(completed([{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }])))
-  const reply = ctx.waterfall('llm/stream', { ...config, messages, signal }, () => assert.fail('native replay'))
+  const reply = ctx.waterfall('llm/stream', { ...config, sessionId: session.id, tools, messages, signal }, () => assert.fail('native replay'))
   const chunks = await Array.fromAsync(reply)
   assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(requests[1].body.prompt_cache_key, requests[0].body.prompt_cache_key)
+  assert.deepEqual(requests[1].body.tools, requests[0].body.tools)
   assert.deepEqual(requests[1].body.input.map(i => i.type === 'compaction' ? i : i.content[0].text), ['rules', 'task', checkpoint, 'tail'])
   await engine.summarize({}, manual)
   pruner.pruneSession(session)
@@ -182,7 +194,14 @@ try {
     Response.json({ object: 'response.compaction', output: window }))
   const result = await engine.compactIfNeeded(pressure, 'pressure', signal)
   assert.equal(requests.at(-1).url, 'https://test.invalid/v1/responses/compact')
-  assert.equal(requests.at(-1).body.instructions, 'rules')
+  const fallback = requests.at(-1)
+  assert.deepEqual([fallback.body.prompt_cache_key, fallback.session, fallback.thread], ['thread', 'thread', 'thread'])
+  assert.deepEqual(fallback.body.input, requests.at(-2).body.input.slice(0, -1))
+  assert.equal(fallback.body.tools[0].name, 'lookup')
+  assert.deepEqual(fallback.body.tools, requests[0].body.tools)
+  assert.deepEqual(fallback.body.reasoning, { effort: 'high', summary: 'auto' })
+  assert.equal(fallback.body.input[0].role, 'developer')
+  assert.equal(fallback.body.input[0].content[0].text, 'rules')
   assert.deepEqual(result.summary[0].codexWs.output, window)
   const overflow = owner(true)
   replies.push(stream(completed([])))
@@ -200,40 +219,81 @@ try {
   // Real /compact excludes the final answer even with retainTokens=0. The WS
   // continuation may use it as context, but the durable span must not grow.
   await enable(true, 'websocket')
-  const frames = []
-  globalThis.WebSocket = class extends EventTarget {
-    readyState = 0
-    constructor() { super(); queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')) }) }
-    send(data) {
-      frames.push(JSON.parse(data))
-      const output = frames.length === 1 ? [{ type: 'message', role: 'assistant', phase: 'final_answer',
-        content: [{ type: 'output_text', text: 'kept answer' }] }] : [checkpoint]
-      const event = completed(output)
+  const { WebSocketServer } = host('ws')
+  server = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/v1/responses' })
+  await once(server, 'listening')
+  baseURL = 'http://127.0.0.1:' + server.address().port + '/v1/responses'
+  const frames = [], sockets = [], clients = []
+  const output = [{ type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'kept answer' }] }]
+  server.on('connection', (socket, req) => {
+    sockets.push(socket)
+    socket.on('message', raw => {
+      const frame = JSON.parse(raw)
+      frames.push(frame)
+      assert.equal(req.headers['session-id'], 'thread')
+      assert.equal(req.headers['thread-id'], frame.prompt_cache_key)
+      const event = completed(frame.input.at(-1).type === 'compaction_trigger' ? [checkpoint] : output)
       event.response.id = 'reply-' + frames.length
-      this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
-    }
-    close() { this.readyState = 3; this.dispatchEvent(new Event('close')) }
+      socket.send(JSON.stringify(event))
+    })
+  })
+  globalThis.WebSocket = class extends previousWS {
+    constructor(...args) { super(...args); clients.push(this) }
   }
-  const idle = owner()
-  const history = idle.session.deriveMessages().slice(0, -1)
-  const chat = await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, sessionId: 'thread', messages: history, signal },
-    () => assert.fail('native chat')))
-  const answer = text('assistant', 'kept answer')
-  answer.source = { kind: 'model', provider: config.provider, model: config.model, replayState: chat.at(-1).replayState }
-  Object.assign(idle.session.eventAt(3), { type: 'assistant/message', data: { message: answer } })
-  await engine.compactNow(idle, signal, 'manual-ws')
-  assert.equal(frames.length, 2)
-  assert.deepEqual(frames[1], { ...frames[0], input: [{ type: 'compaction_trigger' }], previous_response_id: 'reply-1' })
-  assert.equal(idle.session.deriveMessages().at(-1), answer)
-  assert.deepEqual(idle.session.deriveMessages()[1].content.find(b => b.codexWs).codexWs.output, [frames[0].input[1], checkpoint])
+  async function reinstall(label) {
+    await plugin.dispose()
+    assert.equal(engine.summarize, original)
+    const replacement = await import('../lib/index.js?' + label)
+    plugin = mount(replacement.apply)
+    await plugin
+    assert.notEqual(engine.summarize, original)
+  }
+  await reinstall('loopback')
+  for (const cold of [false, true]) {
+    const idle = owner()
+    const history = idle.session.deriveMessages().slice(0, -1)
+    const chat = await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, sessionId: 'thread', tools, messages: history, signal },
+      () => assert.fail('native chat')))
+    assert.equal(chat.at(-1).reason.kind, 'stop')
+    const accumulator = new AssistantStreamAccumulator()
+    const assembler = new BlockAssembler()
+    for (const [time, chunk] of chat.entries()) assembler.push(accumulator.push({ time, chunk }).chunk)
+    const answer = JSON.parse(JSON.stringify(assembler.message({
+      provider: config.provider, model: config.model, replayState: assembler.replayState,
+    })))
+    assert.equal(answer.source.replayState.response.codexWsBinding.length, 64)
+    Object.assign(idle.session.eventAt(3), { type: 'assistant/message', data: { message: answer } })
+    const before = frames.at(-1)
+    if (cold) {
+      const closed = once(clients.at(-1), 'close', { signal })
+      sockets.at(-1).close(1000)
+      await closed
+    }
+    // First model operation after a fresh module import is /compact, without a warmup.
+    await reinstall(cold ? 'reconnected' : 'reinstalled')
+    const result = await engine.compactNow(idle, signal, 'manual-ws')
+    assert.equal(sockets.length, cold ? 2 : 1)
+    assert.equal(frames.length, cold ? 4 : 2)
+    assert.equal(result.summary[0].codexWs.requestPath, cold ? 'ws-restored' : 'ws-delta')
+    const trigger = { type: 'compaction_trigger' }
+    assert.deepEqual(frames.at(-1), cold ? { ...before, input: [...before.input, ...output, trigger] }
+      : { ...before, input: [trigger], previous_response_id: 'reply-1' })
+    assert.equal(idle.session.deriveMessages().at(-1), answer)
+    assert.deepEqual(idle.session.deriveMessages()[1].content.find(b => b.codexWs).codexWs.output, [before.input[1], checkpoint])
+  }
+  await enable(true, 'sse')
 } finally {
   globalThis.fetch = fetch
   globalThis.WebSocket = previousWS
   await plugin.dispose()
+  if (server) {
+    for (const socket of server.clients) socket.terminate()
+    await new Promise(resolve => server.close(resolve))
+  }
 }
 assert.equal(engine.summarize, original)
 assert.equal(pruner.pruneSession, originalPrune)
 await second.close()
 await unregister()
 await empty()
-console.log('DSH isolated presets, lifecycle, manual, replay, pressure, overflow and native routing passed')
+console.log('DSH isolated presets, manual, pressure, overflow, WS hot reinstall and cold restore passed')

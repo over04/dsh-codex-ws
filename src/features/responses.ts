@@ -75,7 +75,7 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
 export function buildCreateBody(
   settings: Pick<Settings, 'verbosity' | 'fast'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
   options: ProjectedOptions,
-  { transport, profile = {} }: { transport: Transport; profile?: Fields },
+  { transport, profile = {}, userItems }: { transport: Transport; profile?: Fields; userItems?: Fields[] },
 ) {
   if (options.stop?.length) {
     throw Object.assign(new Error('Responses does not support stop sequences'), { code: 'UNSUPPORTED_OPTION' })
@@ -108,13 +108,19 @@ export function buildCreateBody(
       case 'user': {
         const window = replayCheckpoint(message, {
           provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
-        })
+        }, userItems)
         if (window) {
           items.push(...window)
           break
         }
         const content = inputParts(blocks)
-        if (content.length > 0) items.push({ type: 'message', role: 'user', content })
+        if (content.length > 0) {
+          const item = { type: 'message', role: 'user', content }
+          items.push(item)
+          // DSH also represents injected reminders as user messages. Send them intact,
+          // but do not copy them into the next window as requests from the user.
+          if (message.source == null || record(message.source).kind === 'user') userItems?.push(item)
+        }
         break
       }
       case 'assistant': {

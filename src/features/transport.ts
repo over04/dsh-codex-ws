@@ -1,5 +1,6 @@
-import { poolKey, continuationBody, commitContinuation, missingPreviousResponse } from './continuation.ts'
-import { eventError, nonempty, parseEvent, terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
+import { poolKey, continuationBody, commitContinuation, matchesCompactPrefix, missingPreviousResponse } from './continuation.ts'
+import { eventError, eventUsage, failureStatus, hasResponseWork, isLifecycle, isRateLimit, nonempty, parseEvent,
+  terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
 import { isRecord, record, type ActiveTransport, type Fields, type Transport } from '../shared/contracts.ts'
 import type { Settings } from '../host/config.ts'
 import { providerHeaders } from '../host/attribution.ts'
@@ -7,17 +8,21 @@ import { providerHeaders } from '../host/attribution.ts'
 // The DSH Node host exposes Undici's WebSocket constructor with handshake headers.
 declare const WebSocket: typeof import('undici-types').WebSocket
 type Socket = InstanceType<typeof WebSocket>
+export type RequestPath = 'ws-new' | 'ws-reused' | 'ws-delta' | 'ws-restored' | 'ws-retry' | 'sse'
 interface Request {
   body: CreateBody
   requestId: string
   sessionId?: string
   provider?: string
   purpose?: string
-  compactionTail?: { responseId: string; items: Fields[] }
+  compactionTail?: { responseId: string; items: Fields[]; bound: boolean }
   signal?: AbortSignal
-  onTransport?: (transport: ActiveTransport) => void
+  onTransport?: (transport: ActiveTransport, path: RequestPath) => void
 }
 interface Lease {
+  pool: SocketPool
+  conversation: boolean
+  idleUntil: number
   key: string
   socket: Socket
   createdAt: number
@@ -25,7 +30,7 @@ interface Lease {
   generation: symbol
   continuation: ReturnType<typeof commitContinuation>
   timer?: NodeJS.Timeout
-  retire?: () => void
+  retire?: (event: Event) => void
 }
 type ErrorDetails = { phase?: 'connect' | 'stream'; code?: string | number }
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -35,6 +40,9 @@ const OPENAI_BETA_WEBSOCKETS = 'responses_websockets=2026-02-06'
 const IDLE_POOL_SIZE = 2
 const GLOBAL_IDLE_LIMIT = 32
 const IDLE_SOCKET_TTL_MS = 3 * 60 * 1000
+// A user may be reading the answer before issuing /compact. Only conversation
+// leases with a cache identity get the longer budget. Never send keepalives.
+const CHAT_IDLE_TTL_MS = 30 * 60 * 1000
 const MAX_SOCKET_AGE_MS = 50 * 60 * 1000
 const MAX_PENDING_EVENTS = 4096
 const MAX_PENDING_BYTES = 32 * 1024 * 1024
@@ -44,6 +52,8 @@ export class TransportError extends Error {
   readonly code?: string | number
   status?: number
   headers?: Fields
+  workStarted = false
+  usage?: unknown
   constructor(message: string, { phase = 'stream', code }: ErrorDetails = {}) {
     super(message)
     this.name = 'TransportError'
@@ -60,9 +70,12 @@ function closeSocket(socket: Socket, reason = 'done') {
 function reusable(entry: Lease) {
   return entry.socket.readyState === 1 && Date.now() - entry.createdAt < MAX_SOCKET_AGE_MS
 }
-export function requestHeaders(settings: Settings, { requestId, body }: Request) {
+function sessionHeader(body: CreateBody) {
   const cacheKey = nonempty(body.prompt_cache_key)
-  const session = cacheKey && /^[a-zA-Z0-9_-]{1,64}$/.test(cacheKey) ? cacheKey : undefined
+  return cacheKey && /^[a-zA-Z0-9_-]{1,64}$/.test(cacheKey) ? cacheKey : undefined
+}
+export function requestHeaders(settings: Settings, { requestId, body }: Request) {
+  const session = sessionHeader(body)
   return {
     authorization: `Bearer ${settings.apiKey}`,
     ...providerHeaders(),
@@ -72,12 +85,66 @@ export function requestHeaders(settings: Settings, { requestId, body }: Request)
   }
 }
 
-// Only idle leases are retained globally. Acquisition removes a lease before any await,
-// so concurrent requests (including within one session) always own separate sockets.
-const idle = new Set<Lease>()
-const generations = new Map<string | undefined, symbol>()
+// The root survives a DSH profile recomposition; the plugin module does not.
+// Keep leases separate per mount, and only pass finished conversation sockets
+// to a replacement in the same root. A permanent removal expires the handoff.
+export interface SocketPool { idle: Set<Lease>; generations: Map<string | undefined, symbol> }
+const newPool = (): SocketPool => ({ idle: new Set(), generations: new Map() })
+const defaultPool = newPool()
+const HANDOFF_MS = 15_000
+const handoffKey = Symbol.for('dsh-codex-ws/idle-handoff/v1')
+interface Handoff { pool: SocketPool; deadline: number; timer: NodeJS.Timeout; expire(): void }
+const registry: typeof globalThis & { [handoffKey]?: WeakMap<object, Handoff> } = globalThis
+const handoffs = registry[handoffKey] ??= new WeakMap<object, Handoff>()
+
+export function mountSocketPool(root?: object) {
+  const previous = root && handoffs.get(root)
+  const pool = newPool()
+  if (root && previous) {
+    handoffs.delete(root)
+    clearTimeout(previous.timer)
+    for (const entry of [...previous.pool.idle]) {
+      remove(entry)
+      if (Date.now() >= entry.idleUntil || Date.now() >= previous.deadline || !reusable(entry)) {
+        remove(entry, true)
+        continue
+      }
+      entry.pool = pool
+      entry.generation = generation(pool, entry.provider)
+      release(entry, true, entry.idleUntil)
+    }
+  }
+  let disposed = false
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    pool.generations.clear() // No in-flight request may enter the handoff.
+    for (const entry of pool.idle) {
+      if (!root || !entry.conversation || !reusable(entry)) remove(entry, true)
+    }
+    if (!root || !pool.idle.size) return
+    const owner = root
+    handoffs.get(owner)?.expire()
+    const expire = () => {
+      clearTimeout(timer)
+      if (handoffs.get(owner)?.pool === pool) handoffs.delete(owner)
+      closeIdleSockets(undefined, pool)
+    }
+    const timer = setTimeout(expire, HANDOFF_MS)
+    timer.unref?.()
+    handoffs.set(owner, { pool, deadline: Date.now() + HANDOFF_MS, timer, expire })
+  }
+  return { pool, dispose }
+}
+
+function generation(pool: SocketPool, provider?: string) {
+  const epoch = pool.generations.get(provider) ?? Symbol()
+  pool.generations.set(provider, epoch)
+  return epoch
+}
+
 function remove(entry: Lease, close = false) {
-  idle.delete(entry)
+  entry.pool.idle.delete(entry)
   clearTimeout(entry.timer)
   entry.timer = undefined
   if (entry.retire) {
@@ -86,27 +153,47 @@ function remove(entry: Lease, close = false) {
   }
   if (close) { entry.continuation = null; closeSocket(entry.socket) }
 }
-function release(entry: Lease, keep: boolean) {
+// Codex can publish connection-level quota updates after response.completed.
+// Never let late model output, malformed data or a closed socket enter another turn.
+function idleNotice(data: unknown) {
+  try {
+    const text = decodeText(data)
+    if (text.length > MAX_PENDING_BYTES) return false
+    const event = parseEvent(text)
+    return isRateLimit(event.type) && !hasResponseWork(event) && event.response == null && event.response_id == null && event.stream_id == null
+  } catch { return false }
+}
+function release(entry: Lease, keep: boolean, idleUntil?: number) {
+  const { idle, generations } = entry.pool
   if (!keep || entry.generation !== generations.get(entry.provider) || !reusable(entry)) { remove(entry, true); return }
   idle.add(entry)
-  entry.retire = () => remove(entry, true)
+  entry.retire = event => {
+    if (event.type === 'message' && 'data' in event && idleNotice(event.data)) return
+    remove(entry, true)
+  }
   for (const type of ['error', 'close', 'message']) entry.socket.addEventListener(type, entry.retire)
-  entry.timer = setTimeout(() => remove(entry, true), Math.min(IDLE_SOCKET_TTL_MS, MAX_SOCKET_AGE_MS - (Date.now() - entry.createdAt)))
+  const deadline = idleUntil ?? Date.now() + (entry.conversation ? CHAT_IDLE_TTL_MS : IDLE_SOCKET_TTL_MS)
+  entry.idleUntil = Math.min(deadline, entry.createdAt + MAX_SOCKET_AGE_MS)
+  entry.timer = setTimeout(() => remove(entry, true), Math.max(0, entry.idleUntil - Date.now()))
   entry.timer.unref?.()
   const peers = [...idle].filter((other) => other.key === entry.key)
   for (const extra of peers.slice(0, -IDLE_POOL_SIZE)) remove(extra, true)
   for (const extra of [...idle].slice(0, -GLOBAL_IDLE_LIMIT)) remove(extra, true)
 }
-async function acquire(settings: Settings, request: Request, fresh: boolean) {
+async function acquire(settings: Settings, request: Request, fresh: boolean): Promise<{
+  entry: Lease; body: CreateBody; replay?: CreateBody; path: RequestPath
+}> {
   checkAbort(request.signal)
   const { body, sessionId, provider, purpose } = request
-  const key = poolKey(settings, sessionId, provider, purpose)
+  const pool = settings.socketPool ?? defaultPool
+  const affinity = sessionHeader(body)
+  const key = poolKey(settings, sessionId, provider, purpose, affinity)
   if (!fresh) {
-    let available: Lease | undefined
-    for (const entry of [...idle].reverse()) {
-      if (!reusable(entry)) { remove(entry, true); continue }
+    const available: Lease[] = []
+    for (const entry of [...pool.idle].reverse()) {
+      if (!reusable(entry) || Date.now() >= entry.idleUntil) { remove(entry, true); continue }
       if (entry.key !== key) continue
-      available ??= entry
+      available.push(entry)
       // Two concurrent requests may finish in either order. Prefer the matching branch.
       const state = entry.continuation
       const tail = request.compactionTail
@@ -115,17 +202,25 @@ async function acquire(settings: Settings, request: Request, fresh: boolean) {
         // DSH keeps the last answer outside the manual span. Rejoin only the
         // original, complete response; never send extra tail items as a delta.
         const trigger = body.input.at(-1)
+        const length = body.input.length - 1 - (tail.bound ? tail.items.length : 0)
         if (trigger?.type !== 'compaction_trigger' || !state || state.responseId !== tail.responseId ||
-            state.inputLength !== body.input.length - 1 || state.prefix.length !== state.inputLength + tail.items.length) continue
-        candidate = { ...body, input: [...body.input.slice(0, -1), ...tail.items, trigger] }
+            state.inputLength !== length || state.prefix.length !== length + tail.items.length) continue
+        if (!tail.bound) candidate = { ...body, input: [...body.input.slice(0, -1), ...tail.items, trigger] }
       }
       const incremental = continuationBody(candidate, state, sessionId)
-      if (incremental.previous_response_id) { remove(entry); return { entry, body: incremental, replay: candidate } }
+      if (incremental.previous_response_id) {
+        remove(entry)
+        return { entry, body: incremental, replay: candidate, path: 'ws-delta' }
+      }
     }
-    if (available) { remove(available); return { entry: available, body } }
+    if (available.length) {
+      const match = available.length > 1 ? available.find(e => matchesCompactPrefix(body, e.continuation)) : undefined
+      const entry = match ?? available[0]
+      remove(entry)
+      return { entry, body, path: 'ws-reused' }
+    }
   }
-  const epoch = generations.get(provider) ?? Symbol()
-  generations.set(provider, epoch)
+  const epoch = generation(pool, provider)
   const createdAt = Date.now()
   const socket = await connect(settings, request).catch(error => {
     if (fresh && error instanceof TransportError && error.phase === 'connect') {
@@ -134,8 +229,9 @@ async function acquire(settings: Settings, request: Request, fresh: boolean) {
     }
     throw error
   })
-  const entry: Lease = { key, socket, createdAt, provider, generation: epoch, continuation: null }
-  return { entry, body }
+  const entry: Lease = { key, socket, createdAt, provider, generation: epoch, continuation: null,
+    pool, idleUntil: 0, conversation: !!provider && !!sessionId && !!affinity && !purpose }
+  return { entry, body, path: fresh ? 'ws-retry' : request.compactionTail?.bound ? 'ws-restored' : 'ws-new' }
 }
 function connect(settings: Settings, request: Request): Promise<Socket> {
   const { signal } = request
@@ -200,7 +296,10 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
   }
   const onMessage = (event: { data: unknown }) => {
     if (failure) return
-    if (terminalReceived) { closeSocket(socket); return }
+    if (terminalReceived) {
+      if (!idleNotice(event.data)) closeSocket(socket)
+      return
+    }
     try {
       const text = decodeText(event.data)
       const bytes = Buffer.byteLength(text)
@@ -267,55 +366,63 @@ export async function* websocketEvents(settings: Settings, request: Request) {
   let full = structuredClone(request.body)
   for (const key of ['type', 'stream', 'background', 'previous_response_id']) delete full[key]
   for (const fresh of [false, true]) {
-    const { entry, body, replay } = await acquire(settings, { ...request, body: full }, fresh)
+    const { entry, body, replay, path } = await acquire(settings, { ...request, body: full }, fresh)
     // A missing previous_response_id must retry the exact same logical input.
     if (replay) full = replay
     entry.continuation = null
-    let keep = false, retry = false, emittedOutput = false, started = false
+    let keep = false, retry = false, workStarted = false, started = false
     const buffered: ResponseEvent[] = []
-    // Some relays send complete output items only on the per-item events.
-    // Use them for replay only if every announced item was matched exactly once.
+    // Thin terminal snapshots need every announced item. Relays omitting all
+    // added events must instead supply consecutive, uniquely identified done items.
     const announced: string[] = []
     const finished: Fields[] = []
+    const finishedIds = new Set<string>()
+    let observed = 0
     let consistent = true
     try {
-      request.onTransport?.('websocket')
+      request.onTransport?.('websocket', path)
       for await (const event of exchange(entry, settings, body, fresh, request.signal)) {
         const terminal = terminalType(event)
-        if (!fresh && !emittedOutput && terminal === 'failed') {
-          const expired = !started && event.type === 'error' && eventError(event).code === 'websocket_connection_limit_reached'
-          const output = record(event.response).output
-          const noOutput = output == null || (Array.isArray(output) && output.length === 0)
-          if (noOutput && (expired || (body.previous_response_id && missingPreviousResponse(event)))) {
+        workStarted ||= hasResponseWork(event)
+        if (!fresh && !workStarted && terminal === 'failed') {
+          const status = failureStatus(event)
+          const expired = !started && event.type === 'error' && (!status || status === 400) &&
+            eventError(event).code === 'websocket_connection_limit_reached'
+          if (expired || (body.previous_response_id && missingPreviousResponse(event))) {
             retry = true
             break
           }
         }
-        const lifecycle = ['response.created', 'response.in_progress', 'response.queued'].includes(event.type)
-        started ||= lifecycle
-        if (!emittedOutput && (lifecycle || event.type === 'rate_limits.updated' || event.type === 'codex.rate_limits')) {
+        started ||= isLifecycle(event.type)
+        if (!workStarted && !terminal) {
           if (!body.previous_response_id) yield event
           else if (buffered.length < 8) buffered.push(event)
           continue
         }
-        emittedOutput = true
+        if (typeof event.output_index === 'number') observed = Math.max(observed, event.output_index + 1)
         if (event.type === 'response.output_item.added') {
           if (event.output_index !== announced.length || !isRecord(event.item) || typeof event.item.id !== 'string' || !event.item.id) consistent = false
           else announced.push(event.item.id)
         } else if (event.type === 'response.output_item.done') {
           const i = event.output_index
-          if (typeof i !== 'number' || !isRecord(event.item) || !Number.isInteger(i) || i < 0 || i >= announced.length || finished[i] || announced[i] !== event.item.id) consistent = false
-          else finished[i] = event.item
+          const item = record(event.item)
+          const id = nonempty(item.id)
+          if (typeof i !== 'number' || !Number.isInteger(i) || i < 0 || !id || finishedIds.has(id) || finished[i] ||
+              (announced.length ? announced[i] !== id : i !== finished.length)) consistent = false
+          else { finished[i] = item; finishedIds.add(id) }
         }
         for (const previous of buffered.splice(0)) yield previous
         yield event
         if (terminal === 'completed') {
           checkAbort(request.signal)
           let response = record(event.response)
-          if ((response.output === undefined || (Array.isArray(response.output) && response.output.length === 0)) && consistent && announced.length && announced.every((_, i) => finished[i])) {
+          if ((response.output === undefined || (Array.isArray(response.output) && response.output.length === 0)) &&
+              consistent && finished.length && observed === finishedIds.size && announced.every((id, i) => finished[i]?.id === id)) {
             response = { ...response, output: finished }
           }
-          entry.continuation = commitContinuation(full, response, request.sessionId)
+          if (Array.isArray(response.output) && response.output.length >= observed) {
+            entry.continuation = commitContinuation(full, response, request.sessionId)
+          }
           keep = true
         }
       }
@@ -324,7 +431,8 @@ export async function* websocketEvents(settings: Settings, request: Request) {
   }
 }
 
-export function closeIdleSockets(provider?: string) {
+export function closeIdleSockets(provider?: string, pool: SocketPool = defaultPool) {
+  const { idle, generations } = pool
   // In-flight requests can finish, but cannot repopulate a disabled provider's pool.
   if (provider === undefined) generations.clear()
   else generations.delete(provider)
@@ -361,19 +469,22 @@ export async function* sseEvents(settings: Settings, request: Request) {
   signal?.addEventListener('abort', cancel, { once: true })
   try {
     arm()
-    request.onTransport?.('sse')
+    request.onTransport?.('sse', 'sse')
     const response = await fetch(settings.sseUrl, {
       method: 'POST', redirect: 'error', headers, body: JSON.stringify({ ...body, stream: true }), signal: controller.signal,
     })
     if (!response.ok) {
       const text = await response.text().catch(() => '')
-      let detail: Fields = {}
-      try { detail = record(record(JSON.parse(text)).error) } catch { /* HTTP status is sufficient */ }
+      let envelope: Fields = {}
+      try { envelope = record(JSON.parse(text)) } catch { /* HTTP status is sufficient */ }
+      const detail = record(envelope.error)
       const error = new TransportError(nonempty(detail.message) ?? 'HTTP ' + response.status, {
         code: nonempty(detail.code) ?? response.status,
       })
       error.status = response.status
       error.headers = Object.fromEntries(response.headers)
+      error.workStarted = hasResponseWork({ ...envelope, type: 'error' })
+      error.usage = eventUsage(envelope)
       throw error
     }
     if (!response.body) throw new TransportError('SSE response has no body', { code: 'STREAM_CLOSED' })

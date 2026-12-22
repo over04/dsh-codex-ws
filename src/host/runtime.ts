@@ -1,9 +1,10 @@
 import type { HostContext } from './context.ts'
+import type { SocketPool } from '../features/transport.ts'
 import { resolveSettings, hasOverride } from './config.ts'
 import { eligibleProviderRoutes, type Route } from './providers.ts'
 import { record, type Preferences } from '../shared/contracts.ts'
 
-export function createRuntime(ctx: HostContext, config: unknown) {
+export function createRuntime(ctx: HostContext, config: unknown, socketPool?: SocketPool) {
   const eligibleRoutes = (): Route[] => {
     try {
       const namespaces = ctx.settings?.describe({ redactSecrets: true }) ?? []
@@ -48,7 +49,7 @@ export function createRuntime(ctx: HostContext, config: unknown) {
   // Only the selected route resolves a credential, and only when making a request.
   const runtime = async (route: Route, { transport, fast }: Preferences) => {
     const provider = hasOverride(config) ? {} : await inheritedProvider(route)
-    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast }
+    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, socketPool }
     return { settings, transport }
   }
 

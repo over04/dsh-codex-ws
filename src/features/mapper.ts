@@ -3,7 +3,7 @@ import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { abortedFinish, providerFailure, usageOf } from './failure.ts'
 import { messagePhase, reasoningItem, replayEnvelope, validArguments, type ReplayRoute } from './replay.ts'
-import { nonempty, terminalType } from './wire.ts'
+import { eventUsage, nonempty, terminalType } from './wire.ts'
 
 type Kind = 'message' | 'function_call' | 'reasoning'
 interface Block {
@@ -269,7 +269,7 @@ export class ResponseStreamMapper {
       }
     }
     const reason = record(response.incomplete_details).reason
-    const usage = usageOf(response.usage ?? event.usage)
+    const usage = usageOf(eventUsage(event))
     if (terminal === 'completed' && !this.failure) chunks.push(...calls)
     if (usage) chunks.push({ type: 'usage', usage })
     if (terminal === 'cancelled' || (terminal === 'incomplete' && reason === 'interrupted')) {

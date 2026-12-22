@@ -1,7 +1,7 @@
 import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { ProviderRequestId } from '@deepseek-ai/dsh-llm/brand'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
-import { eventError, nonempty } from './wire.ts'
+import { eventError, failureStatus, nonempty } from './wire.ts'
 
 /** Use DSH's failure codes so its provider policy owns retry and compaction. */
 export function classifyFailure(message: unknown, code: unknown, status?: number) {
@@ -42,8 +42,7 @@ export function providerFailure(event: Fields, secret?: string): LlmFailure {
   const error = eventError(event)
   const headers = Object.fromEntries(Object.entries({ ...record(event.headers), ...record(error.headers) })
     .map(([key, value]) => [key.toLowerCase(), value]))
-  const raw = Number(event.status ?? event.status_code ?? error.status ?? error.status_code)
-  const status = Number.isInteger(raw) && raw >= 400 && raw < 600 ? raw : undefined
+  const status = failureStatus(event)
   const code = error.code ?? event.code ?? error.type
   const message = nonempty(error.message) ?? nonempty(event.message) ?? nonempty(code) ?? 'response failed'
   const requestId = nonempty(headers['x-request-id'] ?? headers['request-id'] ?? event.request_id ?? error.request_id)
@@ -55,6 +54,19 @@ export function providerFailure(event: Fields, secret?: string): LlmFailure {
     ...(delay ? { providerRetryAfterMs: delay } : {}),
     ...(requestId && requestId.length <= 256 && (!secret || !requestId.includes(secret)) ? { requestId: ProviderRequestId(requestId) } : {}),
   }
+}
+
+// DSH normal mode retries these codes at the agent step boundary. Keep the
+// provider status and diagnosis but do not invite a second paid generation.
+const normalRetries = new Set(['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
+export function guardReplay(chunk: StreamChunk, workStarted: boolean): StreamChunk {
+  if (!workStarted || chunk.type !== 'finish' || chunk.reason.kind !== 'error') return chunk
+  const { failure } = chunk.reason
+  if (!normalRetries.has(failure.code)) return chunk
+  return { ...chunk, reason: { kind: 'error', failure: {
+    ...failure, code: 'CODEX_REPLAY_BLOCKED',
+    message: `已收到输出或用量信号，停止自动重试以免重复计费。${failure.code}: ${failure.message}`,
+  } } }
 }
 
 export function abortedFinish(message = 'request aborted by caller'): StreamChunk {
@@ -83,17 +95,19 @@ export function usageOf(usage: unknown): TokenUsage | undefined {
   const total = count(usage.total_tokens)
   if (input === undefined && output === undefined && total === undefined) return
   const details = record(usage.input_tokens_details ?? usage.prompt_tokens_details)
-  const cached = count(details.cached_tokens) ?? 0
+  // Preserve an explicit miss; an absent counter is unknown, not a reported zero.
+  const cached = count(details.cached_tokens)
   const written = count(details.cache_write_tokens) ?? 0
-  const validCache = cached + written <= (input ?? 0)
+  const cacheTotal = (cached ?? 0) + written
+  const validCache = input !== undefined && cacheTotal <= input
   const reasoning = count(record(usage.output_tokens_details ?? usage.completion_tokens_details).reasoning_tokens)
   const sum = input !== undefined && output !== undefined ? count(input + output) : undefined
   const exact = total === undefined ? sum : total >= (input ?? 0) + (output ?? 0) && (sum === undefined || total === sum) ? total : undefined
   return {
-    inputTokens: (input ?? 0) - (validCache ? cached + written : 0),
+    inputTokens: (input ?? 0) - (validCache ? cacheTotal : 0),
     outputTokens: output ?? 0,
     ...(exact !== undefined ? { totalTokens: exact } : {}),
-    ...(validCache && cached ? { cacheReadTokens: cached } : {}),
+    ...(validCache && cached !== undefined ? { cacheReadTokens: cached } : {}),
     ...(validCache && written ? { cacheWriteTokens: written } : {}),
     ...(reasoning && reasoning <= (output ?? 0) ? { reasoningTokens: reasoning } : {}),
   }

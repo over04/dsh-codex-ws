@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test, afterEach } from 'node:test'
-import { closeIdleSockets, runTransport, sseEvents } from '../src/features/transport.ts'
+import { closeIdleSockets, mountSocketPool, runTransport, sseEvents } from '../src/features/transport.ts'
 import { remoteSummary } from '../src/features/compact.ts'
 import { buildCreateBody, promptCacheKey } from '../src/features/responses.ts'
 import { interceptedStream } from '../src/features/stream.ts'
@@ -50,6 +50,85 @@ afterEach(() => {
   connections.length = sent.length = scripts.length = 0
 })
 
+const pooled = (mount, request = req, overrides = {}) => Array.fromAsync(runTransport(
+  { ...settings, ...overrides, socketPool: mount.pool }, 'websocket',
+  { ...request, body: { ...request.body, prompt_cache_key: request.sessionId } },
+))
+
+test('hot reinstall transfers only eligible idle leases once and resumes ordinary conversation', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  const root = {}
+  const original = mountSocketPool(root)
+  install(deliver(snapshot('chat', 'answer')), deliver(snapshot('title', 'other')), deliver(snapshot('new', 'reply')))
+  await pooled(original)
+  await pooled(original, { ...req, purpose: 'title' })
+  t.mock.timers.tick(4 * 60_000)
+  assert.equal(connections[0].readyState, 1, 'a short reading break should not close the chat connection')
+  original.dispose()
+  assert.equal(connections[1].readyState, 3)
+  assert.equal(mountSocketPool({}).pool.idle.size, 0, 'another Cordis root cannot pick it up')
+  const second = mountSocketPool(root)
+  assert.equal(original.pool.idle.size, 0)
+  assert.equal(mountSocketPool(root).pool.idle.size, 0, 'handoff is single-use')
+  second.dispose()
+  const third = mountSocketPool(root)
+  t.mock.timers.tick(16_000)
+  await pooled(third, extend('chat', 'answer'))
+  assert.equal(sent[2].socket, connections[0])
+  assert.equal(sent[2].body.previous_response_id, 'chat')
+  third.dispose()
+  t.mock.timers.tick(15_001)
+  assert.equal(connections[0].readyState, 3, 'permanent unload expires in bounded time')
+  assert.equal(mountSocketPool(root).pool.idle.size, 0)
+})
+
+test('reloading cannot prolong idle age, revive a closed connection, or cross endpoint and credential changes', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  for (const variant of ['expired', 'close', 'key', 'url', 'source', 'provider', 'session', 'timeout']) {
+    const root = {}
+    const original = mountSocketPool(root)
+    install(deliver(snapshot('chat', 'answer')), deliver(snapshot('other', 'reply')))
+    await pooled(original)
+    const first = sent.at(-1).socket
+    if (variant === 'expired') t.mock.timers.tick(30 * 60_000 - 1000)
+    original.dispose()
+    if (variant === 'close') first.close()
+    if (variant === 'timeout') t.mock.timers.tick(15_001)
+    const replacement = mountSocketPool(root)
+    if (variant === 'expired') t.mock.timers.tick(1001)
+    const overrides = {}
+    const next = extend('chat', 'answer')
+    if (variant === 'key') overrides.apiKey = 'rotated'
+    if (variant === 'url') overrides.wsUrl = 'wss://other.invalid/v1/responses'
+    if (variant === 'source') overrides.source = 'dsh'
+    if (variant === 'provider') next.provider = 'other'
+    if (variant === 'session') next.sessionId = 'fork'
+    await pooled(replacement, next, overrides)
+    assert.notEqual(sent.at(-1).socket, first, variant)
+    assert.equal(sent.at(-1).body.previous_response_id, undefined, variant)
+    closeIdleSockets(undefined, replacement.pool)
+    replacement.dispose()
+  }
+})
+
+test('an in-flight response cannot enter the handoff after disposal', async () => {
+  const root = {}
+  const original = mountSocketPool(root)
+  let active
+  install(socket => { active = socket }, deliver(snapshot('after', 'new')))
+  const pending = pooled(original)
+  await new Promise(setImmediate)
+  original.dispose()
+  const next = mountSocketPool(root)
+  active.message(snapshot('before', 'old'))
+  await pending
+  assert.equal(active.readyState, 3)
+  assert.equal(original.pool.idle.size, 0)
+  await pooled(next, extend('before', 'old'))
+  assert.equal(sent.at(-1).body.previous_response_id, undefined)
+  closeIdleSockets(undefined, next.pool)
+})
+
 test('branch selection, provider and purpose isolation, and WS-only fields', async () => {
   let waiting
   install(s => { waiting = s }, deliver(snapshot('B', 'second')), deliver(snapshot('C', 'third')),
@@ -73,6 +152,149 @@ test('branch selection, provider and purpose isolation, and WS-only fields', asy
 
 const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
 const compacted = { type: 'response.completed', response: { id: 'compact', output: [checkpoint] } }
+
+test('V2 sends the original prefix untouched but retains only user turns across repeated DSH reinjection', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const user = (text, kind = 'user') => ({ role: 'user', source: { kind }, content: [{ type: 'text', text }] })
+  const history = { role: 'assistant', content: [{ type: 'text', text: 'history'.repeat(500) }] }
+  const injected = ['agent-instructions', 'runtime-context', 'skill-catalog', 'time-context']
+  const system = { role: 'system', content: [{ type: 'text', text: 'unchanged instructions' }] }
+  const task = user('<system-reminder>literal user message</system-reminder>')
+  const before = [system, task, ...injected.map(kind => user('old ' + kind, kind)), history, user('continue')]
+  const summary = messages => remoteSummary(config, { ...options, messages, purpose: 'compaction' }, {})
+  const generate = messages => Array.fromAsync(interceptedStream({ ...options, messages }, async () => ({ settings: config, transport: 'websocket' }), {}))
+  const saved = result => ({ role: 'user', source: { kind: 'compact-checkpoint' }, content: JSON.parse(JSON.stringify(result.summary)) })
+  const read = item => item.type === 'compaction' ? 'checkpoint' : item.content[0].text
+  install(deliver(compacted), deliver(snapshot('new', 'ok')), deliver(snapshot('next', 'done')), deliver(compacted))
+  const result = await summary(before)
+  const expected = buildCreateBody(config, { ...options, messages: before }, { transport: 'websocket' }).body
+  assert.deepEqual(sent[0].body.input, [...expected.input, { type: 'compaction_trigger' }])
+  assert.deepEqual(result.summary[0].codexWs.output.map(read), [task.content[0].text, 'continue', 'checkpoint'])
+  assert.equal(result.summary[0].text, task.content[0].text + '\ncontinue')
+  const updates = injected.map(kind => user('new ' + kind, kind))
+  const window = [system, saved(result), user('tail'), ...updates]
+  const first = await generate(window)
+  assert.equal(first.at(-1).replayState.response.codexWsPath, 'ws-reused')
+  assert.deepEqual(sent[1].body.input.map(read), ['unchanged instructions', task.content[0].text, 'continue', 'checkpoint', 'tail', ...injected.map(k => 'new ' + k)])
+  assert.equal(sent[1].body.previous_response_id, undefined)
+  const more = [...window, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }, user('next')]
+  const next = await generate(more)
+  assert.equal(next.at(-1).replayState.response.codexWsPath, 'ws-delta')
+  assert.equal(sent[2].body.previous_response_id, 'new')
+  assert.deepEqual(sent[2].body.input.map(read), ['next'])
+  const again = await summary([...more, history])
+  assert.deepEqual(again.summary[0].codexWs.output.map(read), [task.content[0].text, 'continue', 'tail', 'next', 'checkpoint'])
+  assert.ok(sent.every(({ body }) => body.prompt_cache_key === options.sessionId))
+  assert.ok(sent.every(({ body }) => !JSON.stringify(body).includes('codexWs')))
+})
+
+test('recompaction preserves legacy wire history without promoting its unattributed reminders into a new user prefix', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const task = options.messages[0]
+  const messages = [task, { role: 'assistant', content: [{ type: 'text', text: 'work'.repeat(500) }] }]
+  const compact = messages => remoteSummary(config, { ...options, messages, purpose: 'compaction' }, {})
+  install(deliver(compacted), deliver(compacted))
+  const first = await compact(messages)
+  const data = first.summary[0].codexWs
+  delete data.userPrefixOnly
+  delete data.requestPath
+  data.output[0].content[0].text = 'legacy runtime context'
+  const legacy = { role: 'user', source: { kind: 'compact-checkpoint' }, content: first.summary }
+  const second = await compact([legacy, ...messages])
+  assert.deepEqual(sent[1].body.input.slice(0, 2), data.output)
+  assert.equal(second.summary[0].text, 'A')
+})
+
+test('standalone compact keeps the chat prefix and cache route without duplicating the protected system head', async () => {
+  const config = { ...settings, fast: 'fast', transport: 'sse' }
+  const chat = { ...options, sessionId: 'thread/one', reasoningEffort: 'high', maxTokens: 4096, temperature: 0.1,
+    tools: [{ name: 'lookup', description: 'stable tool' }],
+    messages: [{ role: 'system', content: [{ type: 'text', text: 'stable header' }] }, ...options.messages] }
+  for (const retention of ['default', 'none']) {
+    const profile = { cacheRetention: retention }
+    const { body } = buildCreateBody(config, chat, { transport: 'sse', profile })
+    const requests = []
+    const window = [body.input[1], checkpoint, { type: 'message', role: 'developer', content: 'retained update' }]
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url, headers: init.headers, body: JSON.parse(init.body) })
+      if (requests.length === 1) return Response.json({ error: { message: 'unsupported compaction_trigger' } }, { status: 400 })
+      return Response.json({ output: [{ ...body.input[0], id: 'returned' }, ...window],
+        usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 92 }, output_tokens: 2 } })
+    }
+    const { summary, usage } = await remoteSummary(config, { ...chat, purpose: 'compaction' }, { profile })
+    assert.equal(requests.length, 2)
+    const [v2, standalone] = requests
+    assert.equal(standalone.url, config.sseUrl + '/compact')
+    for (const request of requests) {
+      assert.equal(request.headers['session-id'], body.prompt_cache_key)
+      assert.equal(request.headers['thread-id'], body.prompt_cache_key)
+      assert.equal(request.body.prompt_cache_key, body.prompt_cache_key)
+      assert.deepEqual(request.body.tools, body.tools)
+      assert.deepEqual(request.body.reasoning, body.reasoning)
+      assert.equal(request.body.service_tier, body.service_tier)
+    }
+    assert.deepEqual(v2.body.input, [...body.input, { type: 'compaction_trigger' }])
+    assert.deepEqual(standalone.body.input, body.input)
+    for (const key of ['instructions', 'stream', 'previous_response_id', 'store', 'include', 'max_output_tokens', 'temperature']) {
+      assert.ok(!(key in standalone.body), key)
+    }
+    assert.equal(usage.cacheReadTokens, 92)
+    assert.equal(summary[0].codexWs.requestPath, 'compact')
+    const saved = { role: 'user', source: { kind: 'compact-checkpoint' }, content: JSON.parse(JSON.stringify(summary)) }
+    const next = buildCreateBody(config, { ...chat, messages: [chat.messages[0], saved] }, { transport: 'sse', profile })
+    assert.deepEqual(next.body.input, [body.input[0], ...window])
+  }
+})
+
+test('cache opt-out and re-enable cannot inherit a stale WS handshake', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const generate = profile => Array.fromAsync(interceptedStream(options, async () => ({ settings: config, transport: 'websocket' }), { profile }))
+  install(deliver(snapshot('none', 'ok')), deliver(snapshot('warm', 'ok')), deliver(compacted), deliver(snapshot('none2', 'ok')))
+  await generate({ cacheRetention: 'none' })
+  await generate({})
+  await remoteSummary(config, { ...options, purpose: 'compaction' }, {})
+  await generate({ cacheRetention: 'none' })
+  assert.equal(connections.length, 2)
+  assert.equal(sent[2].socket, sent[1].socket)
+  assert.equal(sent[3].socket, sent[0].socket)
+  for (const { socket, body } of sent) assert.equal(socket.headers['session-id'], body.prompt_cache_key)
+})
+
+test('late rate limits preserve the warm socket but stray response frames retire it', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const quota = { type: 'codex.rate_limits' }
+  install(deliver(snapshot('warm', 'ok'), quota), deliver(compacted))
+  await run({ ...req, ...buildCreateBody(config, options, { transport: 'websocket' }) })
+  connections[0].message({ type: 'rate_limits.updated' })
+  const messages = [...options.messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }]
+  const result = await remoteSummary(config, { ...options, messages, purpose: 'compaction' }, {})
+  assert.equal(connections.length, 1)
+  assert.equal(sent[1].body.previous_response_id, 'warm')
+  assert.equal(result.summary[0].codexWs.requestPath, 'ws-delta')
+  connections[0].message(snapshot('unexpected', 'late'))
+  assert.equal(connections[0].readyState, 3)
+})
+
+test('V2 reports event-level hits and distinguishes an explicit zero from missing usage', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  for (const cached of [91, 0, undefined]) {
+    const usage = { input_tokens: 100, input_tokens_details: { cached_tokens: cached }, output_tokens: 2 }
+    install(deliver({ ...compacted, usage }))
+    const result = await remoteSummary(config, { ...options, purpose: 'compaction' }, {})
+    assert.equal(result.usage?.cacheReadTokens, cached)
+    assert.equal(result.usage?.inputTokens, 100 - (cached ?? 0))
+    assert.equal(result.summary[0].codexWs.requestPath, cached === 91 ? 'ws-new' : 'ws-reused')
+  }
+})
+
+test('a failed trigger with partial output in its terminal snapshot cannot run compact twice', async () => {
+  const config = { ...settings, transport: 'sse' }
+  const failed = { type: 'response.failed', response: { error: { message: 'unsupported compaction_trigger' }, output: [checkpoint] } }
+  let requests = 0
+  globalThis.fetch = async () => { requests++; return new Response('data: ' + JSON.stringify(failed) + '\n\n') }
+  await assert.rejects(remoteSummary(config, { ...options, purpose: 'compaction' }, {}), /unsupported compaction_trigger/)
+  assert.equal(requests, 1)
+})
 
 test('remote V2 continues the exact conversation prefix, then starts a new window', async () => {
   const config = { ...settings, fast: 'fast', transport: 'websocket' }
@@ -112,11 +334,55 @@ test('manual V2 verifies the retained answer, retries a lost ID in full and keep
   const answer = { role: 'assistant', source: { kind: 'model', provider: chat.provider, model: chat.model,
     replayState: chunks.at(-1).replayState }, content: chunks.filter(c => c.type === 'block-end').map(c => c.block) }
   const { summary } = await remoteSummary(config, { ...chat, purpose: 'compaction' }, {}, answer)
+  assert.equal(summary[0].codexWs.requestPath, 'ws-retry')
   assert.equal(connections.length, 2)
   const [before, delta, replay] = sent.map(x => x.body)
   assert.deepEqual(delta, { ...before, previous_response_id: 'prior', input: [{ type: 'compaction_trigger' }] })
   assert.deepEqual(replay, { ...before, input: [...before.input, ...output, { type: 'compaction_trigger' }] })
   assert.deepEqual(summary[0].codexWs.output, [checkpoint], 'retained answer must not inflate user retention budget')
+})
+
+test('manual V2 after restart reconstructs the verified conversation without sending a stale ID', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const chat = { ...options, sessionId: 'resume/one', reasoningEffort: 'high', tools: [{ name: 'lookup' }] }
+  const output = [{ type: 'reasoning', summary: [], encrypted_content: 'opaque' },
+    { ...snapshot('old', 'answer').response.output[0], phase: 'final_answer' }]
+  install(deliver({ type: 'response.completed', response: { id: 'old', output } }))
+  const chunks = await Array.fromAsync(interceptedStream(chat, async () => ({ settings: config, transport: 'websocket' }), {}))
+  const original = JSON.stringify({ role: 'assistant', source: { kind: 'model', provider: chat.provider, model: chat.model,
+    replayState: chunks.at(-1).replayState }, content: chunks.filter(c => c.type === 'block-end').map(c => c.block) })
+  const before = sent[0].body
+  const trigger = { type: 'compaction_trigger' }
+  for (const variant of ['exact', 'changed-key', 'fork', 'tool', 'no-proof', 'wrong-proof', 'changed-answer', 'reasoning', 'response', 'disabled']) {
+    closeIdleSockets()
+    install(deliver(compacted))
+    const answer = JSON.parse(original)
+    const selected = { ...chat, purpose: 'compaction' }
+    const state = answer.source.replayState
+    const current = { ...config }
+    if (variant === 'changed-key') current.apiKey = 'new-key'
+    if (variant === 'fork') selected.sessionId = 'different'
+    if (variant === 'tool') selected.tools = [{ name: 'new-tool' }]
+    if (variant === 'no-proof') delete state.response.codexWsBinding
+    if (variant === 'wrong-proof') state.response.codexWsBinding = '0'.repeat(64)
+    if (variant === 'changed-answer') answer.content.at(-1).text = 'changed'
+    if (variant === 'reasoning') state.blocks[0].thinkingSignature = '{}'
+    if (variant === 'response') state.response.responseId = 'another'
+    const profile = variant === 'disabled' ? { cacheRetention: 'none' } : {}
+    const { summary } = await remoteSummary(current, selected, { profile }, answer)
+    const { body, socket } = sent.at(-1)
+    assert.equal(body.previous_response_id, undefined, variant)
+    assert.equal(socket.headers['session-id'], body.prompt_cache_key, variant)
+    assert.deepEqual(body.input, [...before.input, ...variant === 'exact' ? output : [], trigger], variant)
+    if (variant === 'exact') {
+      assert.equal(summary[0].codexWs.requestPath, 'ws-restored')
+      assert.equal(body.prompt_cache_key, before.prompt_cache_key)
+      assert.equal(state.response.codexWsBinding.length, 64)
+    }
+    assert.deepEqual(summary[0].codexWs.output, [checkpoint])
+    assert.doesNotMatch(JSON.stringify(body), /codexWsBinding|test-only|new-key/)
+  }
+  assert.equal(sent.length, 11, 'no warmup or extra generation on restart')
 })
 
 test('manual V2 falls back to just the selected range on any stale tail, branch or configuration', async () => {
@@ -128,7 +394,7 @@ test('manual V2 falls back to just the selected range on any stale tail, branch 
     const replayState = chunks.at(-1).replayState
     if (changed === 'id') replayState.response.responseId = 'other'
     if (changed === 'endpoint') replayState.response.endpoint = 'other'
-    if (changed === 'reload') closeIdleSockets()
+    if (changed === 'reload') { delete replayState.response.codexWsBinding; closeIdleSockets() }
     const answer = { role: 'assistant', source: { kind: 'model', provider: chat.provider, model: chat.model, replayState },
       content: [{ type: 'text', text: changed === 'text' ? 'edited' : 'answer' }] }
     if (changed === 'extra') {
@@ -185,6 +451,43 @@ test('remote V2 uses a fresh connection with the same identity while chat is bus
   assert.equal(sent[2].body.previous_response_id, 'original')
 })
 
+test('a shorter pressure prefix prefers its exact warm branch without replaying the retained tail', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const user = text => ({ role: 'user', content: [{ type: 'text', text }] })
+  const messages = [...options.messages, user('retained tail')]
+  const other = [user('different branch'), user('other tail')]
+  const make = messages => ({ ...req, ...buildCreateBody(config, { ...options, messages }, { transport: 'websocket' }) })
+  let pending
+  install(socket => { pending = socket }, deliver(snapshot('target', 'ok')), deliver(compacted), deliver(snapshot('end', 'done')))
+  const concurrent = run(make(other))
+  await new Promise(setImmediate)
+  await run(make(messages))
+  pending.message(snapshot('other', 'answer'))
+  await concurrent
+  const { summary } = await remoteSummary(config, { ...options, purpose: 'compaction' }, {})
+  assert.equal(sent[2].socket, sent[1].socket)
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  assert.deepEqual(sent[2].body.input, [sent[1].body.input[0], { type: 'compaction_trigger' }])
+  assert.equal(summary[0].codexWs.requestPath, 'ws-reused')
+  await run(make([...other, { role: 'assistant', content: user('answer').content }, user('next')]))
+  assert.equal(sent[3].socket, pending)
+  assert.equal(sent[3].body.previous_response_id, 'other')
+})
+
+test('consecutive done-only relay events can seed V2, incomplete streams cannot', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const done = { type: 'response.output_item.done', output_index: 0, item: { ...snapshot('x', 'ok').response.output[0], id: 'm' } }
+  const thin = { type: 'response.completed', response: { id: 'warm', output: [] } }
+  for (const [events, expected] of [[[done], 'warm'], [[{ ...done, output_index: 1 }], undefined], [[done, done], undefined],
+    [[done, { ...done, output_index: 1, item: { ...done.item, type: 'reasoning' } }], undefined]]) {
+    install(deliver(...events, thin), deliver(compacted))
+    await run({ ...req, ...buildCreateBody(config, options, { transport: 'websocket' }) })
+    const messages = [...options.messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }]
+    await remoteSummary(config, { ...options, messages, purpose: 'compaction' }, {})
+    assert.equal(sent.at(-1).body.previous_response_id, expected)
+  }
+})
+
 test('only explicit unaccepted expiry is replayed once on a fresh connection', async () => {
   const expired = { type: 'error', status: 400, error: { code: 'websocket_connection_limit_reached' } }
   install(deliver(snapshot('r1', 'first')), deliver(expired), deliver(snapshot('r2', 'new')),
@@ -225,6 +528,134 @@ test('abort during handshake never falls back or sends a request', async () => {
   globalThis.fetch = () => assert.fail('unexpected HTTP request')
   await assert.rejects(run({ ...req, signal: controller.signal }), /aborted/)
   assert.equal(closed, true)
+})
+
+test('a header-only proxy prelude is not output; an unaccepted stale ID recovers once with exact input', async () => {
+  const previous = { type: 'error', status: 400, error: { type: 'invalid_request_error',
+    code: 'previous_response_not_found', message: 'Previous response was not found. Retrying the full request.' } }
+  for (const type of ['codex.response.metadata', 'response.metadata']) {
+    const meta = { type, headers: { 'x-models-etag': 'offline' } }
+    install(deliver(snapshot('r1', 'first')), deliver(meta, previous), deliver(snapshot('ok', 'next')))
+    await run()
+    const next = extend('r1', 'first')
+    assert.deepEqual(await run(next), [snapshot('ok', 'next')])
+    assert.equal(sent.at(-2).body.previous_response_id, 'r1')
+    assert.equal(sent.at(-1).body.previous_response_id, undefined)
+    assert.deepEqual(sent.at(-1).body.input, next.body.input)
+    closeIdleSockets()
+  }
+})
+
+test('old-ID and expiry recovery require refusal before any output or metered work', async () => {
+  const usage = { input_tokens: 70000, output_tokens: 1 }
+  const failed = { type: 'error', status: 400, error: { code: 'previous_response_not_found' } }
+  for (const events of [
+    [{ ...failed, usage }],
+    [{ ...failed, response: { usage } }],
+    [{ ...failed, error: { ...failed.error, usage } }],
+    [{ ...failed, status: 503 }],
+    [{ ...failed, output: [checkpoint] }],
+    [{ type: 'response.in_progress', response: { usage } }, failed],
+    [{ type: 'codex.rate_limits', usage }, failed],
+    [{ type: 'response.metadata', headers: {}, delta: 'already started' }, failed],
+    [{ type: 'response.created', response: { output: [checkpoint] } }, failed],
+    [{ ...failed, error: { code: 'websocket_connection_limit_reached' }, usage }],
+  ]) {
+    const before = sent.length
+    install(deliver(snapshot('r1', 'first')), deliver(...events))
+    await run()
+    assert.deepEqual(await run(extend('r1', 'first')), events)
+    assert.equal(sent.length, before + 2)
+  }
+})
+
+test('charged V2 rejection or partial events never cause a second compact request on WS, SSE or HTTP', async () => {
+  const error = { code: 'invalid_request_error', message: 'unsupported compaction_trigger' }
+  const failed = { type: 'error', status: 400, error }
+  const usage = { input_tokens: 70000, output_tokens: 1 }
+  const summary = transport => remoteSummary({ ...settings, transport }, { ...options, purpose: 'compaction' }, {})
+  install(deliver({ ...failed, usage }))
+  let requests = 0
+  globalThis.fetch = async () => { requests++; return Response.json({ error }) }
+  await assert.rejects(summary('websocket'), /unsupported compaction_trigger/)
+  assert.equal(requests, 0)
+  for (const frames of [
+    [{ ...failed, response: { usage } }], [{ ...failed, output: [checkpoint] }],
+    [{ type: 'response.created', usage }, failed], [{ type: 'response.reasoning_summary_part.done' }, failed],
+    [{ type: 'response.content_part.added' }, failed], [{ type: 'response.function_call_arguments.done' }, failed],
+    [{ type: 'response.compaction.in_progress' }, failed],
+  ]) {
+    requests = 0
+    globalThis.fetch = async () => {
+      requests++
+      return new Response(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join(''))
+    }
+    await assert.rejects(summary('sse'), /unsupported compaction_trigger/)
+    assert.equal(requests, 1)
+  }
+  for (const envelope of [{ error, usage }, { error, output: [checkpoint] }, { error: { ...error, usage } }]) {
+    requests = 0
+    globalThis.fetch = async () => { requests++; return Response.json(envelope, { status: 400 }) }
+    await assert.rejects(summary('sse'), /unsupported compaction_trigger/)
+    assert.equal(requests, 1)
+  }
+})
+
+test('a metered or partially generated failure is outside DSH default automatic retry codes', async () => {
+  const usage = { input_tokens: 70000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1 }
+  const failure = { type: 'error', status: 503, error: { code: 'server_error', message: 'unavailable' } }
+  const generate = transport => Array.fromAsync(interceptedStream(options, async () => ({ settings, transport }), {}))
+  install(deliver(failure), deliver({ ...failure, usage }),
+    deliver({ type: 'response.output_text.delta', delta: 'some' }, failure),
+    deliver({ type: 'response.completed', response: { output: [], usage } }))
+  assert.equal((await generate('websocket')).at(-1).reason.failure.code, 'SERVER')
+  const metered = await generate('websocket')
+  assert.equal(metered.at(-2).usage.cacheReadTokens, 0)
+  assert.equal(metered.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
+  assert.equal(metered.at(-1).reason.failure.status, 503)
+  assert.equal((await generate('websocket')).at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
+  assert.equal((await generate('websocket')).at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
+  globalThis.fetch = async () => Response.json({ error: failure.error, usage }, { status: 503 })
+  const http = await generate('sse')
+  assert.equal(http.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
+  assert.equal(http.at(-2).usage.inputTokens, 70000)
+})
+
+test('early usage is recovered once, terminal cumulative totals win, and regular misses are not retried', async () => {
+  const early = { type: 'response.in_progress', response: { usage: { input_tokens: 4096, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1 } } }
+  const finalUsage = { input_tokens: 4096, input_tokens_details: { cached_tokens: 3072 }, output_tokens: 15 }
+  const generate = () => Array.fromAsync(interceptedStream(options, async () => ({ settings, transport: 'websocket' }), {}))
+  install(deliver(early, snapshot('charged', 'ok')), deliver(early, { ...snapshot('other', 'ok'), usage: finalUsage }),
+    deliver(early, { type: 'error', status: 503, error: { code: 'server_error' } }),
+    deliver(early, compacted), deliver(early, { ...compacted, usage: finalUsage }))
+  for (const [read, out, kind] of [[0, 1, 'stop'], [3072, 15, 'stop'], [0, 1, 'error']]) {
+    const events = await generate()
+    assert.equal(events.filter(e => e.type === 'usage').length, 1)
+    assert.equal(events.at(-2).usage.outputTokens, out)
+    assert.equal(events.at(-2).usage.cacheReadTokens, read)
+    assert.equal(events.at(-1).reason.kind, kind)
+    if (kind === 'error') assert.equal(events.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
+  }
+  for (const read of [0, 3072]) {
+    const result = await remoteSummary({ ...settings, transport: 'websocket' }, { ...options, purpose: 'compaction' }, {})
+    assert.equal(result.usage.cacheReadTokens, read)
+  }
+  assert.equal(sent.length, 5)
+})
+
+test('an exact gateway rejection without its code is recoverable, generic 400s and conflicting errors are not', async () => {
+  const message = 'Previous response was not found. Retrying the full request.'
+  const rejected = { type: 'error', status: 400, error: { type: 'invalid_request_error', message } }
+  install(deliver(snapshot('r1', 'first')), deliver(rejected), deliver(snapshot('r2', 'next')))
+  await run()
+  assert.deepEqual(await run(extend('r1', 'first')), [snapshot('r2', 'next')])
+  assert.equal(sent.length, 3)
+  for (const error of [{ message: 'Previous response was not found.' }, { message, code: 'rate_limit_exceeded' }, { message, param: 'tools' }]) {
+    install(deliver(snapshot('r1', 'first')), deliver({ ...rejected, error }))
+    await run()
+    assert.deepEqual(await run(extend('r1', 'first')), [{ ...rejected, error }])
+  }
+  assert.equal(sent.length, 9)
 })
 
 test('errors after provider output do not cause a second attempt', async () => {

@@ -10,7 +10,7 @@ assert.ok(process.env.DSH_CLI && process.env.DSH_HOME, 'Use dsh-plugin-tools com
 const host = createRequire(process.env.DSH_CLI)
 const load = name => import(pathToFileURL(host.resolve(name)))
 const { Context } = await load('@deepseek-ai/cordis')
-const { default: LlmRuntime, LlmAdapter, BlockAssembler, AssistantStreamAccumulator, createToolResultMessage } =
+const { default: LlmRuntime, LlmAdapter, BlockAssembler, AssistantStreamAccumulator, createToolResultMessage, resolveRetryPolicy } =
   await load('@deepseek-ai/dsh-llm')
 const { WebSocketServer } = host('ws')
 const server = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/v1/responses' })
@@ -85,6 +85,7 @@ try {
   const messages = [user('first')]
   const first = await run(messages)
   assert.equal(first.finish.kind, 'tool-calls', JSON.stringify(first.finish))
+  assert.equal(first.replayState.response.codexWsPath, 'ws-new')
   assert.equal(first.blocks()[1].id, 'call_1')
   const { headers, body } = requests[0]
   assert.equal(headers.authorization, 'Bearer offline-test-key')
@@ -111,15 +112,18 @@ try {
   actions.push(send(completed('response2', [message('ok')])))
   const second = await run(messages)
   assert.equal(second.finish.kind, 'stop')
+  assert.equal(second.replayState.response.codexWsPath, 'ws-delta')
   assert.equal(second.blocks()[0].text, 'ok')
   assert.equal(requests[2].socket, requests[0].socket)
   assert.equal(requests[2].body.previous_response_id, 'response1')
   assert.deepEqual(requests[2].body.input, [{ type: 'function_call_output', call_id: 'call_1', output: '3' }])
 
   messages.push(second.message({ provider, model, replayState: second.replayState }), user('again'))
-  actions.push(send({ type: 'error', status: 400, error: { code: 'previous_response_not_found' } }),
+  actions.push(send({ type: 'codex.response.metadata', headers: { 'x-models-etag': 'offline' } },
+    { type: 'error', status: 400, error: { code: 'previous_response_not_found' } }),
     send(completed('response3', [message('recovered')])))
   const third = await run(messages)
+  assert.equal(third.replayState.response.codexWsPath, 'ws-retry')
   assert.equal(third.blocks()[0].text, 'recovered')
   assert.equal(requests[3].body.previous_response_id, 'response2')
   assert.notEqual(requests[3].socket, requests[4].socket)
@@ -159,7 +163,21 @@ try {
     assert.equal((await run([user('speed')])).finish.kind, 'stop')
     assert.equal(requests.at(-1).body.service_tier, expected)
   }
-  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'real llm/stream, WS headers, tool continuation, auxiliary call, recovery, key rotation, binary, abort, disconnect and all speed tiers passed')
+  const policy = resolveRetryPolicy(undefined, 'offline')
+  assert.equal(policy.mode, 'normal')
+  const failure = { type: 'error', status: 503, error: { code: 'server_error', message: 'server unavailable' } }
+  const used = { input_tokens: 90000, input_tokens_details: { cached_tokens: 80000 }, output_tokens: 4 }
+  const beforeFailures = requests.length
+  actions.push(send(failure), send({ type: 'response.in_progress', response: { usage: used } }, failure))
+  const unmetered = await run([user('preflight')])
+  assert.ok(policy.retryableCodes.includes(unmetered.finish.failure.code))
+  const metered = await run([user('metered')])
+  assert.equal(metered.finish.failure.code, 'CODEX_REPLAY_BLOCKED')
+  assert.ok(!policy.retryableCodes.includes(metered.finish.failure.code))
+  assert.equal(metered.usage.cacheReadTokens, 80000)
+  assert.equal(metered.usage.inputTokens, 10000)
+  assert.equal(requests.length, beforeFailures + 2)
+  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'llm/stream, tool/metadata recovery, key rotation, speed tiers and metered retry guard passed')
 } finally {
   for (const dispose of disposers.reverse()) await dispose()
   for (const socket of connections) socket.terminate()

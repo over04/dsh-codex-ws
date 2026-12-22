@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { HostContext } from './context.ts'
 import type { Route } from './providers.ts'
 import { configuredTransport } from './config.ts'
-import { closeIdleSockets } from '../features/transport.ts'
+import { closeIdleSockets, type SocketPool } from '../features/transport.ts'
 import { isFastMode, isProviderState, isRecord, isTransport, record, type ProviderState } from '../shared/contracts.ts'
 import { createTransportStatus } from './status.ts'
 
@@ -50,7 +50,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown) {
   res.end(JSON.stringify(payload))
 }
 
-export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRoutes: () => Route[]) {
+export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRoutes: () => Route[], socketPool?: SocketPool) {
   const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'codex-ws')
   const stored = readState(join(dir, 'state.json'))
   const rows = Array.isArray(stored.providers) ? stored.providers.map(value => ({
@@ -139,7 +139,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         saved = updated
         if (previous.transport !== next.transport) {
           if (next.transport !== 'auto') status.reset(provider, next.transport)
-          if (next.transport === 'sse') closeIdleSockets(provider)
+          if (next.transport === 'sse') closeIdleSockets(provider, socketPool)
         }
         sendJson(res, 200, publicState(available))
       },

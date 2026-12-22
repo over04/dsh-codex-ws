@@ -6,19 +6,31 @@
 - [渠道选择](../src/host/providers.ts)从 `llm/listConfigurableProviders` 和脱敏设置确定路由，仅接管明确配置 `openai-responses` 的 API Key 渠道。[配置](../src/host/config.ts)按请求读取，覆盖地址和密钥必须成对。密钥仅供宿主使用。默认 WS 优先。SSE 且禁用加速与远程压缩、没有远程检查点时交还原适配器。
 - [压缩接入](../src/host/compaction.ts)通过 `agentPresets.serviceFor()` 获取 Web 预设隔离组中的服务，同一实例只接管一次，最后一个 Agent 离开或卸载时复原。宿主直接提供服务时仍用 `ctx.inject()`。开关独立于会话保存。[远程请求](../src/features/compact.ts)优先 Codex V2，仅明确拒绝触发项时使用独立压缩接口。[检查点](../src/features/checkpoint.ts)随 DSH 摘要块保存，按来源匹配后重放。
 - [请求](../src/features/responses.ts)处理文件、图片、工具与推理档位。[事件映射](../src/features/mapper.ts)输出 DSH 的内容块、用量和唯一终态。[回放](../src/features/replay.ts)只从匹配的来源恢复推理密文与消息阶段。图片依赖宿主附件服务。模型仅支持文本时使用占位内容。
-- [传输](../src/features/transport.ts)仅在建连失败时允许 auto 回退。连接按渠道、端点、凭据、会话标识与用途隔离。启用提示缓存且有会话标识时，插件的 Codex V2 压缩复用对话缓存键和空闲连接，沿用请求头中的推理档、温度及输出上限。仅当上次输入和输出逐项一致、配置相同时，使用[增量续接](../src/features/continuation.ts)发送新增项和触发项。手动压缩若只保留最后一条回答，还须核对回答来源、同连接响应 ID 和内容；不扩大 DSH 的替换区间。没有匹配基线时全量发选区，响应 ID 明确失效且无输出时按原逻辑输入全量重试一次。压缩响应不建立对话基线，DSH 原生压缩及其他辅助请求仍按用途隔离。
+- [传输](../src/features/transport.ts)仅在建连失败时允许 auto 回退。连接按渠道、端点、凭据、会话、用途及实际握手身份隔离。完成后到达的连接级限额通知可以忽略，其他意外帧淘汰连接。
 - [Web 适配](../src/client/adapter.ts)通过 `settings.models.provider-card` 在编辑提供商时显示选项。[状态路由](../src/host/state.ts)按提供商 ID 持久化选择。两个目标版本的插槽都没有编辑标志，[界面](../src/client/index.ts)通过同一行的编辑器和协议选项控制可见性。
 - 会话在 `conversation.input.right` 读取 `modelDirectories` 的当前选择。WS 优先模式通过[状态流](../src/host/status.ts)显示实际传输方式，忽略标题等辅助请求。
+
+## 远程压缩与缓存
+
+1. 启用提示缓存且有会话标识时，V2 和 `/responses/compact` 与对话使用同一 `prompt_cache_key`、`session-id`、`thread-id`、工具和开发者前缀。DSH 原生文本摘要与标题仍按用途隔离。独立接口只发送支持的字段，返回窗口按序保留；原样回显的受保护系统头由 DSH 重放一次。
+2. V2 沿用请求头的推理档、温度和输出上限。[增量续接](../src/features/continuation.ts)要求同一连接上次请求的配置、输入和完整输出逐项匹配。手动压缩仅保留一条回答时还须核对回答来源、响应 ID 和内容，不扩大 DSH 替换区间。压力压缩选区较短时，优先选已见过这个前缀的连接，全量发选区，不挂旧 ID。
+3. 响应 ID 明确失效且无输出、无计量时，按原逻辑输入全量重试一次。仅有响应头的 `codex.response.metadata` 或 `response.metadata` 不算输出。只有触发项明确被拒且未产生输出或计量时才改走独立接口。压缩结果不建立对话基线；检查点后首轮发送新窗口，后续才能基于新回答续接。
+4. [插件重装](../src/index.ts)时，同一 Cordis 根下的新版可在 15 秒内接手仍在线的空闲会话连接。只移交有缓存身份的对话连接，按凭据、端点、配置来源、渠道、会话和用途匹配。卸载即中止在途请求，未接管连接超时关闭。对话连接空闲上限 30 分钟，其他连接 3 分钟，总寿命上限 50 分钟，交接不延长期限。
+5. [完成响应](../src/features/stream.ts)在 DSH 回放元数据中附加 `codexWsBinding`，绑定请求配置、历史、回答、来源与当前凭据。重启、断线或改用 SSE 后，若手动选区恰好只留末条回答，且校验通过，V2 会把该回答还原到触发项前；不向新连接发送旧响应 ID，不增加预热请求。旧版本没有该标记、内容被编辑或配置改变时只发送 DSH 选区。该标记不进入上游请求。
+6. 查看 `compaction/summary`：`summary[0].codexWs.requestPath` 区分 `ws-delta`、`ws-reused`（同连接全量）、`ws-new`、`ws-restored`（新连接恢复已校验的末条回答）、`ws-retry`、`sse` 和 `compact`。它只记录传输路径，不写密钥或响应 ID，也不进入模型输入。实际缓存读取看 `usage.cacheReadTokens`，显式 `0` 表示未命中，缺字段表示未知。读缓存占比的分母为 DSH 的 `inputTokens + cacheReadTokens + cacheWriteTokens`，不含输出。
+7. DSH 把指令、技能目录、时间和运行环境也标作 `user` 角色。[构造请求](../src/features/responses.ts)时原样发送整个选区，仅将来源是 `user` 或没有来源的直接输入列为 V2 明文保留候选。新窗口标记 `userPrefixOnly`，再次压缩时可继续保留这些用户原话。旧版及独立接口的检查点仍原样回放，但不会把来源不明的提示再次当作用户输入抄进新检查点。宿主在窗口尾部按需追加的最新上下文保持原样。
+8. 普通会话与工具调用记录实际传输路径 `message.source.replayState.response.codexWsPath`。若中途已收到输出或用量信号，遇到默认可重试的模型错误会保留原状态码和错误信息，返回 `CODEX_REPLAY_BLOCKED`；两版宿主的默认 `normal` 策略都不会重试该码。显式配置的 `always` 策略由宿主控制。前导累计用量仅用于终态未提供计量的情况，不与终态重复相加。
 
 ## 验证
 
 用 Node.js 24+ 执行 `npm ci && npm run check`。提交 [构建脚本](../scripts/build.ts)生成的两个入口及锁文件。新增安装资源时同步更新 `package.json` 和四个工作流的 `runtime`。
 
 - `npm test` 只跑离线测试，包括路由、提供商配置、状态显示、消息投影、续接和打包入口。
-- [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组和压缩服务，模拟会话与远端响应：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
+- [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
-- `tests/probe.mjs` 和 `tests/continuation-live.mjs` 会发送真实请求并可能计费，默认测试不执行。
+- `tests/probe.mjs` 和[续接实测](../tests/continuation-live.mjs)会发送真实请求并可能计费，默认测试不执行。仅在配置专用 `CODEX_WS_TEST_BASE_URL`、`CODEX_WS_TEST_API_KEY` 后运行 `node tests/continuation-live.mjs gpt-6.3-astra --compact`。正常 V2 路径发 5 次合成请求：首次、预热后对话、手动压缩、新窗口首轮、再次续接。打印每段路径和计数，首次以外读数为零或缺失均报错。
+- 将 `--compact` 换成 `--reinstall`（同宿主交接）或 `--reconnect`（先断开连接）单独验证，正常情况下压缩阶段应分别是 `ws-delta` 和 `ws-restored`。探针只操作测试进程的连接，不重装用户实际插件。
 
 ```sh
 dsh-plugin-tools compat exec --version 0.2.2-rc.5 -- node tests/provider.compat.mjs

@@ -43,6 +43,39 @@ export function eventError(event: Fields) {
   return record(event.type === 'error' ? event.error ?? event : record(event.response).error)
 }
 
+/** Relays put usage on the event, the response, or the error envelope. */
+export function eventUsage(event: Fields) {
+  const response = record(event.response)
+  return response.usage ?? event.usage ?? record(event.error).usage ?? record(response.error).usage
+}
+
+function hasPayload(value: Fields) {
+  const output = value.output
+  return value.usage != null || value.delta != null || value.item != null || value.part != null ||
+    value.output_text != null || value.output_index != null ||
+    (output != null && (!Array.isArray(output) || output.length > 0))
+}
+
+export const isRateLimit = (type: string) => type === 'codex.rate_limits' || type === 'rate_limits.updated'
+export const isLifecycle = (type: string) => type === 'response.created' || type === 'response.in_progress' || type === 'response.queued'
+
+// Only known control frames may precede a safe rejection. Treat unfamiliar stream
+// events, nonempty snapshots and usage (even without visible text) as work.
+export function hasResponseWork(event: ResponseEvent) {
+  const response = record(event.response)
+  if (hasPayload(event) || hasPayload(response) || hasPayload(record(event.error)) || hasPayload(record(response.error))) return true
+  if (event.type === 'response.metadata' || event.type === 'codex.response.metadata') {
+    return !isRecord(event.headers) || Object.keys(event).some(key => !['type', 'headers', 'sequence_number', 'response_id', 'stream_id'].includes(key))
+  }
+  return !isRateLimit(event.type) && !isLifecycle(event.type) && !terminalType(event)
+}
+
+export function failureStatus(event: Fields) {
+  const error = eventError(event)
+  const raw = Number(event.status ?? event.status_code ?? error.status ?? error.status_code)
+  return Number.isInteger(raw) && raw >= 400 && raw < 600 ? raw : undefined
+}
+
 export function nonempty(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined
 }

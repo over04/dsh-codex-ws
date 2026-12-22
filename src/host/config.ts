@@ -8,6 +8,7 @@
  */
 
 import { TRANSPORTS, isTransport, record, type FastMode, type Transport } from '../shared/contracts.ts'
+import type { SocketPool } from '../features/transport.ts'
 import { readFileSync } from 'node:fs'
 
 // ---------------------------------------------------------------------------------------------
@@ -111,7 +112,7 @@ export const Config = {
 // ---------------------------------------------------------------------------------------------
 
 export const TARGET_PROVIDER = 'openai'
-export type Settings = ReturnType<typeof resolveSettings> & { fast: FastMode }
+export type Settings = ReturnType<typeof resolveSettings> & { fast: FastMode; socketPool?: SocketPool }
 export interface ProviderSettings { baseURL?: string; apiKey?: string }
 
 function text(value: unknown) {

@@ -1,8 +1,8 @@
 import type { Settings } from '../host/config.ts'
 import { isRecord, type Fields } from '../shared/contracts.ts'
-import { eventError, nonempty, type CreateBody, type ResponseEvent } from './wire.ts'
+import { eventError, failureStatus, nonempty, type CreateBody, type ResponseEvent } from './wire.ts'
 import { assistantText, reasoningItem, validArguments } from './replay.ts'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 
 // Canonical JSON equality: object key order is irrelevant, array order and all values are exact.
 export function canonical(value: unknown) {
@@ -12,8 +12,9 @@ export function canonical(value: unknown) {
   return JSON.stringify(sort(wire))
 }
 
-export function poolKey(settings: Settings, sessionId?: string, provider?: string, purpose?: string) {
-  return createHash('sha256').update(JSON.stringify([settings.wsUrl, settings.apiKey, sessionId, provider, purpose])).digest('hex')
+// WebSocket handshake headers are immutable, even if a profile changes mid-session.
+export function poolKey(settings: Settings, sessionId?: string, provider?: string, purpose?: string, affinity?: string) {
+  return createHash('sha256').update(JSON.stringify([settings.source, settings.wsUrl, settings.apiKey, sessionId, provider, purpose, affinity])).digest('hex')
 }
 
 export function configFingerprint(body: CreateBody) {
@@ -23,6 +24,19 @@ export function configFingerprint(body: CreateBody) {
 
 // Idle connections retain digests, including for input items with large inline images.
 const fingerprint = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex')
+
+// A manual DSH selection ends immediately before the last answer. Bind that
+// answer to the original wire prefix and credential in the durable replay
+// envelope. This authorizes reconstructing input, never using an ID on a new WS.
+export function answerBinding(settings: Settings, provider: string, body: CreateBody, responseId: string,
+  content: readonly unknown[], blocks: readonly unknown[]) {
+  const { input, stream: _stream, ...config } = body
+  const mac = createHmac('sha256', settings.apiKey)
+  mac.update(canonical(['codex-ws/manual/v1', provider, settings.source, settings.baseURL, config, responseId, content, blocks]))
+  // Hash items separately so large inline images never require a second full transcript.
+  for (const item of input) mac.update(canonical(item))
+  return mac.digest('hex')
+}
 
 export function projectCompletedOutput(response: unknown) {
   if (!isRecord(response) || !Array.isArray(response.output) || response.error ||
@@ -59,6 +73,15 @@ export function commitContinuation(body: CreateBody, response: unknown, sessionI
     inputLength: body.input.length, prefix: [...body.input, ...output].map(fingerprint) }
 }
 
+// A DSH pressure selection may be shorter than the last request. Use its exact
+// prefix only to choose a socket; it never authorizes previous_response_id.
+export function matchesCompactPrefix(body: CreateBody, state: ReturnType<typeof commitContinuation>) {
+  const length = body.input.length - 1
+  return !!state && !!body.prompt_cache_key && body.input.at(-1)?.type === 'compaction_trigger' &&
+    length > 0 && length <= state.prefix.length && configFingerprint(body) === state.fingerprint &&
+    body.input.slice(0, length).every((item, i) => fingerprint(item) === state.prefix[i])
+}
+
 export function continuationBody(body: CreateBody, state: ReturnType<typeof commitContinuation>, sessionId?: string): CreateBody {
   // V2 follows the same strict input + completed output check as chat. The
   // trigger may consume a chat baseline but can never create one (see above).
@@ -74,6 +97,13 @@ export function continuationBody(body: CreateBody, state: ReturnType<typeof comm
 /** Only explicit unknown-previous-response failures are safe to recover, never generic 400/network errors. */
 export function missingPreviousResponse(event: ResponseEvent) {
   const error = eventError(event)
-  return error.code === 'previous_response_not_found' || error.code === 'previous_response_id_not_found' ||
-    (error.param === 'previous_response_id' && /not found|does not exist|unknown|expired/i.test(nonempty(error.message) ?? ''))
+  const status = failureStatus(event)
+  if (status && ![400, 404, 410, 422].includes(status)) return false
+  const code = error.code ?? event.code
+  if (code === 'previous_response_not_found' || code === 'previous_response_id_not_found') return true
+  if (code != null && code !== 'invalid_request_error' && code !== 'invalid_request') return false
+  const message = nonempty(error.message) ?? ''
+  if (error.param === 'previous_response_id' && /not found|does not exist|unknown|expired/i.test(message)) return true
+  // Some relays preserve only the exact gateway rejection text and HTTP status.
+  return status === 400 && error.param == null && message === 'Previous response was not found. Retrying the full request.'
 }

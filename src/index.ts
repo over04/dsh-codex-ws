@@ -3,7 +3,7 @@ import type { HostContext } from './host/context.ts'
 import { createRuntime } from './host/runtime.ts'
 import { registerStateRoute } from './host/state.ts'
 import { interceptedStream } from './features/stream.ts'
-import { closeIdleSockets } from './features/transport.ts'
+import { mountSocketPool } from './features/transport.ts'
 import { hasCheckpoint } from './features/checkpoint.ts'
 import { registerCompaction } from './host/compaction.ts'
 import type { Route } from './host/providers.ts'
@@ -14,14 +14,17 @@ export const inject = ['llm', 'webServer', 'connection', 'settings']
 export { Config } from './host/config.ts'
 
 export function apply(ctx: HostContext, config: unknown) {
-  const { eligibleRoutes, runtime } = createRuntime(ctx, config)
-  const state = registerStateRoute(ctx, config, eligibleRoutes)
-  const { routes, preferences, observe } = state
+  // Cordis 4.1 exposes ctx.root, 4.2 uses Context.root (a global symbol).
+  const root: unknown = Reflect.get(ctx, Symbol.for('cordis.root')) ?? ('root' in ctx ? ctx.root : undefined)
+  const sockets = mountSocketPool(root && typeof root === 'object' ? root : undefined)
   const lifetime = new AbortController()
   ctx.effect(() => () => {
     lifetime.abort()
-    closeIdleSockets()
-  }, 'codex-ws: close provider streams and idle sockets')
+    sockets.dispose()
+  }, 'codex-ws: abort streams and release conversation sockets')
+  const { eligibleRoutes, runtime } = createRuntime(ctx, config, sockets.pool)
+  const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
+  const { routes, preferences, observe } = state
 
   /** Execution-world read path for a file attachment, when one is resolvable. */
   const fileReadPath = (attachment: FileAttachmentRef) => {

@@ -165,9 +165,11 @@ try {
  const realNow=Date.now;let now=realNow();Date.now=()=>now
  try {
   scripts.push(respond(completed()));await collect(base,'aged');const aged=sockets.at(-1)
-  now+=25*60*1000;scripts.push(respond(completed()));await collect(next,'aged')
+  for (let minute = 1; minute <= 49; minute++) {
+    now+=60*1000;scripts.push(respond(completed()));await collect(next,'aged')
+  }
   assert.equal(sockets.at(-1),aged)
-  now+=26*60*1000;scripts.push(respond(completed()));await collect(base,'aged')
+  now+=2*60*1000;scripts.push(respond(completed()));await collect(base,'aged')
   assert.notEqual(sockets.at(-1),aged);assert.equal(aged.readyState,3)
  } finally {Date.now=realNow}
  // In-flight abort discards socket and state.
