@@ -3,6 +3,7 @@ import { isRecord, record, validId } from '../shared/contracts.ts'
 import { selectPersistent, type MenuProps } from './adapter.ts'
 import { powerStyle } from './power-style.ts'
 import { bindSlider, position } from './slider.ts'
+import { bindThemeMenu } from './theme-bridge.ts'
 
 export type Choice = { provider: string; model: string; sessionId: string }
 export interface PowerProps extends Pick<MenuProps, 'locked' | 'selectEffort'> {
@@ -92,14 +93,20 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     const { name, levels, index, standard, busy, hasReasoning } = readSelection(snapshot, choice, zh)
     const root = useRef<HTMLDivElement>(null)
     const row = useRef<HTMLDivElement>(null)
+    const themeMenu = useRef<ReturnType<typeof bindThemeMenu>>(undefined)
     const resumeFocus = useRef<HTMLElement | null>(null)
     const [native, setNative] = useState<HTMLButtonElement>()
     const [pending, setPending] = useState(false)
     const [preview, setPreview] = useState<number>()
     const [error, setError] = useState('')
     useLayoutEffect(() => {
-      const picker = root.current && !openModels && nativePicker(root.current)
-      if (!picker) return
+      if (!root.current || openModels) return
+      const picker = nativePicker(root.current)
+      if (!picker) {
+        const menu = bindThemeMenu(root.current)
+        themeMenu.current = menu
+        return () => { menu?.dispose(); themeMenu.current = undefined }
+      }
       setNative(picker.button)
       return navigate(picker.menu)
     }, [openModels])
@@ -137,6 +144,7 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     const setPersistent = (enabled: boolean) => selectPersistent(choice.sessionId, choice.provider, choice.model, enabled)
     const choose = async (id?: string) => {
       if (!selectEffort) return
+      themeMenu.current?.beforeSelect()
       const result = await selectEffort({ provider: choice.provider, model: choice.model, ...(id ? { reasoningEffort: id } : {}) })
       if (!result?.ok) throw Error(result?.error?.message ?? 'Selection failed')
     }

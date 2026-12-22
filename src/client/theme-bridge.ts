@@ -20,6 +20,75 @@ const composerStyle = `
 [data-composer-card]:has(.cw-persistent-on) .dsh-claude-model-seat .dsh-claude-effort-btn::after { content:"∞"; font-size:16px }
 `
 
+const mainMenu = '.dsh-claude-model-popover[data-dsh-claude-model-owner="composer"]:not(.dsh-claude-model-popover-sub)'
+const rateSlot = '[data-dsh-claude-rate-badge]'
+
+// Claude rebuilds the rows on both selecting and ready. It measures the menu
+// synchronously, before the separate React roots for rate tooltips have rendered.
+// Reserve only those empty cells. The real badges take over as soon as they mount.
+function ratePlaceholders(list: HTMLElement) {
+  const rules: string[] = []
+  for (const slot of list.querySelectorAll<HTMLElement>(rateSlot)) {
+    // The wrapper is display:contents; its first child owns the flex item’s size.
+    const cell = slot.firstElementChild
+    if (!cell || !cell.getClientRects().length) continue
+    const { width, height } = getComputedStyle(cell)
+    if (!parseFloat(width) || !parseFloat(height)) continue
+    // Match the same row in the rebuilt list, without interpolating model names.
+    let path = ''
+    for (let row = slot.parentElement; row && row !== list; row = row.parentElement) {
+      if (!row.parentElement) break
+      const index = Array.prototype.indexOf.call(row.parentElement.children, row) + 1
+      path = ` > :nth-child(${index})` + path
+    }
+    rules.push(`${mainMenu}[data-open="true"] > .dsh-claude-popover-body${path} > ${rateSlot}:empty {
+      display:inline-flex !important; flex:none; width:${width}; height:${height}; pointer-events:none;
+    }`)
+  }
+  return rules.join('\n')
+}
+
+export function bindThemeMenu(panel: HTMLElement) {
+  const menu = panel.closest<HTMLElement>(mainMenu)
+  const list = menu?.querySelector<HTMLElement>(':scope > .dsh-claude-popover-body')
+  const footer = panel.closest<HTMLElement>('.dsh-claude-model-footer')
+  if (!menu || !list || !footer) return
+  const style = document.createElement('style')
+  panel.appendChild(style)
+  let focus: HTMLElement | null = null
+  let scrollTop = 0
+  const rememberScroll = () => { scrollTop = list.scrollTop }
+  const observer = new MutationObserver(records => {
+    if (menu.dataset.open !== 'true') {
+      style.textContent = ''
+      focus = null
+      return
+    }
+    // The theme removes and reinserts the same plugin row. Restore only focus
+    // lost to that detach, never focus moved to another control by the user.
+    if (!records.some(record => [...record.removedNodes].some(node => node.contains(panel)))) return
+    if (list.scrollTop !== scrollTop) list.scrollTop = scrollTop
+    if (focus?.isConnected && document.activeElement === document.body) focus.focus({ preventScroll: true })
+  })
+  observer.observe(menu, { attributeFilter: ['data-open'] })
+  observer.observe(footer, { childList: true })
+  list.addEventListener('scroll', rememberScroll)
+  return {
+    beforeSelect() {
+      const active = document.activeElement
+      focus = active instanceof HTMLElement && panel.contains(active) ? active : null
+      rememberScroll()
+      const css = ratePlaceholders(list)
+      if (css && style.textContent !== css) style.textContent = css
+    },
+    dispose() {
+      observer.disconnect()
+      list.removeEventListener('scroll', rememberScroll)
+      style.remove()
+    },
+  }
+}
+
 // dsh-claude-style 0.23 also hosts a separate effort popover outside the menu
 // option slot. Use its own trigger, positioning, dismissal and model chooser.
 // Only attach inside the popover belonging to this composer, never external pickers.

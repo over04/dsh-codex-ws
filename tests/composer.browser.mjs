@@ -17,6 +17,7 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const spec = process.env.DSH_PLUGIN_SPEC ?? root
 const powerOnly = process.argv[3] === '--power'
 const skin = powerOnly ? process.argv[4] : undefined
+const mainMenu = !!skin && process.argv[5] === '--menu'
 const env = { ...process.env, DEMO_PROVIDER_KEY: 'offline-test-only' }
 for (const plugin of [spec, skin].filter(Boolean)) {
   execFileSync(process.execPath, [cli, 'plugin', '--profile', 'web', 'add', plugin, '--store-dir', store, '--ignore-scripts'], { env, cwd: dir })
@@ -50,14 +51,18 @@ await writeFile(patch, `- id: agent-default-model
   config:
     provider: demo-relay
     model: custom-model
-- id: llm-pi-ai
+${mainMenu ? `- id: llm-deepseek
+  config:
+    apiKeyEnv: DEMO_PROVIDER_KEY
+    baseURL: http://127.0.0.1:${relay.address().port}/v1
+` : ''}- id: llm-pi-ai
   config:
     providers:
       demo-relay:
         api: openai-responses
         models:
           - id: custom-model
-            name: ${powerOnly ? 'gpt-6.2-sol' : 'Custom Model'}
+            name: ${mainMenu ? 'gpt-6.3-astra' : powerOnly ? 'gpt-6.2-sol' : 'Custom Model'}
             contextWindow: 128000
             maxTokens: 1024
             reasoningEfforts: { low: low, medium: medium, high: high, xhigh: xhigh, max: max }
@@ -98,7 +103,7 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  const viewports = skin ? [process.argv[5] === '--mobile' ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
+  const viewports = skin ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
   for (const mode of viewports) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
@@ -236,25 +241,41 @@ try {
               return [x, y, width, height].map(Math.round).join(',')
             }
             const initial = nodes.map(bounds)
-            let frame, failure
-            const sample = () => {
+            // Re-query replaced rows. In between frames Claude measures the list
+            // while the newly created tooltip roots are still empty.
+            const list = panel.dataset.surface === 'inline' && popup.querySelector('.dsh-claude-popover-body')
+            const rowBoxes = () => [...list.querySelectorAll('.dsh-claude-model-option')].map(bounds).join(';')
+            const before = list && rowBoxes()
+            let frame, failure, rebuilds = 0
+            const check = () => {
+              if (list && rowBoxes() !== before) failure ??= `model rows: ${before} → ${rowBoxes()}`
               if (document.activeElement === panel) failure ??= 'focus jumped from control to popup'
               nodes.forEach((node, i) => {
                 const box = bounds(node)
                 if (box !== initial[i]) failure ??= `${node.className}: ${initial[i]} → ${box}`
               })
-              frame = requestAnimationFrame(sample)
             }
+            const observer = new MutationObserver(records => {
+              if (records.some(record => record.target === list)) rebuilds++
+              check()
+            })
+            if (list) observer.observe(list, { childList: true, subtree: true })
+            const sample = () => { check(); frame = requestAnimationFrame(sample) }
             sample()
-            return () => { cancelAnimationFrame(frame); return failure }
+            return () => {
+              observer.disconnect()
+              cancelAnimationFrame(frame)
+              return { failure, rebuilds, before, menu: initial[0], rail: initial[1] }
+            }
           })
           return async () => {
-            const issue = await monitor.evaluate(async stop => {
+            const result = await monitor.evaluate(async stop => {
               await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
               return stop()
             })
             await monitor.dispose()
-            assert.equal(issue, undefined)
+            assert.equal(result.failure, undefined)
+            if (mainMenu) console.log(mode, 'Claude model menu: steady rows and slider', result)
           }
         }
         const drag = async (from, to, persistent) => {
@@ -270,7 +291,7 @@ try {
           await page.mouse.move(x(to), y)
           await page.mouse.up()
         }
-        if (mode === 'desktop') {
+        if (mode === 'desktop' && !mainMenu) {
           await click(trigger)
           await ready()
           assert.equal(await infinity.count(), 0)
@@ -297,6 +318,32 @@ try {
           window.dispatchEvent(new Event('focus'))
         })
         await badge.waitFor()
+        if (mainMenu) {
+          const menu = page.locator('.dsh-claude-model-popover[data-dsh-claude-model-owner="composer"][data-open=true]:not(.dsh-claude-model-popover-sub)')
+          await click(card.locator('.dsh-claude-model-btn'))
+          await menu.locator('.cw-power[data-surface=inline]').waitFor()
+          await menu.locator('[data-dsh-claude-rate-badge] .dsh-claude-peakrate').nth(1).waitFor()
+          await ready()
+          const checkMenu = await watchTheme()
+          const box = await range.boundingBox()
+          for (const [fraction, label] of [[1, '最高'], [.25, '中'], [.75, '极高']]) {
+            const position = { x: 13 + (box.width - 26) * fraction, y: box.height / 2 }
+            if (mode === 'mobile') await range.tap({ position })
+            else await range.click({ position })
+            await picker.getByText(label, { exact: true }).waitFor()
+            await ready()
+          }
+          if (mode === 'desktop') {
+            await drag(box.x + 13 + (box.width - 26) * .75, .5, false)
+            await picker.getByText('高', { exact: true }).waitFor()
+            await ready()
+          }
+          await checkMenu()
+          if (mode === 'desktop') assert.ok(await range.evaluate(node => node === document.activeElement))
+          await save(menu, 'model-menu')
+          assert.deepEqual(errors, [])
+          continue
+        }
         await click(trigger)
         await infinity.waitFor()
         const levels = picker.locator('.cw-point')

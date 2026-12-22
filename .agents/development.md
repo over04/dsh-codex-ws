@@ -45,6 +45,7 @@
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
 - 只验证推理面板：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs 输出目录 --power`。最后可再传本机 `dsh-claude-style` 的包目录，在临时配置中逐帧检查独立弹窗和模型菜单选档时的按钮位置与焦点。在主题包目录后加 `--mobile` 可单独检查手机视口。
+- 只复现 Claude 模型主菜单的跳动：在上述主题包目录后加 `--menu`（手机用 `--menu --mobile`）。使用本机回环目录展示 DeepSeek 的倍率徽标和多行说明，直接操作模型列表底部的滑块。主题在选档时会拆装底部行，并在倍率提示挂载前测量菜单。除逐帧检查外，测试在列表重建和徽标挂载时也比对模型行、菜单和滑轨的位置。
 - `tests/probe.mjs` 和[续接实测](../tests/continuation-live.mjs)会发送真实请求并可能计费，默认测试不执行。仅在配置专用 `CODEX_WS_TEST_BASE_URL`、`CODEX_WS_TEST_API_KEY` 后运行 `node tests/continuation-live.mjs gpt-6.3-astra --compact`。正常 V2 路径发 5 次合成请求：首次、预热后对话、手动压缩、新窗口首轮、再次续接。打印每段路径和计数，首次以外读数为零或缺失均报错。
 - 将 `--compact` 换成 `--reinstall`（同宿主交接）或 `--reconnect`（先断开连接）单独验证，正常情况下压缩阶段应分别是 `ws-delta` 和 `ws-restored`。探针只操作测试进程的连接，不重装用户实际插件。
 
