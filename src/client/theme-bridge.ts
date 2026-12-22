@@ -2,6 +2,24 @@ import type { PowerProps } from './power.ts'
 
 export type Portal = (children: import('react').ReactNode, target: Element) => import('react').ReactElement
 
+// Keep this in the composer, not the portaled popup. The theme measures the model
+// seat even while the popup is closed. Different effort names must not reflow it.
+const composerStyle = `
+[data-composer-card]:has(.cw-theme-anchor) .dsh-claude-model-seat .dsh-claude-effort-btn {
+  box-sizing:border-box; inline-size:5em; justify-content:center;
+}
+[data-composer-card]:has(.cw-theme-anchor) .dsh-claude-model-seat .dsh-claude-effort-btn-label {
+  min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+/* The theme has its own dedicated effort indicator. Keep the status announcement
+   accessible without adding another ∞ to the width of the transport badge. */
+[data-composer-card]:has(.dsh-claude-model-seat .dsh-claude-effort-btn) .dsh-codex-ws-status .cw-persistent-on {
+  position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden;
+}
+[data-composer-card]:has(.cw-persistent-on) .dsh-claude-model-seat .dsh-claude-effort-btn-label { display:none }
+[data-composer-card]:has(.cw-persistent-on) .dsh-claude-model-seat .dsh-claude-effort-btn::after { content:"∞"; font-size:16px }
+`
+
 // dsh-claude-style 0.23 also hosts a separate effort popover outside the menu
 // option slot. Use its own trigger, positioning, dismissal and model chooser.
 // Only attach inside the popover belonging to this composer, never external pickers.
@@ -30,7 +48,8 @@ export function createThemeBridge(React: typeof import('react'), portal: Portal,
       for (const name of events) card.addEventListener(name, locate, true)
       return () => { for (const name of events) card.removeEventListener(name, locate, true) }
     }, [])
-    return React.createElement(React.Fragment, null, React.createElement('span', { ref: anchor, hidden: true }),
+    return React.createElement(React.Fragment, null,
+      React.createElement('span', { ref: anchor, hidden: true, className: 'cw-theme-anchor' }, React.createElement('style', null, composerStyle)),
       target && portal(React.createElement(Panel, { ...props, openModels: open,
         locked: props.locked || !!model.current?.disabled || !!effort.current?.disabled }), target))
   }

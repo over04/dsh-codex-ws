@@ -163,9 +163,7 @@ window.__ModuleLoader__?.load({
       }, [query, modes, fixed])
       return h(React.Fragment, null, h(Badge, { active: fixed ?? active, auto: !fixed, persistent }),
         persistent && h('style', null, `
-          [data-composer-card]:has(.cw-persistent-on) button[aria-haspopup="menu"] > span:has(> [data-model-id][data-provider-id]) + span:not(:has(*)),
-          [data-composer-card]:has(.cw-persistent-on) .dsh-claude-effort-btn-label { display:none }
-          [data-composer-card]:has(.cw-persistent-on) .dsh-claude-effort-btn::after { content:"∞"; font-size:16px }
+          [data-composer-card]:has(.cw-persistent-on) button[aria-haspopup="menu"] > span:has(> [data-model-id][data-provider-id]) + span:not(:has(*)) { display:none }
         `))
     }
 

@@ -1,4 +1,4 @@
-import type { ChangeEvent, KeyboardEvent } from 'react'
+import type { ChangeEvent, KeyboardEvent, PointerEvent } from 'react'
 import { isRecord, record, validId } from '../shared/contracts.ts'
 import { selectPersistent, type MenuProps } from './adapter.ts'
 import { powerStyle } from './power-style.ts'
@@ -118,10 +118,10 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     const effort = zh ? '推理等级' : 'Reasoning effort'
     const change = async (action: () => Promise<void>) => {
       if (blocked) return
-      // DSH dismisses the picker on blur. Park focus inside it before disabling a
-      // focused slider for the asynchronous host selection. Never steal focus back.
+      // Only DSH’s native menu dismisses on blur. Moving focus twice per selection
+      // in the theme popup flashes the panel outline and can reposition the view.
       const focused = document.activeElement
-      if (focused instanceof HTMLElement && root.current?.contains(focused)) {
+      if (native && focused instanceof HTMLElement && root.current?.contains(focused)) {
         resumeFocus.current = focused
         root.current.focus({ preventScroll: true })
       }
@@ -152,6 +152,9 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
       void selectLevel(levels[next].id)
     }
     const disabled = blocked || !selectEffort || !count || (!active && count === 1 && index === 0)
+    // Keep the focused thumb mounted and focusable while the theme saves. The
+    // gesture bindings are suspended and commit() rejects input until it settles.
+    const savingInPopup = !native && pending
     const settle = useRef(commit)
     useLayoutEffect(() => { settle.current = commit })
     useLayoutEffect(() => {
@@ -170,15 +173,20 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
       count > 0 && h('span', { className: 'cw-knob' }),
       allowPersistent && h('span', { className: 'cw-sky', 'aria-hidden': true }, infinite && stars.map((style, key) =>
         h('span', { key, className: 'cw-star', style }))),
-      h('input', { type: 'range', min: 0, max: infinite ? count : Math.max(count - 1, 0), step: 1, disabled,
+      h('input', { type: 'range', min: 0, max: infinite ? count : Math.max(count - 1, 0), step: 1,
+        disabled: disabled && !savingInPopup, 'aria-disabled': savingInPopup || undefined,
         value: infinite ? count : Math.max(0, shown), 'aria-label': effort, 'aria-valuetext': label,
         onChange: (event: ChangeEvent<HTMLInputElement>) => commit(event.currentTarget.valueAsNumber),
+        onPointerDown: (event: PointerEvent<HTMLInputElement>) => { if (savingInPopup) event.preventDefault() },
         onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
-          if (event.key.startsWith('Arrow') || ['Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) event.stopPropagation()
+          if (event.key.startsWith('Arrow') || ['Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) {
+            if (savingInPopup) event.preventDefault()
+            event.stopPropagation()
+          }
         },
       }))
 
-    return h('div', { className: 'cw-power', ref: root, tabIndex: -1, role: 'group', 'aria-label': effort, 'aria-busy': pending,
+    return h('div', { className: 'cw-power', ref: root, tabIndex: native ? -1 : undefined, role: 'group', 'aria-label': effort, 'aria-busy': pending,
       'data-infinite': infinite || undefined,
       'data-surface': openModels ? 'effort' : native ? 'native' : 'inline', 'data-efforts': hasReasoning ? '' : undefined,
     },

@@ -98,7 +98,8 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  for (const mode of skin ? ['desktop'] : ['desktop', 'mobile']) {
+  const viewports = skin ? [process.argv[5] === '--mobile' ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
+  for (const mode of viewports) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
       locale: 'zh-CN', colorScheme: 'light',
@@ -221,6 +222,41 @@ try {
         const infinity = picker.getByRole('switch', { name: 'Persistent' })
         const surface = picker.locator(skin ? 'xpath=ancestor::*[contains(@class,"dsh-claude-effort-popover")][1]' : 'xpath=ancestor::*[@role="menu"][1]')
         const ready = () => picker.getByRole('slider', { disabled: false }).waitFor()
+        // The Claude popover is positioned relative to the model seat. Sample
+        // frames during selection too: a jump can be gone by the time it saves.
+        const watchTheme = async () => {
+          if (!skin) return async () => {}
+          const monitor = await picker.evaluateHandle(async panel => {
+            const popup = panel.closest('.dsh-claude-popover-card')
+            await Promise.allSettled(popup.getAnimations().map(animation => animation.finished))
+            const nodes = [popup, panel.querySelector('.cw-rail'), document.querySelector('.dsh-claude-model-btn'),
+              document.querySelector('.dsh-claude-effort-btn'), document.querySelector('.dsh-codex-ws-status')].filter(Boolean)
+            const bounds = node => {
+              const { x, y, width, height } = node.getBoundingClientRect()
+              return [x, y, width, height].map(Math.round).join(',')
+            }
+            const initial = nodes.map(bounds)
+            let frame, failure
+            const sample = () => {
+              if (document.activeElement === panel) failure ??= 'focus jumped from control to popup'
+              nodes.forEach((node, i) => {
+                const box = bounds(node)
+                if (box !== initial[i]) failure ??= `${node.className}: ${initial[i]} → ${box}`
+              })
+              frame = requestAnimationFrame(sample)
+            }
+            sample()
+            return () => { cancelAnimationFrame(frame); return failure }
+          })
+          return async () => {
+            const issue = await monitor.evaluate(async stop => {
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+              return stop()
+            })
+            await monitor.dispose()
+            assert.equal(issue, undefined)
+          }
+        }
         const drag = async (from, to, persistent) => {
           const track = await range.boundingBox()
           const x = f => track.x + 13 + (track.width - 26) * f
@@ -239,6 +275,7 @@ try {
           await ready()
           assert.equal(await infinity.count(), 0)
           assert.equal(await badge.count(), 0)
+          const checkOrdinary = await watchTheme()
           await range.press('End')
           await picker.getByText('最高', { exact: true }).waitFor()
           await ready()
@@ -247,6 +284,7 @@ try {
           await picker.getByText('高', { exact: true }).waitFor()
           await ready()
           await save(surface, 'ordinary')
+          await checkOrdinary()
           await click(input)
           await picker.waitFor({ state: 'hidden' })
         }
@@ -265,6 +303,7 @@ try {
         assert.equal(await picker.getAttribute('data-surface'), skin ? 'effort' : 'native')
         assert.equal(await levels.count(), 5)
         await ready()
+        const checkPersistent = await watchTheme()
         const rect = await range.boundingBox()
         const stop = fraction => ({ x: 13 + (rect.width - 26) * fraction, y: rect.height / 2 })
         if (mode === 'mobile') await range.tap({ position: stop(.75) })
@@ -301,6 +340,7 @@ try {
         await click(picker.locator('.cw-reset'))
         await ready()
         assert.notEqual(await range.getAttribute('aria-valuetext'), restored)
+        await checkPersistent()
         await click(picker.locator('.cw-model'))
         if (skin) await page.locator('.dsh-claude-model-popover[data-open=true]').first().waitFor()
         else if (mode === 'desktop') await page.getByRole('menuitemradio', { name: /Second Model/ }).waitFor()
@@ -309,6 +349,15 @@ try {
           await click(card.getByRole('button', { name: /Second Model/ }))
           await picker.locator('.cw-lock').waitFor()
           assert.equal(await infinity.count(), 0)
+        }
+        if (skin) {
+          const inline = page.locator('.dsh-claude-model-popover[data-open=true] .cw-power')
+          await inline.waitFor()
+          const checkMenu = await watchTheme()
+          await inline.getByRole('slider').press('End')
+          await inline.getByText('最高', { exact: true }).waitFor()
+          await inline.getByRole('slider', { disabled: false }).waitFor()
+          await checkMenu()
         }
         assert.deepEqual(errors, [])
         console.log(mode, skin ? 'Claude' : 'DSH', 'ordinary model, Persistent slide back, restore and navigation passed')

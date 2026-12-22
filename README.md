@@ -17,7 +17,7 @@
 | **Persistent 持续推理** | 开启 Codex 模式后，在同一提供商的「模型」列表展开目标模型，打开「推理等级」下方的「Persistent 模式」，该模型的面板才会显示 **∞**。点击 **∞** 进入持续推理，再点一次恢复原档位。也可以按住 **∞** 向左拖动，或直接在紫色轨道上选档，退出持续推理并使用所选档位。 |
 | **连接状态** | 开启 Codex 模式后，模型名称左侧显示 WS 或 SSE。WS 优先模式下，首次请求前显示 WS，随后显示实际使用的传输方式。<br><a href="docs/screenshots/ws.webp"><img src="docs/screenshots/ws.webp" alt="会话连接状态实拍" width="300"></a> |
 
-所有模型的 Persistent 开关默认关闭，按提供商和模型 ID 分开保存。会话开启时，WS 或 SSE 标记旁显示 ∞。刷新页面保留选择；新会话默认关闭。撤销模型许可、关闭 Codex 模式或重启插件会清除对应会话的启用状态。
+所有模型的 Persistent 开关默认关闭，按提供商和模型 ID 分开保存。会话开启时，原生界面在 WS 或 SSE 标记旁显示 ∞；`dsh-claude-style` 在独立的推理按钮上显示 ∞。刷新页面保留选择；新会话默认关闭。撤销模型许可、关闭 Codex 模式或重启插件会清除对应会话的启用状态。
 
 上游需要支持 [Responses API 的 Persistent 推理](https://developers.openai.com/api/docs/guides/persistent-reasoning)。启用后使用托管时钟和 24 小时推理时限，不同时发送固定推理等级。到期不会自动续期。
 
