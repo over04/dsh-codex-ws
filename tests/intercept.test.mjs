@@ -64,21 +64,6 @@ const next = () => {
   return nextMarker
 }
 
-// An unreadable image terminates locally before a transport can open.
-{
-  fakeCtx.llm.resolveModelInfo = async () => ({ inputModalities: ['image', 'text'] })
-  const request = { provider: 'openai', model: 'gpt-test', messages: [
-    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:abcd' } }] },
-  ] }
-  const result = []
-  for await (const chunk of streamListener(request, next)) result.push(chunk)
-  assert.equal(result.length, 1)
-  assert.equal(result[0].reason.kind, 'error')
-  assert.match(result[0].reason.failure.message, /attachment service is unavailable/)
-  for await (const chunk of streamListener({ ...request, signal: AbortSignal.abort() }, next)) {
-    assert.equal(chunk.reason.kind, 'aborted')
-  }
-}
 
 // --- non-openai providers always pass through -----------------------------------------------
 for (const provider of ['deepseek-official', 'zai-coding-cn', 'anthropic', 'openai-codex']) {
@@ -108,12 +93,12 @@ const get = async () => {
   return { status: res.statusCode, body: jsonOf(res) }
 }
 
-const post = async (transport) => {
+const post = async (transport, enabled) => {
   const res = mockRes()
   const req = {
     method: 'POST',
     on(event, cb) {
-      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider: 'openai', transport })))
+      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider: 'openai', transport, enabled })))
       if (event === 'end') cb()
     },
   }
@@ -123,7 +108,25 @@ const post = async (transport) => {
 
 const state = await get()
 assert.equal(state.status, 200)
-assert.deepEqual(state.body, { providers: [{ provider: 'openai', transport: 'auto', fast: 'disabled', remoteCompact: false }] })
+assert.deepEqual(state.body, { providers: [{ provider: 'openai', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false }] })
+assert.equal(streamListener({ provider: 'openai', model: 'gpt-test', messages: [] }, next), nextMarker)
+assert.equal((await post('auto', true)).body.providers[0].enabled, true)
+
+// An unreadable image terminates locally before a transport can open.
+{
+  fakeCtx.llm.resolveModelInfo = async () => ({ inputModalities: ['image', 'text'] })
+  const request = { provider: 'openai', model: 'gpt-test', messages: [
+    { role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'sha256:abcd' } }] },
+  ] }
+  const result = []
+  for await (const chunk of streamListener(request, next)) result.push(chunk)
+  assert.equal(result.length, 1)
+  assert.equal(result[0].reason.kind, 'error')
+  assert.match(result[0].reason.failure.message, /attachment service is unavailable/)
+  for await (const chunk of streamListener({ ...request, signal: AbortSignal.abort() }, next)) {
+    assert.equal(chunk.reason.kind, 'aborted')
+  }
+}
 
 async function inherited(ctx) {
   const { eligibleRoutes, runtime } = createRuntime(ctx, {})
@@ -164,16 +167,16 @@ assert.equal(resolved.apiKey, 'inherited-secret')
   }
 }
 
-// --- openai + sse mode passes through to the normal adapter ----------------------------------
-const sse = await post('sse')
+// --- disabled mode delegates every transport to DSH -------------------------------------------
+const sse = await post('sse', false)
 assert.equal(sse.status, 200)
 assert.equal(sse.body.providers[0].transport, 'sse')
 nextCalls = 0
 assert.equal(streamListener({ provider: 'openai', model: 'gpt-6-astra', messages: [] }, next), nextMarker)
-assert.equal(nextCalls, 1, 'sse mode passes openai through')
+assert.equal(nextCalls, 1, 'off passes openai through')
 
 // --- openai + websocket mode is taken over ----------------------------------------------------
-const ws = await post('websocket')
+const ws = await post('websocket', true)
 assert.equal(ws.body.providers[0].transport, 'websocket')
 nextCalls = 0
 const takeover = streamListener({ provider: 'openai', model: 'gpt-6-astra', messages: [], tools: [] }, next)

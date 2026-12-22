@@ -4,14 +4,14 @@ import { test } from 'node:test'
 import { createTransportStatus } from '../src/host/status.ts'
 
 const scope = { provider: 'test', sessionId: 'first', model: 'team/a?b' }
-function watch(status, selection = scope, transport = 'auto') {
+function watch(status, selection = scope, transport = 'auto', enabled = true) {
   const res = new EventEmitter()
   res.setHeader = () => {}
   res.data = []
   res.write = message => res.data.push(message.trim().slice(6))
   res.end = message => { if (message) res.write(message); res.ended = true; res.emit('close') }
   status.watch({ url: '/codex-ws/state?' + new URLSearchParams(selection) }, res,
-    [{ provider: selection.provider, transport, fast: 'disabled' }])
+    [{ provider: selection.provider, enabled, transport, fast: 'disabled' }])
   return res
 }
 
@@ -39,6 +39,8 @@ test('auto mode reports the current conversation and ignores auxiliary calls and
   assert.equal(others.at(-1).ended, undefined)
   update('sse')
   assert.deepEqual(watch(status).data, ['websocket'])
+  assert.equal(watch(status, { sessionId: 'first', compaction: 'job' }, 'auto', false).statusCode, 204)
+  assert.equal(watch(status, scope, 'auto', false).statusCode, 204)
   assert.equal(watch(status, scope, 'sse').statusCode, 204)
   status.dispose()
   assert.ok(others.every(viewer => viewer.ended))

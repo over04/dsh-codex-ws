@@ -46,13 +46,21 @@ const SCHEMA = {
       meta: {
         min: 10000,
         max: 2147483647,
-        default: 600000,
+        default: 300000,
         description: '两条流式事件之间允许的最大间隔（毫秒），超时按失败处理。',
       },
     },
     19: {
       type: 'number',
       meta: { min: 1000, max: 120000, default: 15000, description: 'WebSocket 连接超时（毫秒）。' },
+    },
+    21: {
+      type: 'number',
+      meta: { min: 0, max: 100, default: 5, description: '每种传输的最大流重试次数。设为 0 时不重试，WS 优先仍允许回退。' },
+    },
+    22: {
+      type: 'boolean',
+      meta: { default: true, description: '首次对话仅用开发者前缀预热支持 generate:false 的 WebSocket。' },
     },
     62: {
       type: 'object',
@@ -65,6 +73,8 @@ const SCHEMA = {
         verbosity: 15,
         streamIdleTimeoutMs: 17,
         connectTimeoutMs: 19,
+        streamMaxRetries: 21,
+        prewarm: 22,
       },
     },
   },
@@ -206,7 +216,9 @@ export function resolveSettings(config: unknown, provider: ProviderSettings = {}
     apiKeyEnv,
     transport: configuredTransport(config),
     verbosity: ['low', 'medium', 'high'].includes(verbosity) ? verbosity : '',
-    streamIdleTimeoutMs: clampInt(cfg.streamIdleTimeoutMs, 600000, 10000, 2147483647),
+    streamIdleTimeoutMs: clampInt(cfg.streamIdleTimeoutMs, 300000, 10000, 2147483647),
+    streamMaxRetries: Math.floor(clampInt(cfg.streamMaxRetries, 5, 0, 100)),
+    prewarm: cfg.prewarm !== false,
     connectTimeoutMs: clampInt(cfg.connectTimeoutMs, 15000, 1000, 120000),
   }
 }

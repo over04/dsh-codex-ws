@@ -4,8 +4,8 @@ import { test } from 'node:test'
 import vm from 'node:vm'
 import { createProviderStore } from '../src/client/adapter.ts'
 
-const primary = { provider: 'relay', transport: 'websocket', fast: 'disabled', remoteCompact: false }
-const second = { provider: 'other', transport: 'sse', fast: 'fast', remoteCompact: true }
+const primary = { provider: 'relay', enabled: true, transport: 'websocket', fast: 'disabled', remoteCompact: false }
+const second = { provider: 'other', enabled: true, transport: 'sse', fast: 'fast', remoteCompact: true }
 const ok = providers => ({ ok: true, json: async () => ({ providers }) })
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -66,19 +66,22 @@ test('installed client registers the provider card and a read-only status before
   const view = (provider, configured = true) => card.component({ provider: { provider }, configured })
   assert.equal(view('relay', false), null)
   assert.equal(view('completions'), null)
-  const controls = view('relay').children[1]
+  const panel = view('relay').children[0]
+  assert.equal(panel.children[1].props.role, 'switch')
+  assert.equal(panel.children[1].props['aria-checked'], true)
+  const controls = panel.children[2]
   assert.deepEqual(controls.children.map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
     ['WS 优先', 'WebSocket', 'SSE'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'],
   ])
   assert.equal(controls.children[2].children[1].children[0][0].props['aria-pressed'], true)
-  assert.equal(view('other').children[1].children[2].children[1].children[0][1].props['aria-pressed'], true)
+  assert.equal(view('other').children[0].children[2].children[2].children[1].children[0][1].props['aria-pressed'], true)
   for (const unsub of off) unsub()
   dispose()
   assert.equal(listeners.size, 0)
 })
 
 test('only a matching remote compaction changes the native running label', () => {
-  let plugin, stream, state, cleanup
+  let plugin, stream, state, cleanup, selected
   const rows = new Map()
   const originals = ['compaction', 'manual-compaction'].map(key => ({
     options: { key }, locale: 'chat', component: () => null, inject: () => ({}),
@@ -86,6 +89,10 @@ test('only a matching remote compaction changes the native running label', () =>
   const React = {
     createElement: (type, props) => ({ type, props }),
     useState: () => [state, value => { state = value }],
+    useSyncExternalStore(_, snapshot) {
+      const value = snapshot()
+      return Array.isArray(value) ? [selected] : value
+    },
     useEffect: setup => { cleanup ??= setup() },
   }
   vm.runInNewContext(readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'), {
@@ -93,7 +100,8 @@ test('only a matching remote compaction changes the native running label', () =>
     document: { documentElement: { lang: 'zh-CN' } }, URLSearchParams,
     EventSource: class { constructor(url) { this.url = url; stream = this } close() {} },
   })
-  plugin.apply({ effect() {}, slots: {
+  const directory = { subscribe() {}, getSnapshot: () => ({ current: { provider: 'other', model: 'test' } }) }
+  plugin.apply({ effect() {}, modelDirectories: { directoryFor: () => ({ store: directory }) }, slots: {
     inject(name, setup) { if (name === 'conversation.chat.node') setup() },
     entriesOfSlot: () => originals,
     register(options, render) { rows.set(options.key, { options, render }); return () => {} },
@@ -106,6 +114,14 @@ test('only a matching remote compaction changes the native running label', () =>
       : { command: { outcome: null }, compaction: null }
     const props = { sessionId: 'thread', node: { id: 'job', data }, t: key => key }
     const label = 'message.compaction.running'
+    stream = undefined
+    selected = { ...second, enabled: false }
+    assert.equal(render(props).props.t, props.t)
+    assert.equal(stream, undefined, 'no status connection for disabled Codex mode')
+    selected = { ...second, remoteCompact: false }
+    assert.equal(render(props).props.t, props.t)
+    assert.equal(stream, undefined, 'native compaction stays native')
+    selected = second
     assert.equal(render(props).props.t, props.t)
     assert.equal(stream.url, 'codex-ws/state?sessionId=thread&compaction=job')
     stream.onmessage({ data: 'true' })

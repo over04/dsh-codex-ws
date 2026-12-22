@@ -1,0 +1,57 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { test } from 'node:test'
+import { resolveSettings } from '../src/host/config.ts'
+import { runTransport, closeIdleSockets } from '../src/features/transport.ts'
+import { interceptedStream } from '../src/features/stream.ts'
+
+// Use the runtime's own Undici rather than a simulated ErrorEvent. Concurrent
+// handshakes go to the very same URL and finish in reverse order.
+test('Undici handshake failures preserve their own status, retry hint and request id only', async t => {
+  const server = createServer()
+  const upgrades = []
+  server.on('upgrade', (req, socket) => {
+    upgrades.push({ id: req.headers['x-client-request-id'], socket })
+    if (upgrades.length !== 3) return
+    for (const { id, socket } of upgrades.reverse()) {
+      if (id === 'reset') { socket.destroy(); continue }
+      socket.end(`HTTP/1.1 ${id} Rejected\r\nX-Request-ID: request-${id}\r\nRetry-After: 2\r\n` +
+        'Set-Cookie: must-not-leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { closeIdleSockets(); server.close() })
+  const config = resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test' })
+  const results = await Promise.allSettled(['426', '503', 'reset'].map(requestId => Array.fromAsync(
+    runTransport(config, 'websocket', { requestId, body: { input: [] }, signal: AbortSignal.timeout(2500) }))))
+  for (const [i, status] of [426, 503, undefined].entries()) {
+    const error = results[i].reason
+    assert.equal(error.phase, 'connect')
+    assert.equal(error.status, status)
+    if (status) {
+      assert.match(error.message, new RegExp(`HTTP ${status}`))
+      assert.deepEqual(error.headers, { 'x-request-id': 'request-' + status, 'retry-after': '2' })
+    } else assert.match(error.message, /UND_ERR_SOCKET|ECONNRESET/)
+    assert.doesNotMatch(JSON.stringify(error), /local-test|must-not-leak/)
+  }
+})
+
+test('a terminal handshake refusal reaches DSH with no HTTP replay and no blank message', async t => {
+  const server = createServer()
+  let count = 0
+  server.on('upgrade', (_, socket) => {
+    count++
+    socket.end('HTTP/1.1 400 Bad Request\r\nX-Request-ID: rejection\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { closeIdleSockets(); server.close() })
+  const settings = resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test' })
+  const result = await Array.fromAsync(interceptedStream({ provider: 'local', model: 'model', messages: [],
+    sessionId: 'example', signal: AbortSignal.timeout(2500) }, async () => ({ settings, transport: 'auto' }), {}))
+  assert.equal(count, 1)
+  assert.deepEqual(result.at(-1).reason.failure, { code: 'INVALID_REQUEST', status: 400, requestId: 'rejection',
+    message: 'WebSocket connect failed: HTTP 400' })
+})

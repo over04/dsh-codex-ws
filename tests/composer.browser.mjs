@@ -106,6 +106,22 @@ try {
     const settings = page.getByRole('dialog', { name: '设置' })
     const panel = settings.locator('.dsh-codex-ws')
     const click = async target => mode === 'mobile' ? target.tap() : target.click()
+    const advanced = settings.getByText(/^(高级设置|自定义设置)$/).first()
+    const toggle = panel.getByRole('switch', { name: 'Codex 模式' })
+    const setMode = async enabled => {
+      await click(toggle)
+      await panel.getByRole('switch', { checked: enabled, disabled: false }).waitFor()
+      await panel.locator('.choices').waitFor({ state: enabled ? 'visible' : 'detached' })
+    }
+    const expand = async () => {
+      await advanced.waitFor()
+      assert.equal(await panel.isVisible(), false, 'controls start inside the collapsed native section')
+      await click(advanced)
+      await toggle.waitFor()
+      assert.equal(await toggle.textContent(), 'Codex 模式')
+      assert.ok(await panel.evaluate(node => !!node.closest('section[aria-label="高级设置"], details[open]')))
+      assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
+    }
     const openSettings = async () => {
       if (mode === 'mobile') await click(page.locator('[data-sidebar-opener]:visible'))
       await click(button('账号菜单'))
@@ -115,11 +131,7 @@ try {
       await edit.waitFor()
       assert.equal(await panel.isVisible(), false, 'keep the provider list free of controls')
       await click(edit)
-      await panel.first().waitFor()
-      assert.deepEqual(await panel.locator('.label,button').allTextContents(), [
-        '传输方式', 'WS 优先', 'WebSocket', 'SSE', '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
-      ])
-      assert.equal(await panel.locator('.choices ~ *').count(), 0)
+      await expand()
       assert.equal(await panel.count(), 1)
       const other = settings.getByRole('listitem').filter({ hasText: 'completions-relay' })
       await other.waitFor()
@@ -140,7 +152,9 @@ try {
       await selected(name)
     }
     const save = async (target, name) => {
-      if (process.argv[2]) await target.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
+      if (!process.argv[2]) return
+      await target.evaluate(node => node.scrollIntoView({ block: 'center', behavior: 'instant' }))
+      await target.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
     }
     const status = async text => {
       await badge.filter({ hasText: new RegExp('^' + text + '$') }).waitFor()
@@ -155,16 +169,27 @@ try {
         await welcome.waitFor({ state: 'hidden' })
       }
       await input.waitFor()
-      await status('WS')
+      assert.equal(await badge.count(), 0)
       assert.equal(await card.locator('.dsh-codex-ws-btn').count(), 0)
-      await save(card, 'ws')
       await openSettings()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+      assert.equal(await panel.locator('.choices').count(), 0)
+      await save(panel, 'mode-off')
+      await setMode(true)
+      assert.deepEqual(await panel.locator('.choices .label,.choices button').allTextContents(), [
+        '传输方式', 'WS 优先', 'WebSocket', 'SSE', '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
+      ])
+      await click(advanced)
+      await panel.waitFor({ state: 'hidden' })
+      await click(advanced)
+      await panel.waitFor()
       await selected('WS 优先')
       assert.equal(await panel.getByRole('button', { name: '禁用', exact: true, pressed: true }).count(), 2)
       await change('启用')
+      await save(panel, 'mode-on')
+      assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
       const editProvider = provider => click(settings.getByRole('button', { name: new RegExp('编辑 ' + provider) }))
       const cancel = () => click(settings.getByRole('button', { name: '取消', exact: true }))
-      await click(settings.getByText(/^(高级设置|自定义设置)$/).first())
       const protocol = settings.getByRole('combobox', { name: 'API 协议' })
       await protocol.selectOption('openai-completions')
       await panel.waitFor({ state: 'hidden' })
@@ -176,6 +201,7 @@ try {
       assert.equal(await panel.isVisible(), false, 'editing another protocol keeps controls hidden')
       await cancel()
       await editProvider('demo-relay')
+      await expand()
       await change('SSE')
       await change('Fast')
       await closeSettings()
@@ -186,34 +212,60 @@ try {
       await selected('SSE')
       await selected('Fast')
       await selected('启用')
+      await setMode(false)
+      await closeSettings()
+      await badge.waitFor({ state: 'hidden' })
+      await Promise.all([
+        page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'GET' && r.ok()),
+        page.reload({ waitUntil: 'domcontentloaded' }),
+      ])
+      await card.getByRole('button', { name: /Custom Model/ }).waitFor()
+      await openSettings()
+      assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+      assert.equal(await badge.count(), 0)
+      await setMode(true)
+      await selected('SSE')
+      await selected('Fast')
+      await selected('启用')
       await click(panel.getByRole('group', { name: '远程压缩' }).getByRole('button', { name: '禁用' }))
       await selected('禁用')
       await change('WS 优先')
       await change('Ultrafast')
+      await panel.getByRole('switch', { checked: true, disabled: false }).waitFor()
       await save(panel, 'fast')
       await closeSettings()
       await status('WS')
+      await save(card, 'ws')
       if (mode === 'desktop') {
         const send = async (transport, message) => {
+          const before = requests.length
+          const replies = page.getByText('Local ' + transport + ' reply', { exact: true })
+          const count = await replies.count()
           await input.fill(message)
           await click(button('发送消息'))
-          await page.getByText('Local ' + transport + ' reply', { exact: true }).first().waitFor()
+          await replies.nth(count).waitFor()
           await status(transport)
-          assert.ok(requests.some(req => req.method === transport && req.body.service_tier === 'ultrafast'))
+          assert.ok(requests.slice(before).some(req => req.method === transport && req.body.service_tier === 'ultrafast'))
         }
         await send('SSE', 'First local test')
         assert.ok(handshakes > 0)
         allowWS = true
-        await send('WS', 'Second local test')
+        await send('SSE', 'Second local test') // Fallback persists even when WS is available again.
+        await openSettings()
+        await change('WebSocket')
+        await change('WS 优先')
+        await closeSettings()
+        await send('WS', 'New transport selection')
       }
       await openSettings()
       await click(panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用' }))
       await panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用', pressed: true }).waitFor()
       await change('WS 优先')
+      await setMode(false)
       await closeSettings()
-      await status('WS')
+      await badge.waitFor({ state: 'hidden' })
       assert.deepEqual(errors, [])
-      console.log(mode, 'provider controls, protocol filter, reload, read-only status and restore passed')
+      console.log(mode, 'native advanced fold, opt-in, protocol filter, reload, status and restore passed')
     } catch (error) {
       console.log('UI errors', errors, 'handshakes', handshakes, 'requests', requests.map(r => r.method))
       console.log((await page.locator('body').ariaSnapshot()).slice(-1300))

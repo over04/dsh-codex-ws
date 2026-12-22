@@ -39,16 +39,20 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
   process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-fast-'))
   const app = setup()
   const provider = 'openai'
-  assert.deepEqual((await app.request()).providers[0], { provider, transport: 'auto', fast: 'disabled', remoteCompact: false })
+  assert.deepEqual((await app.request()).providers[0], { provider, enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false })
+  assert.equal(app.stream(), 'next', 'new providers are native by default')
   await app.request({ provider, fast: 'ultrafast' })
   await app.request({ provider, transport: 'sse' })
   assert.equal((await app.request({ provider, remoteCompact: true })).status, 200)
+  assert.equal(app.stream(), 'next', 'saving individual settings must not silently enable Codex')
+  assert.equal((await app.request({ provider, enabled: true })).status, 200)
   const desired = [
-    { provider, transport: 'sse', fast: 'ultrafast', remoteCompact: true },
-    { provider: 'relay', transport: 'auto', fast: 'disabled', remoteCompact: false },
+    { provider, enabled: true, transport: 'sse', fast: 'ultrafast', remoteCompact: true },
+    { provider: 'relay', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false },
   ]
   for (const body of [{}, null, [], { fast: true }, { transport: 'auto' }, { provider }, { provider, fast: true },
     { provider, fast: null }, { provider, fast: 'turbo', transport: 'auto' }, { provider, fast: 'fast', transport: 'bad' },
+    { provider, enabled: 1 }, { provider, enabled: null }, { provider, enabled: 'false' },
     { provider, remoteCompact: 'true' }, { provider, remoteCompact: null },
     { provider, model: 'one', fast: 'disabled' }, { provider: 5, fast: 'fast' }]) {
     assert.equal((await app.request(body)).status, 400)
@@ -79,11 +83,16 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
       ['custom', 'ultrafast', true], ['a/b', 'ultrafast', true],
     ])
   } finally { globalThis.fetch = originalFetch }
+  await app.request({ provider, enabled: false })
+  assert.equal(app.stream(), 'next')
+  assert.deepEqual((await setup().request()).providers[0], { ...desired[0], enabled: false })
+  await app.request({ provider, enabled: true })
+  assert.deepEqual((await setup().request()).providers, desired)
   await app.request({ provider, fast: 'disabled' })
   assert.equal(typeof app.stream()[Symbol.asyncIterator], 'function', 'SSE handles remote compaction without fast mode')
   await app.request({ provider, remoteCompact: false })
-  assert.equal(app.stream(), 'next', 'SSE with both options off uses the native adapter')
-  assert.equal(typeof app.stream('relay')[Symbol.asyncIterator], 'function')
+  assert.equal(typeof app.stream()[Symbol.asyncIterator], 'function', 'enabled mode also handles plain SSE')
+  assert.equal(app.stream('relay'), 'next', 'enabling one provider does not opt in another')
   assert.equal((await setup().request()).providers[0].fast, 'disabled')
 })
 
@@ -93,7 +102,10 @@ test('existing per-provider transport survives the new remote opt-in', async () 
   mkdirSync(dir)
   const row = { provider: 'relay', transport: 'websocket', fast: 'fast' }
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ providers: [row] }))
-  assert.deepEqual((await setup(['relay']).request()).providers, [{ ...row, remoteCompact: false }])
+  const app = setup(['relay'])
+  assert.deepEqual((await app.request()).providers, [{ ...row, enabled: false, remoteCompact: false }])
+  assert.equal(app.stream('relay'), 'next')
+  assert.deepEqual((await app.request({ provider: 'relay', enabled: true })).providers, [{ ...row, enabled: true, remoteCompact: false }])
 })
 
 test('legacy global boolean is migrated once, never applied to a later provider', async () => {
@@ -101,10 +113,10 @@ test('legacy global boolean is migrated once, never applied to a later provider'
   const dir = join(process.env.DSH_HOME, 'codex-ws')
   mkdirSync(dir)
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ transport: 'auto', fast: true }))
-  assert.deepEqual((await setup(['relay']).request()).providers, [{ provider: 'relay', transport: 'auto', fast: 'fast', remoteCompact: false }])
+  assert.deepEqual((await setup(['relay']).request()).providers, [{ provider: 'relay', enabled: false, transport: 'auto', fast: 'fast', remoteCompact: false }])
   assert.deepEqual((await setup().request()).providers, [
-    { provider: 'openai', transport: 'auto', fast: 'disabled', remoteCompact: false },
-    { provider: 'relay', transport: 'auto', fast: 'fast', remoteCompact: false },
+    { provider: 'openai', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false },
+    { provider: 'relay', enabled: false, transport: 'auto', fast: 'fast', remoteCompact: false },
   ])
 })
 

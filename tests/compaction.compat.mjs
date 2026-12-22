@@ -122,8 +122,8 @@ function owner(active = false) {
   if (active) session.append('turn/start', { turn: 1 })
   return { session, runMaintenance: fn => fn(new AbortController().signal) }
 }
-async function enable(remoteCompact, transport = 'sse') {
-  const data = JSON.stringify({ provider: 'relay', transport, remoteCompact })
+async function enable(remoteCompact, transport = 'sse', enabled = true) {
+  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact })
   const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
   await handler({ method: 'POST', on(name, fn) {
     if (name === 'data') fn(Buffer.from(data))
@@ -216,6 +216,12 @@ try {
     pruner.pruneSession(untouched.session)
   }
   assert.deepEqual([native, pruned, requests.length], [3, 3, 5])
+  await enable(true, 'websocket', false)
+  const off = owner()
+  await engine.summarize({}, off)
+  pruner.pruneSession(off.session)
+  assert.equal(await ctx.waterfall('llm/stream', { ...config, messages, signal }, () => 'native'), 'native')
+  assert.deepEqual([native, pruned, requests.length], [4, 4, 5], 'off bypasses compression, pruning and checkpoint replay')
   // Real /compact excludes the final answer even with retainTokens=0. The WS
   // continuation may use it as context, but the durable span must not grow.
   await enable(true, 'websocket')

@@ -181,11 +181,13 @@ try {
  const count=sockets.length;const abort=new AbortController();abort.abort()
  await assert.rejects(collect(base,'abort','auto',abort.signal),/aborted/)
  assert.equal(sockets.length,count)
- // Network close after send never retries or falls back to SSE.
+ // A close before any model work automatically reconnects on a fresh socket.
  let fetches=0
  globalThis.fetch=async()=>{fetches++;throw new Error('unexpected fetch')}
- scripts.push((s)=>queueMicrotask(()=>s.close()))
- await assert.rejects(collect(base,'lost','auto'),/closed/)
+ scripts.push((s)=>queueMicrotask(()=>s.close()),respond(completed('reconnected')))
+ assert.deepEqual(await collect(base,'lost','auto'),[completed('reconnected')])
+ assert.notEqual(sockets.at(-1),sockets.at(-2))
+ assert.equal(sockets.at(-1).sent[0].previous_response_id,undefined)
  assert.equal(fetches,0)
  // Connect-only fallback sets stream:true even though the WS full body omitted it.
  globalThis.WebSocket=class {constructor(){throw new Error('no ws')}}

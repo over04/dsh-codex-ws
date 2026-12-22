@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "按 OpenAI Responses 提供商配置 WS 优先、WebSocket 或 SSE，选择 Fast 或 Ultrafast，并可启用 Codex 远程压缩。"
+    "description": "在提供商的高级设置中按需开启 Codex 模式，配置 WS 优先、WebSocket 或 SSE、加速与远程压缩。默认关闭。"
   }
 }

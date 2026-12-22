@@ -1,6 +1,6 @@
 # DSH Codex WS
 
-在 DSH Web 中按 OpenAI Responses 提供商设置传输方式、加速模式和 Codex 远程压缩。
+在 DSH Web 的提供商高级设置中开启 Codex 模式，按渠道配置传输方式、加速模式和远程压缩。
 
 [![DSH Web](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Web-2563eb)](#功能)
 [![Git 安装](https://img.shields.io/badge/%E5%AE%89%E8%A3%85-Git-047857)](#git-安装)
@@ -10,11 +10,21 @@
 
 | 功能 | 说明与实拍 |
 | :--- | :--- |
-| **传输与加速** | 「设置 → 模型 → 编辑」支持为各个 OpenAI Responses 提供商单独设置 WS 优先（默认）、WebSocket 或 SSE。加速模式分为禁用（默认）、Fast 和 Ultrafast。升级保留已有选择。设置自动保存，同一提供商下的模型从下一次请求起生效。<br><a href="docs/screenshots/fast.webp"><img src="docs/screenshots/fast.webp" alt="传输方式和加速模式实拍" width="300"></a> |
+| **Codex 模式** | 「设置 → 模型 → 编辑提供商 → 高级设置」（旧版称「自定义设置」）。每个 OpenAI Responses 提供商单独开启，默认关闭。打开后展开下面三项，修改自动保存，从下次请求起生效。关闭后由 DSH 原生处理，隐藏连接标记并保留三项选择。旧版升级时保留原选择，总开关默认关闭。 |
+| **传输与加速** | 传输方式可选 WS 优先（默认）、WebSocket 或 SSE。即使选择 SSE 且不开加速，Codex 模式下仍由插件发送请求。加速模式可选禁用（默认）、Fast 或 Ultrafast。<br><a href="docs/screenshots/fast.webp"><img src="docs/screenshots/fast.webp" alt="高级设置内的 Codex 模式、传输、加速与远程压缩" width="300"></a> |
 | **远程压缩** | 在同一位置按渠道启用，默认禁用。自动压缩、`/compact` 和上下文超限恢复沿用 DSH 的触发时机，跳过本地工具结果裁剪与文本摘要。优先使用 Codex V2；仅当渠道明确拒绝 `compaction_trigger` 时改用 `/responses/compact`。远程失败时保留原历史，不回退到本地摘要。 |
-| **连接状态** | 模型名称左侧显示 WS 或 SSE。WS 优先模式下，首次请求前显示 WS，建连失败时回退至 SSE，随后显示实际传输方式。<br><a href="docs/screenshots/ws.webp"><img src="docs/screenshots/ws.webp" alt="会话连接状态实拍" width="300"></a> |
+| **连接状态** | 开启 Codex 模式后，模型名称左侧显示 WS 或 SSE。WS 优先模式下，首次请求前显示 WS，随后显示实际使用的传输方式。<br><a href="docs/screenshots/ws.webp"><img src="docs/screenshots/ws.webp" alt="会话连接状态实拍" width="300"></a> |
 
-远程压缩使用当前渠道的模型、地址和凭据。加密检查点随会话保存，仅在匹配原提供商、模型、端点和配置来源时回放。关闭开关后，已有检查点仍可回放，新压缩恢复 DSH 默认方式。
+远程压缩使用当前渠道的模型、地址和凭据。加密检查点随会话保存，仅在匹配原提供商、模型、端点和配置来源时回放。只关「远程压缩」仍能回放已有检查点；关闭「Codex 模式」后，DSH 原生请求只使用检查点中的可读文本。
+
+## WS 优先的恢复行为
+
+- 连接断开或换网后，下一次请求自动重建连接。新连接发送当前完整上下文（包括已有压缩检查点），不会使用上一条连接的响应 ID。
+- 对可恢复故障，默认最多重试 5 次，尊重服务器给出的等待时间。重试耗尽、握手返回 HTTP 426 或帧超过协商上限时，自动改用 HTTPS/SSE。该运行中的会话在同一渠道保持 SSE；新会话独立尝试 WS。
+- 已收到模型输出、工具调用或用量时，不自动重放该次生成。取消请求会一并取消重连和等待。
+- 手动选择 **WebSocket** 或 **SSE** 会固定协议，升级保留原选择。只有 **WS 优先** 使用上述自动降级策略。
+
+运行时无需安装 Codex CLI、Rust 或额外服务。
 
 ## Git 安装
 

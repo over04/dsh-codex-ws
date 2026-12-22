@@ -54,11 +54,11 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
   const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'codex-ws')
   const stored = readState(join(dir, 'state.json'))
   const rows = Array.isArray(stored.providers) ? stored.providers.map(value => ({
-    remoteCompact: false, ...record(value),
+    enabled: false, remoteCompact: false, ...record(value),
   })).filter(isProviderState) : []
   let saved = new Map<string, ProviderState>()
-  for (const { provider, transport, fast, remoteCompact } of rows) {
-    saved.set(provider, { provider, transport, fast, remoteCompact })
+  for (const { provider, enabled, transport, fast, remoteCompact } of rows) {
+    saved.set(provider, { provider, enabled, transport, fast, remoteCompact })
   }
   const status = createTransportStatus()
 
@@ -70,7 +70,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     if (legacy && routes.length) {
       legacy = false
       for (const { provider } of routes) saved.set(provider, {
-        provider, transport: isTransport(stored.transport) ? stored.transport : configuredTransport(config),
+        provider, enabled: false, transport: isTransport(stored.transport) ? stored.transport : configuredTransport(config),
         fast: stored.fast === true ? 'fast' : 'disabled', remoteCompact: false,
       })
       try { writeState(dir, saved) } catch { /* Retain the old file and retry persistence on the next edit. */ }
@@ -79,7 +79,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
   }
 
   function preferences(provider: string): ProviderState {
-    return saved.get(provider) ?? { provider, transport: configuredTransport(config), fast: 'disabled', remoteCompact: false }
+    return saved.get(provider) ?? { provider, enabled: false, transport: configuredTransport(config), fast: 'disabled', remoteCompact: false }
   }
   const publicState = (available: Route[]) => ({ providers: available.map(({ provider }) => preferences(provider)) })
 
@@ -110,11 +110,12 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         let body: unknown
         try { body = JSON.parse(await readBody(req)) } catch { /* invalid request */ }
         if (!isRecord(body) || typeof body.provider !== 'string' ||
-            !('transport' in body || 'fast' in body || 'remoteCompact' in body) ||
+            !('enabled' in body || 'transport' in body || 'fast' in body || 'remoteCompact' in body) ||
+            ('enabled' in body && typeof body.enabled !== 'boolean') ||
             ('remoteCompact' in body && typeof body.remoteCompact !== 'boolean') ||
             ('transport' in body && !isTransport(body.transport)) ||
             ('fast' in body && !isFastMode(body.fast)) ||
-            Object.keys(body).some(key => !['provider', 'transport', 'fast', 'remoteCompact'].includes(key))) {
+            Object.keys(body).some(key => !['provider', 'enabled', 'transport', 'fast', 'remoteCompact'].includes(key))) {
           sendJson(res, 400, { error: 'Expected a provider and valid Codex preferences' })
           return
         }
@@ -128,6 +129,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         // Preferences can be saved before the first Agent mounts a compression service.
         const previous = preferences(provider)
         const next = { ...previous }
+        if (typeof body.enabled === 'boolean') next.enabled = body.enabled
         if (isTransport(body.transport)) next.transport = body.transport
         if (isFastMode(body.fast)) next.fast = body.fast
         if (typeof body.remoteCompact === 'boolean') next.remoteCompact = body.remoteCompact
@@ -137,9 +139,9 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           return
         }
         saved = updated
-        if (previous.transport !== next.transport) {
-          if (next.transport !== 'auto') status.reset(provider, next.transport)
-          if (next.transport === 'sse') closeIdleSockets(provider, socketPool)
+        if (previous.enabled !== next.enabled || previous.transport !== next.transport) {
+          status.reset(provider, next.enabled && next.transport !== 'auto' ? next.transport : undefined)
+          closeIdleSockets(provider, socketPool)
         }
         sendJson(res, 200, publicState(available))
       },

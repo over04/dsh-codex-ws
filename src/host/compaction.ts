@@ -109,7 +109,9 @@ export function registerCompaction(
   lifetime: AbortSignal,
 ) {
   function selected(provider?: string) {
-    if (!provider || !preferences(provider).remoteCompact) return
+    if (!provider) return
+    const prefs = preferences(provider)
+    if (!prefs.enabled || !prefs.remoteCompact) return
     return routes().find(candidate => candidate.provider === provider)
   }
 

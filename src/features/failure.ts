@@ -28,14 +28,16 @@ export function safeMessage(value: unknown, secret?: string): string {
   return masked.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 500)
 }
 
-function retryDelay(headers: Fields) {
-  const ms = Number(headers['retry-after-ms'])
-  if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms)
+export function retryDelay(headers: Fields) {
+  const ms = headers['retry-after-ms']
+  if ((typeof ms === 'number' || typeof ms === 'string') && /^\d+(?:\.\d+)?$/.test(String(ms)) && Number.isFinite(Number(ms))) {
+    return Math.ceil(Number(ms))
+  }
   const raw = headers['retry-after']
   if (typeof raw !== 'string' && typeof raw !== 'number') return
-  const seconds = Number(raw)
-  const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(String(raw)) - Date.now()
-  if (Number.isFinite(delay) && delay > 0) return Math.ceil(delay)
+  const value = String(raw).trim()
+  const delay = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : /[A-Za-z]/.test(value) ? Date.parse(value) - Date.now() : NaN
+  if (Number.isFinite(delay)) return Math.max(0, Math.ceil(delay))
 }
 
 export function providerFailure(event: Fields, secret?: string): LlmFailure {
@@ -51,7 +53,7 @@ export function providerFailure(event: Fields, secret?: string): LlmFailure {
     code: classifyFailure(message, code, status),
     message: safeMessage(message, secret),
     ...(status ? { status } : {}),
-    ...(delay ? { providerRetryAfterMs: delay } : {}),
+    ...(delay !== undefined ? { providerRetryAfterMs: delay } : {}),
     ...(requestId && requestId.length <= 256 && (!secret || !requestId.includes(secret)) ? { requestId: ProviderRequestId(requestId) } : {}),
   }
 }
@@ -78,6 +80,9 @@ export function errorFinish(error: unknown, { aborted = false, secret = '' } = {
   const fields = record(error)
   const message = safeMessage(error instanceof Error ? error.message : error, secret)
   const failure = providerFailure({ type: 'error', message, code: fields.code, headers: fields.headers, status: fields.status }, secret)
+  if (fields.exhausted === true) {
+    return { type: 'finish', reason: { kind: 'error', failure: { ...failure, code: 'CODEX_RETRY_EXHAUSTED' } } }
+  }
   const localCode = nonempty(fields.code)
   if (localCode && ['STREAM_CLOSED', 'MALFORMED_RESPONSE', 'INVALID_REQUEST', 'UNSUPPORTED_OPTION', 'UNSUPPORTED_REASONING_EFFORT'].includes(localCode)) {
     return { type: 'finish', reason: { kind: 'error', failure: { message, code: localCode } } }

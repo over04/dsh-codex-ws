@@ -18,7 +18,8 @@ export interface ChatEntry {
 }
 
 /** Reuse Chat’s actual row, including its preview hooks and completed/error states. */
-export function registerProgress(slots: WebContext['slots'], React: typeof import('react'), chinese: () => boolean) {
+export function registerProgress(slots: WebContext['slots'], React: typeof import('react'), chinese: () => boolean,
+  useRemoteEnabled: (sessionId?: string) => boolean) {
   if (typeof slots?.entriesOfSlot !== 'function') return
   const name = 'conversation.chat.node'
   for (const key of ['compaction', 'manual-compaction']) {
@@ -33,7 +34,8 @@ export function registerProgress(slots: WebContext['slots'], React: typeof impor
           const running = key === 'compaction'
             ? data.kind === 'compaction-progress' && data.status === 'running'
             : data.command?.outcome === null && data.compaction === null
-          const query = running && sessionId && id ? new URLSearchParams({ sessionId, compaction: id }).toString() : null
+          const enabled = useRemoteEnabled(running ? sessionId : undefined)
+          const query = enabled && sessionId && id ? new URLSearchParams({ sessionId, compaction: id }).toString() : null
           const [remote, setRemote] = React.useState('')
           React.useEffect(() => {
             if (!query) return

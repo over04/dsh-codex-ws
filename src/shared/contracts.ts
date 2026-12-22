@@ -22,6 +22,7 @@ export function isFastMode(value: unknown): value is FastMode {
 }
 
 export interface Preferences {
+  enabled: boolean
   transport: Transport
   fast: FastMode
   remoteCompact: boolean
@@ -33,5 +34,6 @@ export interface ProviderState extends Preferences {
 
 export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
+    typeof value.enabled === 'boolean' &&
     isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean'
 }

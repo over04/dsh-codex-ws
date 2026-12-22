@@ -6,6 +6,7 @@ import { guardReplay, usageOf } from './failure.ts'
 import { eventUsage, hasResponseWork, nonempty, terminalType } from './wire.ts'
 import { ResponseStreamMapper, buildCreateBody, projectOptions, abortedFinish, errorFinish, type Projection } from './responses.ts'
 import { runTransport, TransportError, type RequestPath } from './transport.ts'
+import { turnKey } from './routing.ts'
 
 // Some host services (notably credential resolution) have no signal parameter.
 export async function whileActive<T>(pending: Promise<T>, signal?: AbortSignal) {
@@ -53,6 +54,7 @@ export async function* interceptedStream(
     let requestPath: RequestPath | undefined
     for await (const event of runTransport(settings, transport, {
       body, requestId, sessionId, provider, purpose, signal,
+      turnKey: transport === 'auto' && sessionId && !purpose ? turnKey(options.messages) : undefined,
       onTransport(mode, path) { requestPath = path; onTransport?.(mode, path) },
     })) {
       signal?.throwIfAborted()
@@ -97,11 +99,7 @@ export async function* interceptedStream(
       return
     }
     if (error instanceof TransportError && error.phase === 'connect' && transport === 'websocket') {
-      yield errorFinish(new TransportError(
-        error.message + ' — WebSocket 连接失败，可在「设置 → 模型」中将该渠道切换为 SSE 或 WebSocket 优先',
-        { code: error.code },
-      ), { secret })
-      return
+      error.message += ' — WebSocket 连接失败，当前渠道设为仅 WebSocket'
     }
     if (error instanceof TransportError) {
       workStarted ||= error.workStarted

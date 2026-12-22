@@ -18,7 +18,8 @@ export function poolKey(settings: Settings, sessionId?: string, provider?: strin
 }
 
 export function configFingerprint(body: CreateBody) {
-  const { input, ...config } = body
+  // Per-frame delivery and routing metadata are not part of model context.
+  const { input, client_metadata, stream_options, ...config } = body
   return fingerprint(config)
 }
 

@@ -144,7 +144,8 @@ test('branch selection, provider and purpose isolation, and WS-only fields', asy
   assert.equal(sent[2].body.previous_response_id, 'B')
   await run({ ...next, provider: 'b', body: { ...next.body, type: 'other', background: true, stream: true, previous_response_id: 'foreign' } })
   assert.equal(sent[3].body.type, 'response.create')
-  for (const field of ['stream', 'background', 'previous_response_id']) assert.ok(!(field in sent[3].body))
+  assert.equal(sent[3].body.stream, true)
+  for (const field of ['background', 'previous_response_id']) assert.ok(!(field in sent[3].body))
   await run({ ...next, purpose: 'compaction' })
   assert.equal(sent[4].body.previous_response_id, undefined)
   assert.equal(connections.length, 4)
@@ -488,7 +489,7 @@ test('consecutive done-only relay events can seed V2, incomplete streams cannot'
   }
 })
 
-test('only explicit unaccepted expiry is replayed once on a fresh connection', async () => {
+test('expiry uses the WS retry budget, never a stale ID on reconnect', async () => {
   const expired = { type: 'error', status: 400, error: { code: 'websocket_connection_limit_reached' } }
   install(deliver(snapshot('r1', 'first')), deliver(expired), deliver(snapshot('r2', 'new')),
     deliver(expired), deliver(expired), deliver({ type: 'response.created', response: { id: 'a' } }, expired))
@@ -499,8 +500,8 @@ test('only explicit unaccepted expiry is replayed once on a fresh connection', a
   assert.equal(sent[2].body.previous_response_id, undefined)
   assert.deepEqual(sent[2].body.input, next.body.input)
   assert.notEqual(sent[1].socket, sent[2].socket)
-  assert.deepEqual(await run(), [expired])
   assert.equal((await run()).length, 2)
+  assert.equal(sent.at(-1).body.previous_response_id, undefined)
   assert.equal(sent.length, 6)
 })
 
@@ -509,8 +510,8 @@ test('invalid frames, mismatched ids and idle timeouts retire the socket, even w
   install(deliver('{', ok), deliver({ type: 'response.created', response: { id: 'r1' } }, ok),
     deliver({ ...ok, stream_id: 'unexpected' }), () => {}, s => s.close())
   for (const error of [/Invalid WebSocket JSON/, /id changed/, /stream id/]) await assert.rejects(run(), error)
-  await assert.rejects(Array.fromAsync(runTransport({ ...settings, streamIdleTimeoutMs: 8 }, 'auto', req)), /idle timeout/)
-  const stream = interceptedStream(options, async () => ({ settings, transport: 'auto' }), {})
+  await assert.rejects(Array.fromAsync(runTransport({ ...settings, streamIdleTimeoutMs: 8 }, 'websocket', req)), /idle timeout/)
+  const stream = interceptedStream(options, async () => ({ settings, transport: 'websocket' }), {})
   const chunks = await Array.fromAsync(stream)
   assert.equal(chunks.length, 1)
   assert.equal(chunks[0].reason.failure.code, 'STREAM_CLOSED')
@@ -711,14 +712,21 @@ test('an explicit missing-id error with partial output does not permit a replay'
   assert.equal(sent.length, 2)
 })
 
-test('a failed recovery connection never adds a third HTTP request in auto mode', async () => {
+test('a refused ID followed by handshake failure can recover with the entire input over HTTP', async () => {
   install(deliver(snapshot('r1', 'first')), deliver({ type: 'error', error: { code: 'previous_response_not_found' } }))
   await run()
   globalThis.WebSocket = class { constructor() { throw Error('reconnect failed') } }
   let http = 0
-  globalThis.fetch = async () => { http++; return new Response('') }
-  await assert.rejects(run(extend('r1', 'first')), /reconnect failed/)
-  assert.equal(http, 0)
+  const next = extend('r1', 'first')
+  globalThis.fetch = async (_, init) => {
+    http++
+    const body = JSON.parse(init.body)
+    assert.deepEqual(body.input, next.body.input)
+    assert.equal(body.previous_response_id, undefined)
+    return new Response('data: ' + JSON.stringify(snapshot('http', 'ok')) + '\n\n')
+  }
+  assert.deepEqual(await run(next), [snapshot('http', 'ok')])
+  assert.equal(http, 1)
 })
 
 test('cancellation while a DSH credential is pending terminates without opening a socket', { timeout: 1000 }, async () => {
@@ -745,4 +753,185 @@ test('switching a provider to SSE leaves other providers and their continuations
   assert.equal(sent[2].socket, connections[1])
   assert.equal(sent[2].body.previous_response_id, 'b')
   assert.deepEqual(seen, ['websocket'])
+})
+
+test('WS first: prewarm contains only the prefix; routing is scoped to the tool round, never the next user', async () => {
+  const developer = { role: 'developer', content: 'stable' }
+  const first = { ...req, body: { prompt_cache_key: 'same', input: [developer, ...req.body.input] } }
+  const meta = value => ({ type: 'response.metadata', headers: { 'X-Codex-Turn-State': value } })
+  const done = (id, output) => ({ type: 'response.completed', response: { id, output } })
+  const call = { type: 'function_call', call_id: 'call', name: 'sum', arguments: '{}' }
+  const result = { type: 'function_call_output', call_id: 'call', output: '42' }
+  const answer = snapshot('answer', 'ok')
+  install(deliver(meta('route-A'), done('warm', [])), deliver(meta('ignored'), done('r1', [call])),
+    deliver(answer), deliver(snapshot('next', 'fine')))
+  assert.deepEqual(await run(first), [meta('ignored'), done('r1', [call])])
+  const follow = { ...first.body, input: [...first.body.input, call, result] }
+  await run({ ...first, body: follow })
+  await run({ ...first, body: { ...follow, input: [...follow.input, ...answer.response.output, ...req.body.input] } })
+  assert.equal(connections.length, 1)
+  const frames = sent.map(entry => entry.body)
+  assert.deepEqual(frames.map(b => b.previous_response_id), [undefined, 'warm', 'r1', 'answer'])
+  assert.deepEqual(frames.map(b => b.generate), [false, undefined, undefined, undefined])
+  assert.deepEqual(frames.map(b => b.input), [[developer], req.body.input, [result], req.body.input])
+  assert.deepEqual(frames.map(b => b.client_metadata['x-codex-turn-state']), [undefined, 'route-A', 'route-A', undefined])
+})
+
+test('a refused warmup is discarded; a new socket receives the whole logical input exactly once', async () => {
+  const body = { prompt_cache_key: 'same', input: [{ role: 'developer', content: 'rules' }, ...req.body.input] }
+  install(deliver({ type: 'error', status: 400, error: { message: 'unsupported generate' } }), deliver(snapshot('ok', 'done')))
+  assert.deepEqual(await run({ ...req, body }), [snapshot('ok', 'done')])
+  assert.equal(connections.length, 2)
+  assert.equal(sent[0].body.generate, false)
+  assert.equal(sent[1].body.previous_response_id, undefined)
+  assert.deepEqual(sent[1].body.input, body.input)
+  assert.equal(sent[1].body.generate, undefined)
+})
+
+test('a recoverable stale socket reconnects with full input; the next turn continues from the new baseline', async () => {
+  const seen = []
+  const first = snapshot('old', 'first')
+  const second = snapshot('fresh', 'second')
+  install(deliver(first), s => { s.message({ type: 'response.created', response: { id: 'lost' } }); s.close() },
+    deliver(second), deliver(snapshot('third', 'ok')))
+  await run()
+  const next = extend('old', 'first')
+  assert.deepEqual(await run({ ...next, onTransport: (_, path) => seen.push(path) }), [second])
+  assert.deepEqual(seen, ['ws-delta', 'ws-retry'])
+  assert.equal(connections[0].readyState, 3)
+  assert.deepEqual(sent[2].body.input, next.body.input)
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  await run({ ...req, body: { input: [...next.body.input, ...second.response.output, ...req.body.input] } })
+  assert.equal(sent[3].body.previous_response_id, 'fresh')
+  assert.deepEqual(sent[3].body.input, req.body.input)
+})
+
+test('fallback is sticky per session and route, carries turn state once and clears on route reset', async () => {
+  const root = {}
+  let mount = mountSocketPool(root)
+  const http = []
+  const call = (request = req, extra = {}) => Array.fromAsync(runTransport(
+    { ...settings, streamMaxRetries: 0, socketPool: mount.pool, ...extra }, 'auto', request))
+  install(s => { s.message({ type: 'response.metadata', headers: { 'X-CODEX-TURN-STATE': 'a' } }); s.close() },
+    ...['other session', 'title', 'rotated', 'reset'].map(label => deliver(snapshot(label, 'ok'))))
+  globalThis.fetch = async (_, init) => {
+    http.push(init)
+    return new Response('data: ' + JSON.stringify(snapshot('http', 'ok')) + '\n\n')
+  }
+  await call()
+  mount.dispose()
+  mount = mountSocketPool(root)
+  await call()
+  await call({ ...req, sessionId: 'another' })
+  await call({ ...req, purpose: 'session-title' })
+  await call(req, { apiKey: 'rotated' })
+  await call()
+  assert.equal(http.length, 3)
+  assert.deepEqual(http.map(r => r.headers['x-codex-turn-state']), ['a', undefined, undefined])
+  assert.equal(connections.length, 4)
+  closeIdleSockets('a', mount.pool)
+  await call()
+  assert.equal(connections.length, 5)
+  closeIdleSockets(undefined, mount.pool)
+  mount.dispose()
+})
+
+test('a stream idle timeout can reconnect, but an abort during retry-after never opens another socket', async () => {
+  const control = new AbortController()
+  const limited = { type: 'error', status: 429, headers: { 'retry-after-ms': '60000' }, error: { code: 'rate_limit_exceeded' } }
+  install(() => {}, deliver(snapshot('fresh', 'ok')), s => { s.message(limited); setImmediate(() => control.abort()) })
+  assert.deepEqual(await Array.fromAsync(runTransport({ ...settings, streamIdleTimeoutMs: 8 }, 'auto', req)), [snapshot('fresh', 'ok')])
+  await assert.rejects(run({ ...req, signal: control.signal }), /aborted/)
+  assert.equal(connections.length, 2)
+  assert.equal(connections[1].readyState, 3)
+})
+
+test('auto owns the complete retry budget; a terminal failure cannot start the DSH normal loop again', async () => {
+  const error = { type: 'error', status: 503, error: { code: 'server_error', message: 'offline' }, headers: { 'retry-after-ms': '1' } }
+  install(...Array.from({ length: 6 }, () => deliver(error)))
+  let posts = 0
+  globalThis.fetch = async () => {
+    posts++
+    return Response.json({ error: error.error }, { status: 503, headers: { 'retry-after-ms': '1', 'x-request-id': 'final' } })
+  }
+  const chunks = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport: 'auto' }), {}))
+  const failure = chunks.at(-1).reason.failure
+  assert.equal(failure.code, 'CODEX_RETRY_EXHAUSTED')
+  assert.equal(failure.status, 503)
+  assert.equal(failure.requestId, 'final')
+  assert.equal(connections.length, 6)
+  assert.equal(posts, 6)
+})
+
+test('auto never replays after usage, an item or a partial output, even on connection loss', async () => {
+  for (const event of [{ type: 'response.created', usage: { input_tokens: 4 } },
+    { type: 'response.output_text.delta', delta: 'text' }, { type: 'response.output_item.added', item: { type: 'function_call' } }]) {
+    const before = connections.length
+    install(s => { s.message(event); s.close() })
+    await assert.rejects(run(), /closed/)
+    assert.equal(connections.length, before + 1)
+  }
+})
+
+test('auto: /compact, 70 minute sleep, first handshake fails, new socket replays only the new window', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  const config = { ...settings, transport: 'auto' }
+  const generate = messages => Array.fromAsync(interceptedStream({ ...options, messages },
+    async () => ({ settings: config, transport: 'auto' }), {}))
+  install(deliver(snapshot('before', 'ok')), deliver(compacted), deliver(snapshot('new', 'done')), deliver(snapshot('last', 'end')))
+  await generate(options.messages)
+  const assistant = text => ({ role: 'assistant', content: [{ type: 'text', text }] })
+  const result = await remoteSummary(config, { ...options, purpose: 'compaction', messages: [...options.messages, assistant('ok')] }, {})
+  assert.equal(result.summary[0].codexWs.requestPath, 'ws-delta')
+  assert.equal(sent[1].body.previous_response_id, 'before')
+  t.mock.timers.tick(70 * 60_000)
+  const Socket = globalThis.WebSocket
+  let lost = 0
+  globalThis.WebSocket = class extends Socket {
+    constructor(...args) {
+      super(...args)
+      if (!lost++) {
+        // Fail synchronously with the scheduled open; open is not yet usable.
+        queueMicrotask(() => this.dispatchEvent(new Event('error')))
+      }
+    }
+  }
+  const window = [{ role: 'user', source: { kind: 'compact-checkpoint' }, content: result.summary }, ...options.messages]
+  const first = await generate(window)
+  assert.equal(first.at(-1).replayState.response.codexWsPath, 'ws-retry')
+  assert.equal(lost, 2)
+  assert.equal(connections[0].readyState, 3)
+  assert.equal(connections[1].readyState, 3)
+  assert.equal(sent[2].body.generate, undefined)
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  assert.deepEqual(sent[2].body.input, [...result.summary[0].codexWs.output, ...sent[0].body.input])
+  await generate([...window, assistant('done'), ...options.messages])
+  assert.equal(sent[3].body.previous_response_id, 'new')
+  assert.deepEqual(sent[3].body.input, sent[0].body.input)
+  assert.equal(sent.length, 4)
+})
+
+test('WS first: a compact retry and HTTP switch keep the exact trigger and set the chat fallback', async () => {
+  const config = { ...settings, transport: 'auto', streamMaxRetries: 1 }
+  const generate = messages => Array.fromAsync(interceptedStream({ ...options, messages },
+    async () => ({ settings: config, transport: 'auto' }), {}))
+  install(deliver(snapshot('initial', 'ok')), s => s.close(), s => s.close())
+  const requests = []
+  globalThis.fetch = async (_, init) => {
+    requests.push(JSON.parse(init.body))
+    const event = requests.length === 1 ? compacted : snapshot('http', 'ok')
+    return new Response('data: ' + JSON.stringify(event) + '\n\n')
+  }
+  await generate(options.messages)
+  const messages = [...options.messages, { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }]
+  const result = await remoteSummary(config, { ...options, messages, purpose: 'compaction' }, {})
+  assert.equal(result.summary[0].codexWs.requestPath, 'sse')
+  assert.equal(sent[1].body.previous_response_id, 'initial')
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  assert.deepEqual(requests[0].input, sent[2].body.input)
+  assert.deepEqual(requests[0].input.at(-1), { type: 'compaction_trigger' })
+  const answer = await generate([{ role: 'user', source: { kind: 'compact-checkpoint' }, content: result.summary }, ...options.messages])
+  assert.equal(answer.at(-1).replayState.response.codexWsPath, 'sse')
+  assert.equal(requests.length, 2)
+  assert.equal(sent.length, 3)
 })

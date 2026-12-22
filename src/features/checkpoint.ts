@@ -54,10 +54,6 @@ function checkpointData(message: MessageLike) {
   }
 }
 
-export function hasCheckpoint(message: MessageLike) {
-  return checkpointData(message) !== undefined
-}
-
 export function replayCheckpoint(message: MessageLike, route: ReplayRoute, userItems?: Fields[]): Fields[] | undefined {
   const data = checkpointData(message)
   if (!data || data.provider !== route.provider || data.model !== route.model || data.endpoint !== endpoint(route) ||

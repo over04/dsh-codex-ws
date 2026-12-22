@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "Choose WS first, WebSocket or SSE, set Fast or Ultrafast, and enable Codex remote compaction per OpenAI Responses provider."
+    "description": "Enable Codex mode in each provider’s advanced settings to configure WS first, WebSocket or SSE, speed and remote compaction. Off by default."
   }
 }

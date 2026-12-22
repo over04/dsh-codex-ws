@@ -40,7 +40,7 @@ export function createTransportStatus() {
     const query = new URLSearchParams(req.url?.split('?')[1])
     const sessionId = query.get('sessionId')
     const compaction = query.get('compaction')
-    if (sessionId && compaction) {
+    if (sessionId && compaction && providers.some(row => row.enabled && row.remoteCompact)) {
       const key = JSON.stringify([sessionId, compaction])
       openStream(res, remote.has(key))
       progress.set(res, key)
@@ -49,7 +49,7 @@ export function createTransportStatus() {
     }
     const provider = query.get('provider')
     const model = query.get('model')
-    if (!sessionId || !provider || !model || !providers.some(row => row.provider === provider && row.transport === 'auto')) {
+    if (!sessionId || !provider || !model || !providers.some(row => row.enabled && row.provider === provider && row.transport === 'auto')) {
       res.statusCode = 204
       res.end()
       return
@@ -77,13 +77,13 @@ export function createTransportStatus() {
     }
   }
 
-  function reset(provider: string, mode: ActiveTransport) {
+  function reset(provider: string, mode?: ActiveTransport) {
     for (const [key, value] of recent) {
       if (value.provider === provider) recent.delete(key)
     }
     // A different browser may have changed this provider from auto to a fixed transport.
     for (const [res, target] of viewers) {
-      if (target.provider === provider) res.end('data: ' + mode + '\n\n')
+      if (target.provider === provider) res.end(mode ? 'data: ' + mode + '\n\n' : undefined)
     }
   }
 

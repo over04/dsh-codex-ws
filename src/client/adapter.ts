@@ -41,13 +41,23 @@ declare global {
     __ModuleLoader__?: {
       load(entry: {
         id: string
-        factory(require: (name: 'react') => typeof import('react')): {
+        factory(require: {
+          (name: 'react'): typeof import('react')
+          (name: 'react-dom'): { createPortal(children: import('react').ReactNode, target: Element): ReactElement }
+        }): {
           inject: string[]
           apply(ctx: WebContext): void
         }
       }): void
     }
   }
+}
+
+export function sessionDirectory(ctx: WebContext, sessionId: unknown): StatusProps {
+  if (typeof sessionId !== 'string' || !sessionId) return {}
+  try {
+    return { sessionId, directory: ctx.modelDirectories.directoryFor(sessionId).store }
+  } catch { return {} } // A session may detach while the view is unmounting.
 }
 
 export function registerViews(ctx: WebContext, Card: (props: CardProps) => ReactElement | null,
@@ -59,13 +69,7 @@ export function registerViews(ctx: WebContext, Card: (props: CardProps) => React
   const right = 'conversation.input.right'
   slots.inject(right, () => slots.register<StatusProps>({
     name: right, id: 'codex-ws-status', order: 1000,
-    inject(sessionId) {
-      if (typeof sessionId !== 'string') return {}
-      try {
-        const directory = ctx.modelDirectories.directoryFor(sessionId).store
-        return { sessionId, directory }
-      } catch { return {} } // A session may detach while its composer is unmounting.
-    },
+    inject: sessionId => sessionDirectory(ctx, sessionId),
   }, Status))
 
   ctx.effect(() => {

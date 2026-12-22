@@ -4,7 +4,6 @@ import { createRuntime } from './host/runtime.ts'
 import { registerStateRoute } from './host/state.ts'
 import { interceptedStream } from './features/stream.ts'
 import { mountSocketPool } from './features/transport.ts'
-import { hasCheckpoint } from './features/checkpoint.ts'
 import { registerCompaction } from './host/compaction.ts'
 import type { Route } from './host/providers.ts'
 import type { Projection } from './features/responses.ts'
@@ -56,15 +55,12 @@ export function apply(ctx: HostContext, config: unknown) {
    * checkpointing, …) stay outside this veto and keep running.
    */
   ctx.on('llm/stream', (options, next) => {
-    const route = routes().find(candidate => candidate.provider === options?.provider)
-    if (route === undefined) return next()
-    // Fail closed for incomplete overrides or unavailable inherited configuration.
-    // Never silently change endpoint, account, or requested transport.
+    // Off means no projection, checkpoint replay, credentials or network calls by this plugin.
     const { provider, model } = options
     const settings = preferences(provider)
-    // Existing windows still need lossless replay after the user turns future compaction off.
-    if (settings.transport === 'sse' && settings.fast === 'disabled' && !settings.remoteCompact &&
-        !options.messages?.some(hasCheckpoint)) return next()
+    if (!settings.enabled) return next()
+    const route = routes().find(candidate => candidate.provider === provider)
+    if (!route) return next()
     const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal
     return interceptedStream({ ...options, signal }, () => runtime(route, settings),
       projection(route, model, signal), settings.transport === 'auto' ? observe(options) : undefined)

@@ -60,6 +60,19 @@ try {
     get: name => name === 'credentials' ? { resolve: async ref => ref === 'RELAY_KEY' ? { value: key } : undefined } : undefined,
   }, { transport: 'websocket' })
 
+  const mode = async enabled => {
+    const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
+    await handler({ method: 'POST', on(event, cb) {
+      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider, enabled })))
+      if (event === 'end') cb()
+    } }, res)
+    assert.equal(res.statusCode, 200)
+    assert.equal(res.body.providers.find(row => row.provider === provider).enabled, enabled)
+  }
+  const bypass = () => ctx.waterfall('llm/stream', { provider, model, messages: [] }, () => 'native')
+  assert.equal(await bypass(), 'native')
+  await mode(true)
+
   async function run(messages, options = {}) {
     const signal = options.signal ?? AbortSignal.timeout(4000)
     const prepared = await llm.prepareCall({ provider, model }, signal)
@@ -168,15 +181,19 @@ try {
   const failure = { type: 'error', status: 503, error: { code: 'server_error', message: 'server unavailable' } }
   const used = { input_tokens: 90000, input_tokens_details: { cached_tokens: 80000 }, output_tokens: 4 }
   const beforeFailures = requests.length
-  actions.push(send(failure), send({ type: 'response.in_progress', response: { usage: used } }, failure))
+  actions.push(send(failure), send(completed('recovered', [message('ok')])),
+    send({ type: 'response.in_progress', response: { usage: used } }, failure))
   const unmetered = await run([user('preflight')])
-  assert.ok(policy.retryableCodes.includes(unmetered.finish.failure.code))
+  assert.equal(unmetered.finish.kind, 'stop')
+  assert.notEqual(requests[beforeFailures].socket, requests[beforeFailures + 1].socket)
   const metered = await run([user('metered')])
   assert.equal(metered.finish.failure.code, 'CODEX_REPLAY_BLOCKED')
   assert.ok(!policy.retryableCodes.includes(metered.finish.failure.code))
   assert.equal(metered.usage.cacheReadTokens, 80000)
   assert.equal(metered.usage.inputTokens, 10000)
-  assert.equal(requests.length, beforeFailures + 2)
+  assert.equal(requests.length, beforeFailures + 3)
+  await mode(false)
+  assert.equal(await bypass(), 'native')
   console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'llm/stream, tool/metadata recovery, key rotation, speed tiers and metered retry guard passed')
 } finally {
   for (const dispose of disposers.reverse()) await dispose()

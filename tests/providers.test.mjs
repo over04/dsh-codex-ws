@@ -82,8 +82,12 @@ for (const provider of ['openai', 'alpha', 'beta']) {
 }
 const stateResponse = await state('GET')
 assert.deepEqual(stateResponse.providers, ['openai', 'alpha', 'beta'].map(provider => ({
-  provider, transport: 'sse', fast: 'fast', remoteCompact: false,
+  provider, enabled: false, transport: 'sse', fast: 'fast', remoteCompact: false,
 })))
+for (const { provider } of stateResponse.providers) {
+  assert.equal(listener({ provider, model: 'test', messages: [] }, () => 'native'), 'native')
+  await state('POST', { provider, enabled: true })
+}
 assert.deepEqual(resolvedRefs, [], 'opening settings must not resolve credentials')
 assert.equal(listener({ provider: 'completions', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
 assert.equal(JSON.stringify(stateResponse).includes('secret'), false, 'public state never serializes credentials')
@@ -131,7 +135,10 @@ await state('POST', { provider: 'alpha', transport: 'websocket', fast: 'disabled
 const wsStream = listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native')
 assert.equal(typeof wsStream[Symbol.asyncIterator], 'function', 'WS handles a non-GPT model on a compatible channel')
 await state('POST', { provider: 'alpha', transport: 'sse', fast: 'disabled' })
-assert.equal(listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native'), 'native', 'plain SSE keeps the native adapter')
+assert.equal(typeof listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native')[Symbol.asyncIterator], 'function')
+await state('POST', { provider: 'alpha', enabled: false })
+assert.equal(listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native'), 'native', 'off restores the native adapter')
+await state('POST', { provider: 'alpha', enabled: true })
 await state('POST', { provider: 'alpha', transport: 'sse', fast: 'fast' })
 
 const overrideRequests = []
