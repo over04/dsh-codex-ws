@@ -15,8 +15,12 @@ const dir = join(home, 'demo')
 await mkdir(dir, { recursive: true })
 const root = fileURLToPath(new URL('..', import.meta.url))
 const spec = process.env.DSH_PLUGIN_SPEC ?? root
+const powerOnly = process.argv[3] === '--power'
+const skin = powerOnly ? process.argv[4] : undefined
 const env = { ...process.env, DEMO_PROVIDER_KEY: 'offline-test-only' }
-execFileSync(process.execPath, [cli, 'plugin', '--profile', 'web', 'add', spec, '--store-dir', store, '--ignore-scripts'], { env, cwd: dir })
+for (const plugin of [spec, skin].filter(Boolean)) {
+  execFileSync(process.execPath, [cli, 'plugin', '--profile', 'web', 'add', plugin, '--store-dir', store, '--ignore-scripts'], { env, cwd: dir })
+}
 const { WebSocketServer } = createRequire(cli)('ws')
 const sockets = new WebSocketServer({ noServer: true })
 const requests = []
@@ -53,10 +57,10 @@ await writeFile(patch, `- id: agent-default-model
         api: openai-responses
         models:
           - id: custom-model
-            name: Custom Model
+            name: ${powerOnly ? '6.3 Astra' : 'Custom Model'}
             contextWindow: 128000
             maxTokens: 1024
-            reasoningEfforts: { low: low, high: high }
+            reasoningEfforts: { low: low, medium: medium, high: high, xhigh: xhigh, max: max }
           - id: second-model
             name: Second Model
             contextWindow: 128000
@@ -94,7 +98,7 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  for (const mode of ['desktop', 'mobile']) {
+  for (const mode of powerOnly ? ['desktop'] : ['desktop', 'mobile']) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
       locale: 'zh-CN', colorScheme: 'light',
@@ -138,10 +142,11 @@ try {
       await click(modelTrigger)
       const switchFor = checked => page.getByRole('switch', { name: 'Persistent', exact: true, checked, disabled: false })
       await switchFor(!enabled).waitFor()
-      if (enabled) await effort.waitFor()
+      const slider = page.locator('.cw-power:visible').getByRole('slider')
+      if (enabled) assert.ok(await slider.isEnabled())
       await click(menuToggle)
       await switchFor(enabled).waitFor()
-      await effort.waitFor({ state: enabled ? 'hidden' : 'visible' })
+      assert.equal(await slider.isDisabled(), enabled)
       assert.ok(await menuToggle.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
       if (enabled) await save(menuToggle.locator('xpath=ancestor::*[@role="menu"][1]'), 'persistent-menu')
       await click(modelTrigger)
@@ -209,6 +214,53 @@ try {
         await welcome.waitFor({ state: 'hidden' })
       }
       await input.waitFor()
+      if (powerOnly) {
+        await page.evaluate(async () => {
+          for (const patch of [{ enabled: true }, { model: 'custom-model', allowPersistent: true }]) {
+            const response = await fetch('codex-ws/state', { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ provider: 'demo-relay', ...patch }) })
+            if (!response.ok) throw Error('Could not prepare the power-picker fixture')
+          }
+          window.dispatchEvent(new Event('focus'))
+        })
+        await badge.waitFor()
+        const trigger = skin ? page.locator('.dsh-claude-effort-btn:visible').first() : card.getByRole('button', { name: /6.3 Astra/ })
+        await click(trigger)
+        const picker = page.locator('.cw-power:visible').first()
+        await picker.waitFor()
+        const range = picker.getByRole('slider')
+        const infinity = picker.getByRole('switch', { name: 'Persistent' })
+        const surface = picker.locator(skin ? 'xpath=ancestor::*[contains(@class,"dsh-claude-effort-popover")][1]' : 'xpath=ancestor::*[@role="menu"][1]')
+        const levels = picker.locator('.cw-point')
+        assert.equal(await picker.getAttribute('data-surface'), skin ? 'effort' : 'native')
+        assert.equal(await levels.count(), 5)
+        await picker.getByRole('slider', { disabled: false }).waitFor()
+        await range.press('End')
+        await picker.getByText('最高', { exact: true }).waitFor()
+        await picker.getByRole('slider', { disabled: false }).waitFor()
+        const rect = await range.boundingBox()
+        await range.click({ position: { x: 13 + (rect.width - 26) * 0.75, y: 17 } })
+        await picker.getByText('极高', { exact: true }).waitFor()
+        await picker.getByRole('slider', { disabled: false }).waitFor()
+        await save(surface, 'effort')
+        await click(infinity)
+        await picker.getByText('Persistent', { exact: true }).waitFor()
+        assert.ok(await range.isDisabled())
+        assert.ok(await picker.locator('.cw-star').count() >= 20)
+        assert.ok(await picker.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
+        await save(surface, 'persistent')
+        await click(infinity)
+        await picker.getByText('极高', { exact: true }).waitFor()
+        await click(picker.locator('.cw-reset'))
+        await picker.getByRole('slider', { disabled: false }).waitFor()
+        assert.notEqual(await range.getAttribute('aria-valuetext'), '极高')
+        await click(picker.locator('.cw-model'))
+        if (skin) await page.locator('.dsh-claude-model-popover[data-open=true]').first().waitFor()
+        else await page.getByRole('menuitemradio', { name: /Second Model/ }).waitFor()
+        assert.deepEqual(errors, [])
+        console.log(mode, skin ? 'Claude' : 'DSH', 'levels, pointer, Persistent, restore, reset and model navigation passed')
+        continue
+      }
       assert.equal(await badge.count(), 0)
       assert.equal(await card.locator('.dsh-codex-ws-btn').count(), 0)
       await openSettings()
@@ -344,6 +396,8 @@ try {
       console.log(mode, 'native fold, model opt-in, Persistent menu, protocol filter, reload, status and restore passed')
     } catch (error) {
       console.log('UI errors', errors, 'handshakes', handshakes, 'requests', requests.map(r => r.method))
+      if (powerOnly) console.log(await page.locator('.cw-power, .dsh-claude-effort-btn, .dsh-claude-effort-popover').evaluateAll(nodes =>
+        nodes.map(n => [n.className, n.dataset.surface, n.offsetWidth, n.offsetHeight, n.querySelector('.cw-title')?.textContent, n.querySelectorAll('.cw-point').length])))
       console.log((await page.locator('body').ariaSnapshot()).slice(-1300))
       throw error
     } finally { await page.close() }

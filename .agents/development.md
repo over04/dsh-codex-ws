@@ -9,7 +9,7 @@
 - [传输](../src/features/transport.ts)在 WS 优先模式使用会话级恢复，显式 WebSocket 和 SSE 固定协议。连接按渠道、端点、凭据、会话、用途及实际握手身份隔离。完成后到达的连接级限额通知可以忽略，其他意外帧淘汰连接。
 - [Web 适配](../src/client/adapter.ts)在 `settings.models.provider-card` 插槽内取得当前行。两个版本没有独立的高级设置插槽，[界面](../src/client/index.ts)用宿主 React Portal 挂载到该行的原生折叠区（新版 FoldSection，旧版 details），跟随编辑器挂载、折叠和草稿协议；卸载断开行内观察器。
 - [状态路由](../src/host/state.ts)按提供商 ID 保存 `enabled` 和三个独立偏好。旧记录缺失 `enabled` 时按关闭处理，改变选项不会隐式开启。关闭或切换协议时按渠道清理连接和传输状态，已提交请求沿用发起时的配置。
-- Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[卡片与菜单](../src/client/persistent.ts)分别复用模型展开区与 `conversation.input.model.options`，使用同一会话状态流同步开关，不写宿主的普通推理档位。
+- Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[卡片与菜单](../src/client/persistent.ts)复用模型展开区和 `conversation.input.model.options`。在[推理面板](../src/client/power.ts)中，滑杆与重置使用会话模型目录的 `select`，切换 ∞ 不覆盖普通档位。[主题适配](../src/client/theme-bridge.ts)只在当前输入框有独立推理入口时挂载，不修改主题文件。
 - 持续推理使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，确保 WS 增量、断线全量和 SSE 的顺序一致，不作为本地工具执行。
 - 会话在 `conversation.input.right` 读取 `modelDirectories` 的当前选择。只在该提供商开启 Codex 模式时显示标记，远程压缩进度订阅还要求启用远程压缩。WS 优先模式通过[状态流](../src/host/status.ts)显示实际传输方式，忽略标题等辅助请求。
 
@@ -43,6 +43,7 @@
 - [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
+- 只验证推理面板：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs 输出目录 --power`。最后可再传本机 `dsh-claude-style` 的包目录，在临时配置中联调独立推理弹窗。
 - `tests/probe.mjs` 和[续接实测](../tests/continuation-live.mjs)会发送真实请求并可能计费，默认测试不执行。仅在配置专用 `CODEX_WS_TEST_BASE_URL`、`CODEX_WS_TEST_API_KEY` 后运行 `node tests/continuation-live.mjs gpt-6.3-astra --compact`。正常 V2 路径发 5 次合成请求：首次、预热后对话、手动压缩、新窗口首轮、再次续接。打印每段路径和计数，首次以外读数为零或缺失均报错。
 - 将 `--compact` 换成 `--reinstall`（同宿主交接）或 `--reconnect`（先断开连接）单独验证，正常情况下压缩阶段应分别是 `ws-delta` 和 `ws-restored`。探针只操作测试进程的连接，不重装用户实际插件。
 

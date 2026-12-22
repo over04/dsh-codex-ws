@@ -1,5 +1,6 @@
 import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
 import { createPersistentControls, modelSeats, modeQuery, persistentStyles, type ModelSeat } from './persistent.ts'
+import type { PowerProps } from './power.ts'
 import { registerProgress } from './progress.ts'
 import { allowsPersistent, FAST_MODES, TRANSPORTS, record, type ActiveTransport, type PreferencePatch } from '../shared/contracts.ts'
 
@@ -57,7 +58,7 @@ window.__ModuleLoader__?.load({
     const store = createProviderStore()
     const useProviders = () => useSyncExternalStore(store.subscribe, store.getSnapshot)
     const chinese = () => document.documentElement.lang.toLowerCase().startsWith('zh')
-    const controls = createPersistentControls(React, chinese)
+    const controls = createPersistentControls(React, chinese, (node, target) => require('react-dom').createPortal(node, target))
 
     // The provider-card seat is outside the form. Portal into this row's native
     // fold body, so DSH owns folding, keyboard handling and editor lifetime.
@@ -147,7 +148,8 @@ window.__ModuleLoader__?.load({
         error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 
-    function LiveStatus({ query, fixed, modes }: { query: string; fixed?: ActiveTransport; modes: boolean }) {
+    function LiveStatus({ query, fixed, power }: { query: string; fixed?: ActiveTransport; power?: PowerProps }) {
+      const modes = !!power
       const [active, setActive] = useState<ActiveTransport>(fixed ?? 'websocket')
       const persistent = controls.useMode(query)
       useEffect(() => {
@@ -161,7 +163,13 @@ window.__ModuleLoader__?.load({
         }
         return () => { stream.close(); controls.update(query) }
       }, [query, modes, fixed])
-      return h(Badge, { active: fixed ?? active, auto: !fixed, persistent })
+      return h(React.Fragment, null, h(Badge, { active: fixed ?? active, auto: !fixed, persistent }),
+        persistent && h('style', null, `
+          [data-composer-card]:has(.cw-persistent-on) button[aria-haspopup="menu"] > span:has(> [data-model-id][data-provider-id]) + span:not(:has(*)),
+          [data-composer-card]:has(.cw-persistent-on) .dsh-claude-effort-btn-label { display:none }
+          [data-composer-card]:has(.cw-persistent-on) .dsh-claude-effort-btn::after { content:"∞"; font-size:16px }
+        `),
+        power && h(controls.ThemeBridge, { ...power, active: persistent }))
     }
 
     function Badge({ active, auto, persistent }: { active: ActiveTransport; auto?: boolean; persistent?: boolean }) {
@@ -184,27 +192,28 @@ window.__ModuleLoader__?.load({
       const providers = useSyncExternalStore(sessionId ? store.subscribe : noopSubscribe, store.getSnapshot)
       const snapshot = useSyncExternalStore(directory?.subscribe ?? noopSubscribe, directory?.getSnapshot ?? empty)
       const { provider, model } = record(record(snapshot).current)
-      return { row: providers.find(item => item.provider === provider && item.enabled), model }
+      return { row: providers.find(item => item.provider === provider && item.enabled), model, snapshot }
     }
 
     function TransportStatus(props: StatusProps) {
       const { sessionId } = props
-      const { row, model } = useSelected(props)
+      const { row, model, snapshot } = useSelected(props)
       if (!row || !sessionId || typeof model !== 'string') return null
       const modes = allowsPersistent(row, model)
       const fixed = row.transport !== 'auto' ? row.transport : undefined
       if (fixed && !modes) return h(Badge, { active: fixed })
       const choice = { sessionId, provider: row.provider, model }
       const query = modes ? modeQuery(choice) : new URLSearchParams(choice).toString()
-      return h(LiveStatus, { key: query, query, modes, fixed })
+      const power = modes ? { choice, snapshot, selectEffort: props.selectEffort, locked: false } : undefined
+      return h(LiveStatus, { key: query, query, power, fixed })
     }
 
     function PersistentOption(props: MenuProps) {
-      const { sessionId, locked, reportFailure } = props
-      const { row, model } = useSelected(props)
+      const { sessionId, locked, reportFailure, selectEffort } = props
+      const { row, model, snapshot } = useSelected(props)
       if (!sessionId || !row || typeof model !== 'string' || !allowsPersistent(row, model)) return null
       const choice = { sessionId, provider: row.provider, model }
-      return h(controls.Option, { key: modeQuery(choice), choice, locked, reportFailure })
+      return h(controls.Option, { key: modeQuery(choice), choice, locked, reportFailure, snapshot, selectEffort })
     }
 
     return {

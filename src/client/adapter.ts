@@ -6,6 +6,11 @@ interface Directory {
   subscribe(onChange: () => void): () => void
   getSnapshot(): unknown
 }
+interface Selection { provider: string; model: string; reasoningEffort?: string }
+interface ModelDirectory {
+  store: Directory
+  select(selection: Selection): Promise<{ ok: boolean; error?: { message?: string } }>
+}
 export interface CardProps {
   provider: { provider: string }
   configured: boolean
@@ -13,6 +18,7 @@ export interface CardProps {
 export interface StatusProps {
   sessionId?: string
   directory?: Directory
+  selectEffort?: ModelDirectory['select']
 }
 export interface MenuProps extends StatusProps {
   locked: boolean
@@ -34,7 +40,7 @@ export interface WebContext {
       inject?(sessionId: unknown): object
     }, component: (props: Props) => ReactElement | null): () => void
   }
-  modelDirectories: { directoryFor(sessionId: string): { store: Directory } }
+  modelDirectories: { directoryFor(sessionId: string): ModelDirectory }
   remote: { $on(name: string, callback: () => void): () => void }
   on(name: string, callback: () => void): () => void
   effect(setup: () => () => void, label: string): void
@@ -60,7 +66,9 @@ declare global {
 export function sessionDirectory(ctx: WebContext, sessionId: unknown): StatusProps {
   if (typeof sessionId !== 'string' || !sessionId) return {}
   try {
-    return { sessionId, directory: ctx.modelDirectories.directoryFor(sessionId).store }
+    const directory = ctx.modelDirectories.directoryFor(sessionId)
+    return { sessionId, directory: directory.store,
+      selectEffort: typeof directory.select === 'function' ? selection => directory.select(selection) : undefined }
   } catch { return {} } // A session may detach while the view is unmounting.
 }
 
