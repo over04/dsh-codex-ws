@@ -1,6 +1,7 @@
-import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type StatusProps } from './adapter.ts'
+import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
+import { createPersistentControls, modelSeats, modeQuery, persistentStyles, type ModelSeat } from './persistent.ts'
 import { registerProgress } from './progress.ts'
-import { FAST_MODES, TRANSPORTS, record, type ActiveTransport, type Preferences } from '../shared/contracts.ts'
+import { allowsPersistent, FAST_MODES, TRANSPORTS, record, type ActiveTransport, type PreferencePatch } from '../shared/contracts.ts'
 
 const styles = `
 .dsh-codex-ws {
@@ -56,12 +57,17 @@ window.__ModuleLoader__?.load({
     const store = createProviderStore()
     const useProviders = () => useSyncExternalStore(store.subscribe, store.getSnapshot)
     const chinese = () => document.documentElement.lang.toLowerCase().startsWith('zh')
+    const controls = createPersistentControls(React, chinese)
 
     // The provider-card seat is outside the form. Portal into this row's native
     // fold body, so DSH owns folding, keyboard handling and editor lifetime.
-    function AdvancedMount({ children }: { children?: import('react').ReactNode }) {
+    function AdvancedMount({ children, renderModel }: {
+      children?: import('react').ReactNode; renderModel?: (seat: ModelSeat) => import('react').ReactNode
+    }) {
       const anchor = React.useRef<HTMLSpanElement>(null)
       const [target, setTarget] = useState<HTMLElement | null>(null)
+      const [seats, setSeats] = useState<ModelSeat[]>([])
+      const enabled = !!renderModel
       React.useLayoutEffect(() => {
         const row = anchor.current?.closest('li')
         if (!row) return
@@ -71,29 +77,46 @@ window.__ModuleLoader__?.load({
           const bodies = row.querySelectorAll<HTMLElement>('section[aria-label] > div[id], details > div')
           const body = Array.from(bodies).find(node => node.querySelector(':scope > div > input[type="text"][aria-label]'))
           setTarget(body ?? null)
+          const next = enabled ? modelSeats(row) : []
+          setSeats(previous => previous.length === next.length && previous.every((seat, i) =>
+            seat.target === next[i].target && seat.key === next[i].key && seat.disabled === next[i].disabled) ? previous : next)
         }
         locate()
         const observer = new MutationObserver(locate)
-        observer.observe(row, { childList: true, subtree: true })
-        return () => observer.disconnect()
-      }, [])
+        observer.observe(row, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-expanded', 'value', 'disabled'] })
+        row.addEventListener('input', locate)
+        return () => { observer.disconnect(); row.removeEventListener('input', locate) }
+      }, [enabled])
       return h(React.Fragment, null, h('span', { ref: anchor, hidden: true }),
-        target && require('react-dom').createPortal(children, target))
+        target && require('react-dom').createPortal(children, target),
+        enabled && h('style', null, persistentStyles),
+        renderModel && seats.map(seat => require('react-dom').createPortal(renderModel(seat), seat.target, seat.key)))
     }
 
     function ProviderCard({ provider, configured }: CardProps) {
       const row = useProviders().find(item => item.provider === provider.provider)
       const [pending, setPending] = useState(false)
       const [error, setError] = useState('')
+      const [errorModel, setErrorModel] = useState('')
       if (!configured || !row) return null
       const zh = chinese()
-      const save = async (patch: Partial<Preferences>) => {
+      const save = async (patch: PreferencePatch) => {
         if (pending) return
         setPending(true)
         setError('')
+        setErrorModel('model' in patch ? patch.model : '')
         try { await store.save(provider.provider, patch) }
-        catch { setError(zh ? '保存失败，请重试。' : 'Could not save. Please retry.') }
+        catch (err) {
+          setError(err instanceof Error && err.message === 'Model unavailable'
+            ? (zh ? '请先保存模型，再开启 Persistent。' : 'Save this model before enabling Persistent.')
+            : (zh ? '保存失败，请重试。' : 'Could not save. Please retry.'))
+        }
         finally { setPending(false) }
+      }
+      const renderModel = ({ model, disabled }: ModelSeat) => {
+        const checked = allowsPersistent(row, model)
+        return h(controls.ModelSwitch, { checked, disabled: pending || disabled,
+          change: () => save({ model, allowPersistent: !checked }), error: errorModel === model ? error : undefined })
       }
       const group = <T extends string>(label: string, options: readonly T[], names: Record<T, string>,
         selected: T, change: (value: T) => void) =>
@@ -105,7 +128,7 @@ window.__ModuleLoader__?.load({
               onClick: () => { if (selected !== value) change(value) },
             }, names[value]))))
       const name = zh ? 'Codex 模式' : 'Codex mode'
-      return h(AdvancedMount, null, h('div', { className: 'dsh-codex-ws', 'aria-busy': pending },
+      return h(AdvancedMount, { renderModel: row.enabled ? renderModel : undefined }, h('div', { className: 'dsh-codex-ws', 'aria-busy': pending },
         h('style', null, styles),
         h('button', { className: 'mode', type: 'button', role: 'switch', 'aria-label': name,
           'aria-checked': row.enabled, disabled: pending, onClick: () => save({ enabled: !row.enabled }) },
@@ -121,22 +144,27 @@ window.__ModuleLoader__?.load({
           group(zh ? '远程压缩' : 'Remote compaction', ['off', 'on'] as const, {
             off: zh ? '禁用' : 'Off', on: zh ? '启用' : 'On',
           }, row.remoteCompact ? 'on' : 'off', value => save({ remoteCompact: value === 'on' }))),
-        error && h('div', { role: 'alert' }, error)))
+        error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 
-    function AutoStatus({ query }: { query: string }) {
-      const [active, setActive] = useState<ActiveTransport>('websocket')
+    function LiveStatus({ query, fixed, modes }: { query: string; fixed?: ActiveTransport; modes: boolean }) {
+      const [active, setActive] = useState<ActiveTransport>(fixed ?? 'websocket')
+      const persistent = controls.useMode(query)
       useEffect(() => {
         const stream = new EventSource(STATE_ROUTE + '?' + query)
+        if (modes) stream.addEventListener('persistent', event => controls.update(query, event.data === 'true'))
         stream.onmessage = ({ data }) => {
           if (data === 'websocket' || data === 'sse') setActive(data)
         }
-        return () => stream.close()
-      }, [query])
-      return h(Badge, { active, auto: true })
+        stream.onerror = () => {
+          if (stream.readyState === EventSource.CLOSED) void store.refresh()
+        }
+        return () => { stream.close(); controls.update(query) }
+      }, [query, modes, fixed])
+      return h(Badge, { active: fixed ?? active, auto: !fixed, persistent })
     }
 
-    function Badge({ active, auto }: { active: ActiveTransport; auto?: boolean }) {
+    function Badge({ active, auto, persistent }: { active: ActiveTransport; auto?: boolean; persistent?: boolean }) {
       const label = active === 'sse' ? 'SSE' : 'WS'
       const title = (active === 'sse' ? 'SSE' : 'WebSocket') +
         (auto ? (chinese() ? ' · WS 优先' : ' · WS first') : '')
@@ -147,7 +175,7 @@ window.__ModuleLoader__?.load({
           fontSize: 11, fontWeight: 600, lineHeight: '19px', letterSpacing: '.02em', padding: '0 6px',
           borderRadius: 6, background: 'var(--dsw-alias-interactive-bg-hover)', color: 'var(--dsw-alias-label-secondary)',
         },
-      }, label)
+      }, label, persistent && h(controls.Caption))
     }
 
     const empty = () => null
@@ -163,15 +191,26 @@ window.__ModuleLoader__?.load({
       const { sessionId } = props
       const { row, model } = useSelected(props)
       if (!row || !sessionId || typeof model !== 'string') return null
-      if (row.transport !== 'auto') return h(Badge, { active: row.transport })
-      const query = new URLSearchParams({ sessionId, provider: row.provider, model }).toString()
-      return h(AutoStatus, { key: query, query })
+      const modes = allowsPersistent(row, model)
+      const fixed = row.transport !== 'auto' ? row.transport : undefined
+      if (fixed && !modes) return h(Badge, { active: fixed })
+      const choice = { sessionId, provider: row.provider, model }
+      const query = modes ? modeQuery(choice) : new URLSearchParams(choice).toString()
+      return h(LiveStatus, { key: query, query, modes, fixed })
+    }
+
+    function PersistentOption(props: MenuProps) {
+      const { sessionId, locked, reportFailure } = props
+      const { row, model } = useSelected(props)
+      if (!sessionId || !row || typeof model !== 'string' || !allowsPersistent(row, model)) return null
+      const choice = { sessionId, provider: row.provider, model }
+      return h(controls.Option, { key: modeQuery(choice), choice, locked, reportFailure })
     }
 
     return {
       inject: ['slots', 'remote', 'modelDirectories'],
       apply(ctx) {
-        registerViews(ctx, ProviderCard, TransportStatus, store.refresh)
+        registerViews(ctx, ProviderCard, TransportStatus, PersistentOption, store.refresh)
         registerProgress(ctx.slots, React, chinese, function useRemoteEnabled(sessionId) {
           return useSelected(sessionDirectory(ctx, sessionId)).row?.remoteCompact === true
         })

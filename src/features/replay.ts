@@ -8,6 +8,7 @@ export interface ReplayRoute {
   model: string
   baseURL?: string
   source?: string
+  persistent?: boolean
 }
 
 export function endpoint(route: ReplayRoute) {
@@ -16,6 +17,29 @@ export function endpoint(route: ReplayRoute) {
 
 export function messagePhase(value: unknown) {
   return value === 'commentary' || value === 'final_answer' ? value : undefined
+}
+
+// Hosted clock events are wire history, never assistant prose or local function calls.
+// Rebuild only known fields: the same projection is used for the WS prefix and full replay.
+export function isTimingItem(item: Fields) {
+  return item.type === 'reasoning_deadline' || item.type === 'current_time_reminder' ||
+    item.type === 'clock_call' || item.type === 'clock_call_output'
+}
+
+export function timingItem(item: Fields): Fields | undefined {
+  const { type, deadline, reason, current_time, call_id, output } = item
+  const id = nonempty(item.id)
+  const base = id ? { type, id } : { type }
+  if (type === 'reasoning_deadline' && nonempty(deadline)) {
+    return { ...base, deadline, ...(nonempty(reason) ? { reason } : {}) }
+  }
+  if (type === 'current_time_reminder' && nonempty(current_time)) return { ...base, current_time }
+  if (type === 'clock_call' && nonempty(call_id)) return { ...base, call_id }
+  if (type === 'clock_call_output' && nonempty(call_id) && typeof output === 'string') return { ...base, call_id, output }
+}
+
+export function replayTiming(value: unknown) {
+  return Array.isArray(value) ? value.flatMap<Fields>(item => timingItem(record(item)) ?? []) : []
 }
 
 export function assistantText(text: string, phase?: unknown) {

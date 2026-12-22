@@ -1,14 +1,40 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { ActiveTransport, ProviderState } from '../shared/contracts.ts'
+import { allowsPersistent, type ActiveTransport, type ProviderState } from '../shared/contracts.ts'
 
 const keyOf = (sessionId: string, provider: string, model: string) => JSON.stringify([sessionId, provider, model])
+type Selection = { provider: string; model: string }
 
 /** Ephemeral transport and remote progress signals, never model content. */
 export function createTransportStatus() {
   const recent = new Map<string, { provider: string; transport: ActiveTransport }>()
-  const viewers = new Map<ServerResponse, { key: string; provider: string }>()
+  const viewers = new Map<ServerResponse, Selection & { key: string; sessionId: string; modes: boolean }>()
+  // Per-session choices stay in the host, never in the provider defaults or a browser profile.
+  const selected = new Map<string, Selection>()
   const remote = new Set<string>()
   const progress = new Map<ServerResponse, string>()
+
+  function persistent(sessionId: string | undefined, provider: string, model: string) {
+    const choice = sessionId ? selected.get(sessionId) : undefined
+    return choice?.provider === provider && choice.model === model
+  }
+
+  function notifyMode(res: ServerResponse, sessionId: string, provider: string, model: string) {
+    res.write('event: persistent\ndata: ' + persistent(sessionId, provider, model) + '\n\n')
+  }
+
+  function select(sessionId: string, provider: string, model: string, enabled: boolean) {
+    if (enabled) selected.set(sessionId, { provider, model })
+    else if (persistent(sessionId, provider, model)) selected.delete(sessionId)
+    for (const [res, target] of viewers) {
+      if (target.modes && target.sessionId === sessionId) notifyMode(res, sessionId, target.provider, target.model)
+    }
+  }
+
+  function revoke(provider: string, model?: string) {
+    for (const [id, choice] of selected) {
+      if (choice.provider === provider && (!model || choice.model === model)) select(id, provider, choice.model, false)
+    }
+  }
 
   function compacting(sessionId: string, id: string) {
     const key = JSON.stringify([sessionId, id])
@@ -49,14 +75,17 @@ export function createTransportStatus() {
     }
     const provider = query.get('provider')
     const model = query.get('model')
-    if (!sessionId || !provider || !model || !providers.some(row => row.enabled && row.provider === provider && row.transport === 'auto')) {
+    const row = providers.find(candidate => candidate.enabled && candidate.provider === provider)
+    const modes = !!model && query.get('persistent') === '1' && allowsPersistent(row, model)
+    if (!sessionId || !provider || !model || !row || (!modes && row.transport !== 'auto')) {
       res.statusCode = 204
       res.end()
       return
     }
     const key = keyOf(sessionId, provider, model)
-    openStream(res, recent.get(key)?.transport ?? 'websocket')
-    viewers.set(res, { key, provider })
+    openStream(res, row.transport === 'auto' ? recent.get(key)?.transport ?? 'websocket' : row.transport)
+    if (modes) notifyMode(res, sessionId, provider, model)
+    viewers.set(res, { key, provider, model, sessionId, modes })
     res.once('close', () => viewers.delete(res))
   }
 
@@ -88,8 +117,9 @@ export function createTransportStatus() {
   }
 
   return {
-    observe, reset, watch, compacting,
+    observe, reset, watch, compacting, persistent, select, revoke,
     dispose() {
+      selected.clear()
       for (const res of progress.keys()) res.end()
       progress.clear()
       remote.clear()

@@ -103,7 +103,7 @@ function bindPresetServices(scope: HostContext, attach: (engine: Engine, pruner?
 
 export function registerCompaction(
   ctx: HostContext,
-  { routes, preferences, compacting }: ReturnType<typeof registerStateRoute>,
+  { routes, preferences, persistent, compacting }: ReturnType<typeof registerStateRoute>,
   runtime: ReturnType<typeof createRuntime>['runtime'],
   projection: (route: Route, model: string, signal: AbortSignal) => Projection,
   lifetime: AbortSignal,
@@ -133,7 +133,7 @@ export function registerCompaction(
       const answer = start?.type === 'compaction/start' && start.data.turn === null ? retainedAnswer(session, input) : undefined
       const finish = session.id && id ? compacting(session.id, id) : undefined
       try {
-        const { settings } = await whileActive(runtime(route, preferences(route.provider)), signal)
+        const { settings } = await whileActive(runtime(route, preferences(route.provider), persistent(route, session.id, model)), signal)
         signal.throwIfAborted()
         const options: GenerateOptions = {
           provider: route.provider, model, sessionId: session.id, signal, purpose: 'compaction',

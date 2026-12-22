@@ -30,10 +30,23 @@ export interface Preferences {
 
 export interface ProviderState extends Preferences {
   provider: string
+  /** Opt-in only. Older settings and an empty set both mean no model is allowed. */
+  persistentModels?: string[]
+}
+
+export type PreferencePatch = Partial<Preferences> | { model: string; allowPersistent: boolean }
+
+export function validId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value === value.trim() && !/[\x00-\x1f\x7f]/.test(value)
+}
+
+export function allowsPersistent(row: ProviderState | undefined, model: string) {
+  return row?.enabled === true && row.persistentModels?.includes(model) === true
 }
 
 export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
     typeof value.enabled === 'boolean' &&
+    (value.persistentModels === undefined || (Array.isArray(value.persistentModels) && value.persistentModels.every(validId))) &&
     isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean'
 }

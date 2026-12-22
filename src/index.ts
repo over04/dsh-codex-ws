@@ -62,7 +62,8 @@ export function apply(ctx: HostContext, config: unknown) {
     const route = routes().find(candidate => candidate.provider === provider)
     if (!route) return next()
     const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal
-    return interceptedStream({ ...options, signal }, () => runtime(route, settings),
+    const persistent = !options.purpose && state.persistent(route, options.sessionId, model)
+    return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent),
       projection(route, model, signal), settings.transport === 'auto' ? observe(options) : undefined)
   })
 }

@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { FileAttachmentRef, ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
-import { assistantText, readSignature, reasoningItem, replayBlocks, wireCallId } from './replay.ts'
+import { assistantText, isTimingItem, readSignature, reasoningItem, replayBlocks, replayTiming, wireCallId } from './replay.ts'
 import type { Settings } from '../host/config.ts'
 import { record, type Fields, type Transport } from '../shared/contracts.ts'
 import type { CreateBody } from './wire.ts'
@@ -73,7 +73,7 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
  * Keeping this full body available permits safe reconstruction after connection loss.
  */
 export function buildCreateBody(
-  settings: Pick<Settings, 'verbosity' | 'fast'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
+  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
   options: ProjectedOptions,
   { transport, profile = {}, userItems }: { transport: Transport; profile?: Fields; userItems?: Fields[] },
 ) {
@@ -81,6 +81,7 @@ export function buildCreateBody(
     throw Object.assign(new Error('Responses does not support stop sequences'), { code: 'UNSUPPORTED_OPTION' })
   }
   const messages = Array.isArray(options.messages) ? options.messages : []
+  const persistent = settings.persistent === true && !options.purpose
   const instructions = []
   let index = 0
   for (; index < messages.length; index += 1) {
@@ -110,7 +111,7 @@ export function buildCreateBody(
           provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
         }, userItems)
         if (window) {
-          items.push(...window)
+          items.push(...(persistent ? window : window.filter(item => !isTimingItem(item))))
           break
         }
         const content = inputParts(blocks)
@@ -128,6 +129,7 @@ export function buildCreateBody(
           provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
         }, blocks)
         for (const [i, block] of blocks.entries()) {
+          if (persistent) items.push(...replayTiming(replay[i]?.codexWsBefore))
           if (block.type === 'text' && block.text) {
             items.push(assistantText(block.text, readSignature(replay[i]?.textSignature).phase))
           } else if (block.type === 'reasoning') {
@@ -139,6 +141,7 @@ export function buildCreateBody(
               arguments: typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {}),
             })
           }
+          if (persistent) items.push(...replayTiming(replay[i]?.codexWsAfter))
         }
         break
       }
@@ -168,22 +171,27 @@ export function buildCreateBody(
 
   const declared = Array.isArray(profile.models) ? profile.models.find(model => record(model).id === options.model) : undefined
   const modelProfile = declared ?? record(profile.modelOverrides)[options.model]
-  const effort = wireEffort(options.reasoningEffort ?? profile.reasoning, record(modelProfile).reasoningEfforts)
+  // The public Responses API takes a deadline instead of a fixed effort. Never
+  // override the user's mapping or mutate the model's ordinary tool definitions.
+  const effort = persistent ? undefined : wireEffort(options.reasoningEffort ?? profile.reasoning, record(modelProfile).reasoningEfforts)
+  const reasoning = persistent ? { experimental: { persistent: { deadline: '24h' } } }
+    : effort === undefined ? undefined : effort === 'none' ? { effort } : { effort, summary: 'auto' }
+  const declarations = persistent ? [...tools, { type: 'clock' }] : tools
   const body: CreateBody = {
     model: options.model,
     ...(settings.fast === 'fast' ? { service_tier: 'priority' } : {}),
     ...(settings.fast === 'ultrafast' ? { service_tier: 'ultrafast' } : {}),
     store: false,
     input: items,
-    tools: tools.length > 0 ? tools : undefined,
-    tool_choice: tools.length > 0 ? 'auto' : undefined,
+    tools: declarations.length > 0 ? declarations : undefined,
+    tool_choice: declarations.length > 0 ? 'auto' : undefined,
     parallel_tool_calls: true,
     include: ['reasoning.encrypted_content'],
     ...(profile.cacheRetention !== 'none' ? { prompt_cache_key: promptCacheKey(options.sessionId, options.purpose) } : {}),
     ...(options.maxTokens !== undefined ? { max_output_tokens: Math.max(16, Math.floor(options.maxTokens)) } : {}),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(settings.verbosity.length > 0 ? { text: { verbosity: settings.verbosity } } : {}),
-    ...(effort !== undefined ? { reasoning: effort === 'none' ? { effort } : { effort, summary: 'auto' } } : {}),
+    ...(reasoning ? { reasoning } : {}),
   }
   if (transport === 'sse') body.stream = true
   return { body, requestId: randomUUID() }

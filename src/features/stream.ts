@@ -45,7 +45,8 @@ export async function* interceptedStream(
       return
     }
     secret = settings.apiKey
-    const mapper = new ResponseStreamMapper({ provider, model, baseURL: settings.baseURL, source: settings.source }, secret)
+    const mapper = new ResponseStreamMapper({ provider, model, baseURL: settings.baseURL, source: settings.source,
+      persistent: settings.persistent && !purpose }, secret)
     const projected = await whileActive(projectOptions(options, projection), signal)
     signal?.throwIfAborted()
     const { body, requestId } = buildCreateBody(settings, projected, { transport, profile: projection.profile })

@@ -1,6 +1,6 @@
 # DSH Codex WS
 
-在 DSH Web 的提供商高级设置中开启 Codex 模式，按渠道配置传输方式、加速模式和远程压缩。
+在 DSH Web 中按渠道配置传输、加速和远程压缩，按模型开放 Persistent 持续推理。
 
 [![DSH Web](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Web-2563eb)](#功能)
 [![Git 安装](https://img.shields.io/badge/%E5%AE%89%E8%A3%85-Git-047857)](#git-安装)
@@ -13,7 +13,12 @@
 | **Codex 模式** | 「设置 → 模型 → 编辑提供商 → 高级设置」（旧版称「自定义设置」）。每个 OpenAI Responses 提供商单独开启，默认关闭。打开后展开下面三项，修改自动保存，从下次请求起生效。关闭后由 DSH 原生处理，隐藏连接标记并保留三项选择。旧版升级时保留原选择，总开关默认关闭。 |
 | **传输与加速** | 传输方式可选 WS 优先（默认）、WebSocket 或 SSE。即使选择 SSE 且不开加速，Codex 模式下仍由插件发送请求。加速模式可选禁用（默认）、Fast 或 Ultrafast。<br><a href="docs/screenshots/fast.webp"><img src="docs/screenshots/fast.webp" alt="高级设置内的 Codex 模式、传输、加速与远程压缩" width="300"></a> |
 | **远程压缩** | 在同一位置按渠道启用，默认禁用。自动压缩、`/compact` 和上下文超限恢复沿用 DSH 的触发时机，跳过本地工具结果裁剪与文本摘要。优先使用 Codex V2；仅当渠道明确拒绝 `compaction_trigger` 时改用 `/responses/compact`。远程失败时保留原历史，不回退到本地摘要。 |
+| **Persistent 持续推理** | 开启 Codex 模式后，在同一提供商的「模型」列表展开目标模型，在「推理等级」下方打开「Persistent 模式」。这一步只允许该模型使用。回到聊天输入框，点击模型名，在菜单里打开 **∞ Persistent**，下次请求生效。关闭后恢复原推理等级。 |
 | **连接状态** | 开启 Codex 模式后，模型名称左侧显示 WS 或 SSE。WS 优先模式下，首次请求前显示 WS，随后显示实际使用的传输方式。<br><a href="docs/screenshots/ws.webp"><img src="docs/screenshots/ws.webp" alt="会话连接状态实拍" width="300"></a> |
+
+所有模型的 Persistent 开关默认关闭，按提供商和模型 ID 分开保存。会话开启时，WS 或 SSE 标记旁显示 ∞。刷新页面保留选择；新会话默认关闭。撤销模型许可、关闭 Codex 模式或重启插件会清除对应会话的启用状态。
+
+上游需要支持 [Responses API 的 Persistent 推理](https://developers.openai.com/api/docs/guides/persistent-reasoning)。启用后使用托管时钟和 24 小时推理时限，不同时发送固定推理等级。到期不会自动续期。
 
 远程压缩使用当前渠道的模型、地址和凭据。加密检查点随会话保存，仅在匹配原提供商、模型、端点和配置来源时回放。只关「远程压缩」仍能回放已有检查点；关闭「Codex 模式」后，DSH 原生请求只使用检查点中的可读文本。
 

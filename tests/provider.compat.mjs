@@ -45,7 +45,9 @@ let key = 'offline-test-key'
 let handler
 try {
   class Route extends LlmAdapter {
-    async resolveModel(provider, id) { return { provider, id, name: id, defaultMaxTokens: 256 } }
+    async resolveModel(provider, id) {
+      return { provider, id, name: id, defaultMaxTokens: 256, reasoning: { efforts: [{ id: 'high', name: 'High' }] } }
+    }
     stream() { throw Error('unexpected native dispatch') }
   }
   disposers.push(llm.registerAdapter([provider], new Route()))
@@ -60,14 +62,18 @@ try {
     get: name => name === 'credentials' ? { resolve: async ref => ref === 'RELAY_KEY' ? { value: key } : undefined } : undefined,
   }, { transport: 'websocket' })
 
-  const mode = async enabled => {
+  const configure = async patch => {
     const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
     await handler({ method: 'POST', on(event, cb) {
-      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider, enabled })))
+      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider, ...patch })))
       if (event === 'end') cb()
     } }, res)
     assert.equal(res.statusCode, 200)
-    assert.equal(res.body.providers.find(row => row.provider === provider).enabled, enabled)
+    return res.body
+  }
+  const mode = async enabled => {
+    const body = await configure({ enabled })
+    assert.equal(body.providers.find(row => row.provider === provider).enabled, enabled)
   }
   const bypass = () => ctx.waterfall('llm/stream', { provider, model, messages: [] }, () => 'native')
   assert.equal(await bypass(), 'native')
@@ -75,7 +81,7 @@ try {
 
   async function run(messages, options = {}) {
     const signal = options.signal ?? AbortSignal.timeout(4000)
-    const prepared = await llm.prepareCall({ provider, model }, signal)
+    const prepared = await llm.prepareCall({ provider, model, reasoningEffort: options.reasoningEffort }, signal)
     const assembler = new BlockAssembler()
     const log = new AssistantStreamAccumulator()
     const stream = prepared.stream(Object.freeze({
@@ -192,9 +198,43 @@ try {
   assert.equal(metered.usage.cacheReadTokens, 80000)
   assert.equal(metered.usage.inputTokens, 10000)
   assert.equal(requests.length, beforeFailures + 3)
+
+  // Make a real WS round trip through this runtime’s block assembler and history writer.
+  await configure({ model, allowPersistent: true })
+  const persistent = { model, sessionId: 'persistent-thread', persistent: true }
+  await configure(persistent)
+  const clock = [{ type: 'reasoning_deadline', id: 'rd', deadline: '2026-12-08T14:00:00Z', reason: 'activated' },
+    { type: 'clock_call', id: 'cc', call_id: 'time' },
+    { type: 'clock_call_output', id: 'co', call_id: 'time', output: '2026-12-07T14:20:00Z' }]
+  const persistentInput = [{ ...user('rules'), role: 'system' }, user('work')]
+  const scope = { sessionId: persistent.sessionId, reasoningEffort: 'high' }
+  actions.push(send(completed('persistent-call', [...clock, reasoning, call])))
+  const timed = await run(persistentInput, scope)
+  assert.equal(timed.finish.kind, 'tool-calls')
+  assert.equal(requests.at(-1).body.generate, undefined)
+  assert.deepEqual(requests.at(-1).body.reasoning, { experimental: { persistent: { deadline: '24h' } } })
+  assert.deepEqual(requests.at(-1).body.tools.at(-1), { type: 'clock' })
+  persistentInput.push(timed.message({ provider, model, replayState: timed.replayState }),
+    createToolResultMessage({ callId: 'call_1', content: user('3').content, isError: false }))
+  actions.push(send({ type: 'error', status: 400, error: { code: 'previous_response_not_found' } }),
+    send(completed('persistent-result', [message('done')])))
+  assert.equal((await run(persistentInput, scope)).finish.kind, 'stop')
+  assert.equal(requests.at(-2).body.previous_response_id, 'persistent-call')
+  assert.deepEqual(requests.at(-2).body.input, [{ type: 'function_call_output', call_id: 'call_1', output: '3' }])
+  assert.equal(requests.at(-1).body.previous_response_id, undefined)
+  assert.deepEqual(requests.at(-1).body.input.slice(2, 5), clock)
+  actions.push(send(completed('aux', [message('title')])))
+  await run([user('title')], { ...scope, purpose: 'session-title' })
+  assert.equal(requests.at(-1).body.reasoning.effort, 'high')
+  await configure({ model, allowPersistent: false })
+  actions.push(send(completed('normal', [message('normal')])))
+  await run(persistentInput, scope)
+  assert.equal(requests.at(-1).body.reasoning.effort, 'high')
+  assert.deepEqual(requests.at(-1).body.tools.map(t => t.type), ['function'])
+  assert.equal(requests.at(-1).body.input.some(item => item.type === 'reasoning_deadline'), false)
   await mode(false)
   assert.equal(await bypass(), 'native')
-  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'llm/stream, tool/metadata recovery, key rotation, speed tiers and metered retry guard passed')
+  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'llm/stream, tool/metadata recovery, key rotation, speed tiers, metered retry guard and Persistent passed')
 } finally {
   for (const dispose of disposers.reverse()) await dispose()
   for (const socket of connections) socket.terminate()

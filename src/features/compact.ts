@@ -5,7 +5,7 @@ import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { checkpointBlock, isCompaction, retainedUsers } from './checkpoint.ts'
 import { answerBinding } from './continuation.ts'
 import { providerFailure, safeMessage, usageOf } from './failure.ts'
-import { replayBlocks } from './replay.ts'
+import { replayBlocks, timingItem } from './replay.ts'
 import { buildCreateBody, projectOptions, type Projection } from './responses.ts'
 import { requestHeaders, runTransport, TransportError, type RequestPath } from './transport.ts'
 import { eventError, eventUsage, hasResponseWork, nonempty, terminalType, type CreateBody } from './wire.ts'
@@ -85,7 +85,13 @@ async function v2(settings: Settings, options: GenerateOptions, body: CreateBody
   if (items.length !== 1 || !isCompaction(items[0])) {
     throw Error('Codex 远程压缩未返回唯一有效的加密检查点')
   }
-  return { output: [items[0]], usage, requestPath }
+  const checkpoint: Fields[] = [items[0]]
+  if (settings.persistent) {
+    const deadline = output.map(record).find(item => item.type === 'reasoning_deadline')
+    const timing = deadline && timingItem(deadline)
+    if (timing) checkpoint.push(timing)
+  }
+  return { output: checkpoint, usage, requestPath }
 }
 
 // DSH replays its protected system head outside the replacement. Some compact
@@ -140,6 +146,13 @@ export async function remoteSummary(settings: Settings, options: GenerateOptions
     result = await standalone(settings, body, instructions, AbortSignal.any([signal, AbortSignal.timeout(settings.streamIdleTimeoutMs)]))
   }
   signal.throwIfAborted()
+  // Compaction changes the window, not the turn. Keep the existing cutoff when
+  // a relay returns only the encrypted checkpoint, never issue a renewal here.
+  if (settings.persistent && !result.output.some(item => item.type === 'reasoning_deadline')) {
+    const latest = [...body.input].reverse().find(item => item.type === 'reasoning_deadline')
+    const cutoff = latest && timingItem(latest)
+    if (cutoff) result.output.push(cutoff)
+  }
   const route = { provider, model, baseURL: settings.baseURL, source: settings.source }
   const usage = usageOf(result.usage)
   const summary = [checkpointBlock(route, result.output, result.requestPath)]

@@ -1,5 +1,5 @@
 import type { ReactElement } from 'react'
-import { isProviderState, isRecord, type Preferences, type ProviderState } from '../shared/contracts.ts'
+import { isProviderState, isRecord, type PreferencePatch, type ProviderState } from '../shared/contracts.ts'
 import type { ChatEntry } from './progress.ts'
 
 interface Directory {
@@ -13,6 +13,10 @@ export interface CardProps {
 export interface StatusProps {
   sessionId?: string
   directory?: Directory
+}
+export interface MenuProps extends StatusProps {
+  locked: boolean
+  reportFailure(message: string): void
 }
 
 export interface WebContext {
@@ -43,7 +47,7 @@ declare global {
         id: string
         factory(require: {
           (name: 'react'): typeof import('react')
-          (name: 'react-dom'): { createPortal(children: import('react').ReactNode, target: Element): ReactElement }
+          (name: 'react-dom'): { createPortal(children: import('react').ReactNode, target: Element, key?: string): ReactElement }
         }): {
           inject: string[]
           apply(ctx: WebContext): void
@@ -61,7 +65,7 @@ export function sessionDirectory(ctx: WebContext, sessionId: unknown): StatusPro
 }
 
 export function registerViews(ctx: WebContext, Card: (props: CardProps) => ReactElement | null,
-  Status: (props: StatusProps) => ReactElement | null, refresh: () => void) {
+  Status: (props: StatusProps) => ReactElement | null, Menu: (props: MenuProps) => ReactElement | null, refresh: () => void) {
   const { slots } = ctx
   if (typeof slots?.inject !== 'function' || typeof slots.register !== 'function') return
   const card = 'settings.models.provider-card'
@@ -71,6 +75,11 @@ export function registerViews(ctx: WebContext, Card: (props: CardProps) => React
     name: right, id: 'codex-ws-status', order: 1000,
     inject: sessionId => sessionDirectory(ctx, sessionId),
   }, Status))
+  const options = 'conversation.input.model.options'
+  slots.inject(options, () => slots.register<MenuProps>({
+    name: options, id: 'codex-ws-persistent', order: -100,
+    inject: sessionId => sessionDirectory(ctx, sessionId),
+  }, Menu))
 
   ctx.effect(() => {
     const disposers = [
@@ -88,9 +97,19 @@ export function registerViews(ctx: WebContext, Card: (props: CardProps) => React
 
 export const STATE_ROUTE = 'codex-ws/state'
 
+export async function selectPersistent(sessionId: string, provider: string, model: string, persistent: boolean) {
+  const response = await fetch(STATE_ROUTE, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionId, provider, model, persistent }),
+  })
+  if (!response.ok) throw Error('Persistent selection unavailable')
+  const value: unknown = await response.json()
+  if (!isRecord(value) || value.persistent !== persistent) throw Error('Persistent selection not confirmed')
+}
+
 async function request(init?: RequestInit) {
   const response = await fetch(STATE_ROUTE, init)
-  if (!response.ok) throw Error('Provider settings unavailable')
+  if (!response.ok) throw Error(response.status === 409 ? 'Model unavailable' : 'Provider settings unavailable')
   const value: unknown = await response.json()
   if (!isRecord(value) || !Array.isArray(value.providers) || !value.providers.every(isProviderState)) {
     throw Error('Unexpected provider settings')
@@ -98,7 +117,7 @@ async function request(init?: RequestInit) {
   return value.providers
 }
 
-/** The settings cards and the read-only composer observe the same host snapshot. */
+/** The settings cards and composer observe the same host snapshot. */
 export function createProviderStore() {
   let snapshot: ProviderState[] = []
   let revision = 0
@@ -115,7 +134,7 @@ export function createProviderStore() {
     if (version === revision) publish(rows)
   }
 
-  async function save(provider: string, patch: Partial<Preferences>) {
+  async function save(provider: string, patch: PreferencePatch) {
     const rows = await request({
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ provider, ...patch }),

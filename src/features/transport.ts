@@ -635,7 +635,8 @@ export async function* runTransport(settings: Settings, transport: Transport, re
   const turn = routeFor(session, request.turnKey, body)
   const attempt: Attempt = {
     ...request, body, turn, thread: sessionHeader(body), window: session.window ?? 0,
-    warmPrefix: auto && !session.initialized && !budget.http && settings.prewarm !== false ? warmPrefix(request) : 0,
+    // A synthetic prefix must not start a reasoning deadline before the real user request.
+    warmPrefix: auto && !session.initialized && !budget.http && !settings.persistent && settings.prewarm !== false ? warmPrefix(request) : 0,
   }
   session.initialized = true
   let fresh = false

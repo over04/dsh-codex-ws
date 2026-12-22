@@ -43,13 +43,15 @@ test('installed client registers the provider card and a read-only status before
       return { store: directory }
     } },
   })
-  assert.deepEqual([...slots.keys()], ['settings.models.provider-card', 'conversation.input.right'])
+  assert.deepEqual([...slots.keys()], ['settings.models.provider-card', 'conversation.input.right', 'conversation.input.model.options'])
+  const option = slots.get('conversation.input.model.options')
   const card = slots.get('settings.models.provider-card')
   assert.equal(card.options.key, 'llm-pi-ai')
   const status = slots.get('conversation.input.right')
   const props = status.options.inject('active')
   assert.equal(status.component(props), null)
   await tick()
+  assert.equal(option.component(option.options.inject('active')), null, 'explicit per-model permission required')
   const label = () => {
     const node = status.component(props)
     const badge = node.type(node.props)

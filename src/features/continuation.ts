@@ -1,7 +1,7 @@
 import type { Settings } from '../host/config.ts'
 import { isRecord, type Fields } from '../shared/contracts.ts'
 import { eventError, failureStatus, nonempty, type CreateBody, type ResponseEvent } from './wire.ts'
-import { assistantText, reasoningItem, validArguments } from './replay.ts'
+import { assistantText, isTimingItem, reasoningItem, timingItem, validArguments } from './replay.ts'
 import { createHash, createHmac } from 'node:crypto'
 
 // Canonical JSON equality: object key order is irrelevant, array order and all values are exact.
@@ -46,7 +46,11 @@ export function projectCompletedOutput(response: unknown) {
   const calls = new Set<string>()
   for (const item of response.output) {
     if (!isRecord(item) || (item.status && item.status !== 'completed')) return null
-    if (item.type === 'reasoning') {
+    if (isTimingItem(item)) {
+      const timing = timingItem(item)
+      if (!timing) return null
+      result.push(timing)
+    } else if (item.type === 'reasoning') {
       const reasoning = reasoningItem(item)
       if (reasoning) result.push(reasoning)
     } else if (item.type === 'message') {
@@ -62,7 +66,7 @@ export function projectCompletedOutput(response: unknown) {
       result.push({ type: 'function_call', call_id: id, name: item.name, arguments: item.arguments })
     } else return null
   }
-  return result.some(item => item.type !== 'reasoning') ? result : null
+  return result.some(item => item.type === 'message' || item.type === 'function_call') ? result : null
 }
 
 export function commitContinuation(body: CreateBody, response: unknown, sessionId?: string) {

@@ -6,8 +6,14 @@ import type { HostContext } from './context.ts'
 import type { Route } from './providers.ts'
 import { configuredTransport } from './config.ts'
 import { closeIdleSockets, type SocketPool } from '../features/transport.ts'
-import { isFastMode, isProviderState, isRecord, isTransport, record, type ProviderState } from '../shared/contracts.ts'
+import { allowsPersistent, isFastMode, isProviderState, isRecord, isTransport, record, validId, type ProviderState } from '../shared/contracts.ts'
 import { createTransportStatus } from './status.ts'
+
+// A draft may not yet belong to the saved catalog. Inherited catalogs have no explicit list.
+function savedModel(route: Route, model: string) {
+  const { models } = route.profile
+  return !Array.isArray(models) || models.some(entry => record(entry).id === model)
+}
 
 function readState(path: string) {
   try {
@@ -57,8 +63,9 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     enabled: false, remoteCompact: false, ...record(value),
   })).filter(isProviderState) : []
   let saved = new Map<string, ProviderState>()
-  for (const { provider, enabled, transport, fast, remoteCompact } of rows) {
-    saved.set(provider, { provider, enabled, transport, fast, remoteCompact })
+  for (const { provider, enabled, transport, fast, remoteCompact, persistentModels } of rows) {
+    saved.set(provider, { provider, enabled, transport, fast, remoteCompact,
+      ...(persistentModels?.length ? { persistentModels: [...new Set(persistentModels)] } : {}) })
   }
   const status = createTransportStatus()
 
@@ -82,6 +89,11 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     return saved.get(provider) ?? { provider, enabled: false, transport: configuredTransport(config), fast: 'disabled', remoteCompact: false }
   }
   const publicState = (available: Route[]) => ({ providers: available.map(({ provider }) => preferences(provider)) })
+
+  function persistent(route: Route, sessionId: string | undefined, model: string) {
+    return allowsPersistent(preferences(route.provider), model) && savedModel(route, model) &&
+      status.persistent(sessionId, route.provider, model)
+  }
 
   ctx.effect(() => {
     const unregister = ctx.webServer.register({
@@ -109,8 +121,49 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         }
         let body: unknown
         try { body = JSON.parse(await readBody(req)) } catch { /* invalid request */ }
-        if (!isRecord(body) || typeof body.provider !== 'string' ||
-            !('enabled' in body || 'transport' in body || 'fast' in body || 'remoteCompact' in body) ||
+        if (!isRecord(body) || !validId(body.provider)) {
+          sendJson(res, 400, { error: 'Expected a provider' })
+          return
+        }
+        // Re-check the live protocol before applying any edit. A model permission and a
+        // session selection are separate commands; neither can implicitly grant the other.
+        const available = routes()
+        const { provider, model, sessionId } = body
+        const route = available.find(candidate => candidate.provider === provider)
+        if (!route) {
+          sendJson(res, 404, { error: 'Responses provider unavailable' })
+          return
+        }
+        const previous = preferences(provider)
+        const next = { ...previous }
+        if ('persistent' in body) {
+          if (Object.keys(body).length !== 4 || !validId(model) || !validId(sessionId) || typeof body.persistent !== 'boolean') {
+            sendJson(res, 400, { error: 'Expected a model, session and Persistent selection' })
+            return
+          }
+          if (body.persistent && (!allowsPersistent(previous, model) || !savedModel(route, model))) {
+            sendJson(res, 409, { error: 'Persistent is not enabled for this model' })
+            return
+          }
+          status.select(sessionId, provider, model, body.persistent)
+          sendJson(res, 200, { persistent: persistent(route, sessionId, model) })
+          return
+        }
+        if ('allowPersistent' in body) {
+          if (Object.keys(body).length !== 3 || !validId(model) || typeof body.allowPersistent !== 'boolean') {
+            sendJson(res, 400, { error: 'Expected a model and a Persistent permission' })
+            return
+          }
+          if (body.allowPersistent && (!previous.enabled || !savedModel(route, model))) {
+            sendJson(res, 409, { error: 'Save the model and enable Codex mode first' })
+            return
+          }
+          const allowed = new Set(previous.persistentModels)
+          if (body.allowPersistent) allowed.add(model)
+          else allowed.delete(model)
+          if (allowed.size) next.persistentModels = [...allowed]
+          else delete next.persistentModels
+        } else if (!('enabled' in body || 'transport' in body || 'fast' in body || 'remoteCompact' in body) ||
             ('enabled' in body && typeof body.enabled !== 'boolean') ||
             ('remoteCompact' in body && typeof body.remoteCompact !== 'boolean') ||
             ('transport' in body && !isTransport(body.transport)) ||
@@ -119,16 +172,6 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           sendJson(res, 400, { error: 'Expected a provider and valid Codex preferences' })
           return
         }
-        // Re-check the live protocol after reading the body, before applying any partial update.
-        const available = routes()
-        const { provider } = body
-        if (!available.some(route => route.provider === provider)) {
-          sendJson(res, 404, { error: 'Responses provider unavailable' })
-          return
-        }
-        // Preferences can be saved before the first Agent mounts a compression service.
-        const previous = preferences(provider)
-        const next = { ...previous }
         if (typeof body.enabled === 'boolean') next.enabled = body.enabled
         if (isTransport(body.transport)) next.transport = body.transport
         if (isFastMode(body.fast)) next.fast = body.fast
@@ -139,6 +182,8 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           return
         }
         saved = updated
+        if (!next.enabled) status.revoke(provider)
+        else if (body.allowPersistent === false && validId(model)) status.revoke(provider, model)
         if (previous.enabled !== next.enabled || previous.transport !== next.transport) {
           status.reset(provider, next.enabled && next.transport !== 'auto' ? next.transport : undefined)
           closeIdleSockets(provider, socketPool)
@@ -149,5 +194,5 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     return () => { status.dispose(); unregister() }
   }, 'codex-ws: /codex-ws/state')
 
-  return { routes, preferences, observe: status.observe, compacting: status.compacting }
+  return { routes, preferences, persistent, observe: status.observe, compacting: status.compacting }
 }

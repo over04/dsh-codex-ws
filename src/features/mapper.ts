@@ -2,7 +2,7 @@ import type { LlmFailure, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { abortedFinish, providerFailure, usageOf } from './failure.ts'
-import { messagePhase, reasoningItem, replayEnvelope, validArguments, type ReplayRoute } from './replay.ts'
+import { isTimingItem, messagePhase, reasoningItem, replayEnvelope, timingItem, validArguments, type ReplayRoute } from './replay.ts'
 import { eventUsage, nonempty, terminalType } from './wire.ts'
 
 type Kind = 'message' | 'function_call' | 'reasoning'
@@ -43,6 +43,7 @@ export class ResponseStreamMapper {
   private readonly positions = new Map<number, Item>()
   private readonly items = new Set<Item>()
   private readonly replay: Fields[] = []
+  private readonly timings = new Map<string | number, { position?: number; at: number; item: Fields }>()
   private failure?: LlmFailure
   private hasText = false
   private readonly route?: ReplayRoute
@@ -196,9 +197,38 @@ export class ResponseStreamMapper {
     }
   }
 
+  // Keep the DSH block count unchanged. Anchor hosted events to the next real block
+  // (or behind the last one), even when the terminal snapshot arrives after text deltas.
+  private attachTimings() {
+    if (!this.timings.size || !this.replay.length) return
+    const ordered = [...this.positions].sort(([a], [b]) => a - b)
+    let cursor = 0
+    for (const { position, at, item } of [...this.timings.values()].sort((a, b) => (a.position ?? a.at) - (b.position ?? b.at))) {
+      let index = at
+      if (position !== undefined) {
+        while (cursor < ordered.length && (ordered[cursor][0] < position || !ordered[cursor][1].parts.size)) cursor++
+        index = cursor === ordered.length ? this.replay.length : Math.min(...Array.from(ordered[cursor][1].parts.values(), b => b.index))
+      }
+      const meta = this.replay[Math.min(index, this.replay.length - 1)]
+      const key = index < this.replay.length ? 'codexWsBefore' : 'codexWsAfter'
+      const items = meta[key]
+      if (Array.isArray(items)) items.push(item)
+      else meta[key] = [item]
+    }
+  }
+
   private outputItem(event: Fields, value: unknown, done: boolean, chunks: StreamChunk[]) {
     const data = record(value)
     const kind = data.type
+    if (this.route?.persistent && isTimingItem(data)) {
+      if (!done) return
+      const item = timingItem(data)
+      if (!item) return this.invalid('Malformed Persistent timing item')
+      const position = indexOf(event.output_index)
+      const key = nonempty(data.id) ?? position ?? `event-${this.timings.size}`
+      this.timings.set(key, { position, at: this.replay.length, item })
+      return
+    }
     if (kind !== 'reasoning' && kind !== 'message' && kind !== 'function_call') {
       if (kind === 'custom_tool_call') this.invalid('Received a custom tool without a DSH function schema')
       return
@@ -278,6 +308,10 @@ export class ResponseStreamMapper {
       chunks.push({ type: 'finish', reason: { kind: 'error', failure: providerFailure(event, this.secret) } })
     } else if (terminal === 'incomplete' && reason === 'max_output_tokens') {
       chunks.push({ type: 'finish', reason: { kind: 'max-tokens' } })
+    } else if (terminal === 'incomplete' && reason === 'reasoning_deadline_exceeded') {
+      chunks.push({ type: 'finish', reason: { kind: 'error', failure: {
+        code: 'REASONING_DEADLINE_EXCEEDED', message: 'Persistent 推理已到达本轮时限（reasoning_deadline_exceeded）',
+      } } })
     } else if (terminal === 'incomplete') {
       const failure = providerFailure({ type: 'error', code: reason, message: 'response incomplete: ' + (nonempty(reason) ?? 'unknown') }, this.secret)
       chunks.push({ type: 'finish', reason: { kind: 'error', failure } })
@@ -286,6 +320,7 @@ export class ResponseStreamMapper {
       chunks.push({ type: 'finish', reason: { kind: 'error', failure } })
     } else {
       const hasCalls = calls.length > 0
+      this.attachTimings()
       chunks.push({
         type: 'finish', reason: hasCalls ? { kind: 'tool-calls' } : { kind: 'stop' },
         ...(this.route ? { replayState: replayEnvelope(this.route, this.replay, response.id, hasCalls) } : {}),

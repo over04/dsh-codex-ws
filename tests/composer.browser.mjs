@@ -56,6 +56,11 @@ await writeFile(patch, `- id: agent-default-model
             name: Custom Model
             contextWindow: 128000
             maxTokens: 1024
+            reasoningEfforts: { low: low, high: high }
+          - id: second-model
+            name: Second Model
+            contextWindow: 128000
+            maxTokens: 1024
         apiKeyEnv: DEMO_PROVIDER_KEY
         baseURL: http://127.0.0.1:${relay.address().port}/v1
       completions-relay:
@@ -108,6 +113,41 @@ try {
     const click = async target => mode === 'mobile' ? target.tap() : target.click()
     const advanced = settings.getByText(/^(高级设置|自定义设置)$/).first()
     const toggle = panel.getByRole('switch', { name: 'Codex 模式' })
+    const modelTrigger = card.getByRole('button', { name: /Custom Model/ })
+    const menuToggle = page.getByRole('switch', { name: 'Persistent', exact: true })
+    const effort = page.getByRole('menuitem', { name: /推理等级/ })
+    const modelOption = number => settings.getByRole('button', { name: '模型选项 ' + number, exact: true })
+    // Command-line patch rows can be inherited rather than editable. Populate the
+    // draft through the real editor in that case, using the same two catalog IDs.
+    const expandModel = async number => {
+      const add = settings.getByRole('button', { name: '添加模型', exact: true })
+      if (!await add.isVisible()) await click(settings.getByText('模型', { exact: true }).last())
+      const addRow = !await modelOption(number).count()
+      if (addRow) await click(add)
+      if (await modelOption(number).getAttribute('aria-expanded') !== 'true') await click(modelOption(number))
+      if (addRow) await settings.getByRole('textbox', { name: '模型 ID ' + number, exact: true })
+        .fill(number === 1 ? 'custom-model' : 'second-model')
+    }
+    const permitted = settings.getByRole('switch', { name: 'Persistent 模式', exact: true })
+    const permission = async enabled => {
+      await click(permitted.first())
+      await settings.getByRole('switch', { name: 'Persistent 模式', exact: true, checked: enabled, disabled: false }).first().waitFor()
+      assert.equal(await permitted.first().getAttribute('aria-checked'), String(enabled))
+    }
+    const choose = async enabled => {
+      await click(modelTrigger)
+      const switchFor = checked => page.getByRole('switch', { name: 'Persistent', exact: true, checked, disabled: false })
+      await switchFor(!enabled).waitFor()
+      if (enabled) await effort.waitFor()
+      await click(menuToggle)
+      await switchFor(enabled).waitFor()
+      await effort.waitFor({ state: enabled ? 'hidden' : 'visible' })
+      assert.ok(await menuToggle.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
+      if (enabled) await save(menuToggle.locator('xpath=ancestor::*[@role="menu"][1]'), 'persistent-menu')
+      await click(modelTrigger)
+      await menuToggle.waitFor({ state: 'hidden' })
+      await badge.getByLabel('Persistent').waitFor({ state: enabled ? 'visible' : 'hidden' })
+    }
     const setMode = async enabled => {
       await click(toggle)
       await panel.getByRole('switch', { checked: enabled, disabled: false }).waitFor()
@@ -157,7 +197,7 @@ try {
       await target.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
     }
     const status = async text => {
-      await badge.filter({ hasText: new RegExp('^' + text + '$') }).waitFor()
+      await badge.filter({ hasText: new RegExp('^' + text + '∞?$') }).waitFor()
       assert.equal(await badge.evaluate(el => el.closest('button') === null), true)
       const model = card.getByRole('button', { name: /Custom Model/ })
       const rect = await badge.boundingBox()
@@ -175,7 +215,21 @@ try {
       assert.equal(await toggle.getAttribute('aria-checked'), 'false')
       assert.equal(await panel.locator('.choices').count(), 0)
       await save(panel, 'mode-off')
+      await expandModel(1)
+      assert.equal(await permitted.count(), 0)
       await setMode(true)
+      if (mode === 'desktop') {
+        await permitted.waitFor()
+        assert.equal(await permitted.getAttribute('aria-checked'), 'false')
+        await permission(true)
+        await expandModel(2)
+        await settings.getByRole('switch', { name: 'Persistent 模式', checked: false }).waitFor()
+        await click(modelOption(2))
+      } else {
+        await settings.getByRole('switch', { name: 'Persistent 模式', checked: true }).waitFor()
+      }
+      await save(permitted.first().locator('xpath=ancestor::*[@data-row-key][1]'), 'persistent-setting')
+      await click(modelOption(1))
       assert.deepEqual(await panel.locator('.choices .label,.choices button').allTextContents(), [
         '传输方式', 'WS 优先', 'WebSocket', 'SSE', '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
       ])
@@ -206,6 +260,12 @@ try {
       await change('Fast')
       await closeSettings()
       await status('SSE')
+      const originalCaption = await modelTrigger.getAttribute('aria-label')
+      await choose(true)
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await badge.getByLabel('Persistent').waitFor()
+      await choose(false)
+      assert.equal(await modelTrigger.getAttribute('aria-label'), originalCaption)
       await page.reload({ waitUntil: 'domcontentloaded' })
       await status('SSE')
       await openSettings()
@@ -248,9 +308,14 @@ try {
           assert.ok(requests.slice(before).some(req => req.method === transport && req.body.service_tier === 'ultrafast'))
         }
         await send('SSE', 'First local test')
+        assert.equal(requests.at(-1).body.reasoning?.experimental, undefined)
         assert.ok(handshakes > 0)
         allowWS = true
+        await choose(true)
         await send('SSE', 'Second local test') // Fallback persists even when WS is available again.
+        assert.deepEqual(requests.at(-1).body.reasoning, { experimental: { persistent: { deadline: '24h' } } })
+        assert.equal(requests.at(-1).body.tools.at(-1).type, 'clock')
+        await choose(false)
         await openSettings()
         await change('WebSocket')
         await change('WS 优先')
@@ -258,6 +323,17 @@ try {
         await send('WS', 'New transport selection')
       }
       await openSettings()
+      await expandModel(1)
+      await permission(false)
+      await closeSettings()
+      await click(modelTrigger)
+      await effort.waitFor()
+      assert.equal(await menuToggle.count(), 0)
+      await click(modelTrigger)
+      await openSettings()
+      await expandModel(1)
+      await permission(true)
+      await click(modelOption(1))
       await click(panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用' }))
       await panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用', pressed: true }).waitFor()
       await change('WS 优先')
@@ -265,7 +341,7 @@ try {
       await closeSettings()
       await badge.waitFor({ state: 'hidden' })
       assert.deepEqual(errors, [])
-      console.log(mode, 'native advanced fold, opt-in, protocol filter, reload, status and restore passed')
+      console.log(mode, 'native fold, model opt-in, Persistent menu, protocol filter, reload, status and restore passed')
     } catch (error) {
       console.log('UI errors', errors, 'handshakes', handshakes, 'requests', requests.map(r => r.method))
       console.log((await page.locator('body').ariaSnapshot()).slice(-1300))

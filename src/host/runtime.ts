@@ -47,9 +47,9 @@ export function createRuntime(ctx: HostContext, config: unknown, socketPool?: So
   }
 
   // Only the selected route resolves a credential, and only when making a request.
-  const runtime = async (route: Route, { transport, fast }: Preferences) => {
+  const runtime = async (route: Route, { transport, fast }: Preferences, persistent = false) => {
     const provider = hasOverride(config) ? {} : await inheritedProvider(route)
-    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, socketPool }
+    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, persistent, socketPool }
     return { settings, transport }
   }
 
