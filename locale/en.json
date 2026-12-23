@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "Enable Codex mode in provider settings to configure transport, speed and remote compaction. Allow Persistent on a model card, then enable it in the conversation model menu. Off by default."
+    "description": "Enable Codex mode in provider settings to configure transport, speed and remote compaction. Enable video input and Persistent reasoning per model. Codex mode is off by default."
   }
 }

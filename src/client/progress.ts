@@ -1,11 +1,12 @@
 import type { ComponentType } from 'react'
 import { STATE_ROUTE, type WebContext } from './adapter.ts'
 
-interface ChatProps {
+export interface ChatProps {
   sessionId: string
   node: {
     id: string
-    data: { kind?: string; status?: string; command?: { outcome: unknown }; compaction?: unknown }
+    data: { kind?: string; status?: string; command?: { outcome: unknown }; compaction?: unknown
+      messageId?: string }
   }
   t(key: string, params?: object): string
 }

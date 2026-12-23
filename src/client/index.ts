@@ -1,7 +1,12 @@
 import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
 import { createPersistentControls, modelSeats, modeQuery, persistentStyles, type ModelSeat } from './persistent.ts'
 import { registerProgress } from './progress.ts'
-import { allowsPersistent, FAST_MODES, TRANSPORTS, record, validId, type ActiveTransport, type PreferencePatch } from '../shared/contracts.ts'
+import { allowsPersistent, allowsVideo, FAST_MODES, TRANSPORTS, isVideoRead, record, validId,
+  type ActiveTransport, type PreferencePatch, type VideoRead } from '../shared/contracts.ts'
+import { videoBadgeStyle, videoCheckbox } from './video-setting.ts'
+import { registerVideoSubmit } from './video-submit.ts'
+import { registerVideoAttachments } from './video-attachments.ts'
+import { timeLabel } from './video-card.ts'
 
 const styles = `
 .dsh-codex-ws {
@@ -79,7 +84,7 @@ window.__ModuleLoader__?.load({
           setTarget(body ?? null)
           const next = enabled ? modelSeats(row) : []
           setSeats(previous => previous.length === next.length && previous.every((seat, i) =>
-            seat.target === next[i].target && seat.key === next[i].key && seat.disabled === next[i].disabled) ? previous : next)
+            seat.target === next[i].target && seat.inputs === next[i].inputs && seat.key === next[i].key && seat.disabled === next[i].disabled) ? previous : next)
         }
         locate()
         const observer = new MutationObserver(locate)
@@ -108,15 +113,19 @@ window.__ModuleLoader__?.load({
         try { await store.save(provider.provider, patch) }
         catch (err) {
           setError(err instanceof Error && err.message === 'Model unavailable'
-            ? (zh ? '请先保存模型，再开启 Persistent。' : 'Save this model before enabling Persistent.')
+            ? (zh ? '请先保存模型并开启 Codex 模式。' : 'Save the model and enable Codex mode first.')
             : (zh ? '保存失败，请重试。' : 'Could not save. Please retry.'))
         }
         finally { setPending(false) }
       }
-      const renderModel = ({ model, disabled }: ModelSeat) => {
+      const renderModel = ({ model, disabled, inputs }: ModelSeat) => {
         const checked = allowsPersistent(row, model)
-        return h(controls.ModelSwitch, { checked, disabled: pending || disabled,
-          change: () => save({ model, allowPersistent: !checked }), error: errorModel === model ? error : undefined })
+        const video = allowsVideo(row, model)
+        return h(React.Fragment, null,
+          inputs && require('react-dom').createPortal(videoCheckbox(React, inputs, zh, video, pending || disabled,
+            () => save({ model, allowVideo: !video })), inputs),
+          h(controls.ModelSwitch, { checked, disabled: pending || disabled,
+            change: () => save({ model, allowPersistent: !checked }), error: errorModel === model ? error : undefined }))
       }
       const group = <T extends string>(label: string, options: readonly T[], names: Record<T, string>,
         selected: T, change: (value: T) => void) =>
@@ -149,19 +158,29 @@ window.__ModuleLoader__?.load({
 
     function LiveStatus({ query, fixed, modes }: { query: string; fixed?: ActiveTransport; modes: boolean }) {
       const [active, setActive] = useState<ActiveTransport>(fixed ?? 'websocket')
+      const [read, setRead] = useState<VideoRead | null>(null)
       const persistent = controls.useMode(query)
       useEffect(() => {
         const stream = new EventSource(STATE_ROUTE + '?' + query)
+        stream.addEventListener('video', event => {
+          try {
+            const value: unknown = JSON.parse(event.data)
+            setRead(isVideoRead(value) ? value : null)
+          } catch { setRead(null) }
+        })
         if (modes) stream.addEventListener('persistent', event => controls.update(query, event.data === 'true'))
         stream.onmessage = ({ data }) => {
           if (data === 'websocket' || data === 'sse') setActive(data)
         }
         stream.onerror = () => {
+          setRead(null)
           if (stream.readyState === EventSource.CLOSED) void store.refresh()
         }
         return () => { stream.close(); controls.update(query) }
       }, [query, modes, fixed])
       return h(React.Fragment, null, h(Badge, { active: fixed ?? active, auto: !fixed, persistent }),
+        read && h('span', { role: 'status', className: 'cw-video-reads', title: read.name },
+          (chinese() ? '正在查看视频 ' : 'Reading video ') + timeLabel(read.start) + ' – ' + timeLabel(read.end)),
         persistent && h('style', null, `
           [data-composer-card]:has(.cw-persistent-on) button[aria-haspopup="menu"] > span:has(> [data-model-id][data-provider-id]) + span:not(:has(*)) { display:none }
         `))
@@ -190,18 +209,20 @@ window.__ModuleLoader__?.load({
       const choice = sessionId && validId(provider) && validId(model) ? { sessionId, provider, model } : undefined
       const row = providers.find(item => item.provider === provider && item.enabled)
       const allowPersistent = !!choice && allowsPersistent(row, choice.model)
-      return { row, choice, snapshot, allowPersistent }
+      return { row, choice, snapshot, allowPersistent, providers }
     }
 
     function TransportStatus(props: StatusProps) {
-      const { row, choice, snapshot, allowPersistent } = useSelected(props)
+      const { row, choice, snapshot, allowPersistent, providers } = useSelected(props)
       if (!choice) return null
       const fixed = row?.transport !== 'auto' ? row?.transport : undefined
-      const query = allowPersistent ? modeQuery(choice) : new URLSearchParams(choice).toString()
+      const video = allowsVideo(row, choice.model)
+      const query = (allowPersistent ? modeQuery(choice) : new URLSearchParams(choice).toString()) + (video ? '&video=1' : '')
       // The theme has a separate effort popup even for providers with no Codex route.
       return h(React.Fragment, null,
-        row && (fixed && !allowPersistent ? h(Badge, { active: fixed })
+        row && (fixed && !allowPersistent && !video ? h(Badge, { active: fixed })
           : h(LiveStatus, { key: query, query, modes: allowPersistent, fixed })),
+        h('style', null, videoBadgeStyle(providers)),
         h(controls.ThemeBridge, { key: 'panel:' + query, choice, snapshot, allowPersistent, selectEffort: props.selectEffort, locked: false }))
     }
 
@@ -213,8 +234,12 @@ window.__ModuleLoader__?.load({
     }
 
     return {
-      inject: ['slots', 'remote', 'modelDirectories'],
+      inject: ['slots', 'remote', 'remote.workspaceFiles', 'modelDirectories', 'conversation', 'sessions'],
       apply(ctx) {
+        const drafts = new WeakSet<object>()
+        registerVideoSubmit(ctx, chinese, drafts)
+        registerVideoAttachments(ctx, React, (node, target, key) => require('react-dom').createPortal(node, target, key),
+          chinese, sessionId => !!useSelected(sessionDirectory(ctx, sessionId)).row, drafts)
         registerViews(ctx, ProviderCard, TransportStatus, ModelOption, store.refresh)
         registerProgress(ctx.slots, React, chinese, function useRemoteEnabled(sessionId) {
           return useSelected(sessionDirectory(ctx, sessionId)).row?.remoteCompact === true

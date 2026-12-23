@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "在提供商的高级设置中开启 Codex 模式，配置传输、加速与远程压缩。在模型卡片中手动开放 Persistent 后，可在会话模型菜单中启用。默认关闭。"
+    "description": "在提供商的高级设置中开启 Codex 模式，配置传输、加速与远程压缩。可按模型启用视频输入和 Persistent 持续推理。Codex 模式默认关闭。"
   }
 }

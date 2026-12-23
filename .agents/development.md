@@ -14,6 +14,12 @@
 - 持续推理使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，确保 WS 增量、断线全量和 SSE 的顺序一致，不作为本地工具执行。
 - 会话在 `conversation.input.right` 读取 `modelDirectories` 的当前选择。只在该提供商开启 Codex 模式时显示标记，远程压缩进度订阅还要求启用远程压缩。WS 优先模式通过[状态流](../src/host/status.ts)显示实际传输方式，忽略标题等辅助请求。
 
+## 视频输入
+
+- 模型的 `videoModels` 选择只写插件状态，不把 `video` 写入 DSH 的文本、图片枚举。`officialVideo` 根据实际接口动态派生。会话 `sendSession` 在提交前检查视频，返回原生失败结果，不消费草稿。桌面端将选中的视频转为浏览器 File，避免走通用文件的路径引用分支。
+- [视频上传](../src/features/video.ts)读取宿主验证过的 `readFileStream`，先发 `/files`，再将 `input_video_reference` 与 `video_read` 送入 Responses。缓存仅在内存中保留上游文件 ID 和到期时间，按渠道、凭据、会话和内容隔离。辅助请求、工具结果、普通路径引用不触发视频上传。
+- [视频回放](../src/host/video-playback.ts)只接受已提交的会话消息与视频序号，使用原生附件服务的路径，在认证路由上提供 Range。客户端复用输入栏与消息来源插槽，片段列表从会话回放状态读取，不持久化帧或音频。
+
 ## WS 优先状态机
 
 基线：[Codex 0.177.4 ModelClient](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/client.rs)、[重试决策](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/responses_retry.rs)、[WS 端点](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-api/src/endpoint/responses_websocket.rs)。只使用宿主 Node 内置 WebSocket、fetch 和诊断通道，不依赖 Codex 安装或用户登录。
@@ -44,6 +50,7 @@
 - [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
+- 视频专项：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --video`，换成 `0.2.2-rc.5` 复测旧版。需要 WebKit 和本机 FFmpeg（仅生成测试视频）。使用独立工作目录、两种视口与本机模拟 Files、SSE 和 WS，不访问付费模型。
 - 只验证推理面板：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs 输出目录 --power`。最后可再传本机 `dsh-claude-style` 的包目录，在临时配置中逐帧检查独立弹窗和模型菜单选档时的按钮位置与焦点。在主题包目录后加 `--mobile` 可单独检查手机视口。
 - 只复现 Claude 模型主菜单的跳动：在上述主题包目录后加 `--menu`（手机用 `--menu --mobile`）。使用本机回环目录展示 DeepSeek 的倍率徽标和多行说明，直接操作模型列表底部的滑块。主题在选档时会拆装底部行，并在倍率提示挂载前测量菜单。除逐帧检查外，测试在列表重建和徽标挂载时也比对模型行、菜单和滑轨的位置。
 - `tests/probe.mjs` 和[续接实测](../tests/continuation-live.mjs)会发送真实请求并可能计费，默认测试不执行。仅在配置专用 `CODEX_WS_TEST_BASE_URL`、`CODEX_WS_TEST_API_KEY` 后运行 `node tests/continuation-live.mjs gpt-6.3-astra --compact`。正常 V2 路径发 5 次合成请求：首次、预热后对话、手动压缩、新窗口首轮、再次续接。打印每段路径和计数，首次以外读数为零或缺失均报错。

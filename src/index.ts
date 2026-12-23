@@ -7,6 +7,9 @@ import { mountSocketPool } from './features/transport.ts'
 import { registerCompaction } from './host/compaction.ts'
 import type { Route } from './host/providers.ts'
 import type { Projection } from './features/responses.ts'
+import { createVideoStore } from './features/video.ts'
+import { allowsVideo } from './shared/contracts.ts'
+import { registerVideoPlayback } from './host/video-playback.ts'
 
 export const name = 'codex-ws'
 export const inject = ['llm', 'webServer', 'connection', 'settings']
@@ -22,6 +25,7 @@ export function apply(ctx: HostContext, config: unknown) {
     sockets.dispose()
   }, 'codex-ws: abort streams and release conversation sockets')
   const { eligibleRoutes, runtime } = createRuntime(ctx, config, sockets.pool)
+  registerVideoPlayback(ctx, lifetime.signal)
   const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
   const { routes, preferences, observe } = state
 
@@ -36,15 +40,22 @@ export function apply(ctx: HostContext, config: unknown) {
     }
   }
 
-  const projection = ({ provider, profile }: Route, model: string, signal: AbortSignal): Projection => ({
+  const videos = createVideoStore((ref, signal) => {
+    const store = ctx.get('attachments')
+    if (!store?.readFileStream) throw Error('DSH video attachment service is unavailable')
+    return store.readFileStream(ref, signal)
+  })
+
+  const projection = (route: Route, model: string, signal: AbortSignal): Projection => ({
     resolvePath: fileReadPath,
-    modelInfo: () => ctx.llm.resolveModelInfo(provider, model, signal),
-    profile,
-    imageLimits: () => profile,
+    modelInfo: () => ctx.llm.resolveModelInfo(route.provider, model, signal),
+    profile: route.profile,
+    imageLimits: () => route.profile,
+    readVideo: allowsVideo(state.capabilities(route), model) ? videos : undefined,
     readImage: (ref) => {
       const store = ctx.get('attachments')
       if (!store?.readImageRequest) throw new Error('DSH image attachment service is unavailable')
-      return store.readImageRequest(ref, ctx.llm.imageRequestTarget(provider, model, ref), signal)
+      return store.readImageRequest(ref, ctx.llm.imageRequestTarget(route.provider, model, ref), signal)
     },
   })
   registerCompaction(ctx, state, runtime, projection, lifetime.signal)
@@ -64,6 +75,7 @@ export function apply(ctx: HostContext, config: unknown) {
     const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal
     const persistent = !options.purpose && state.persistent(route, options.sessionId, model)
     return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent),
-      projection(route, model, signal), settings.transport === 'auto' ? observe(options) : undefined)
+      projection(route, model, signal), settings.transport === 'auto' ? observe(options) : undefined,
+      !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined)
   })
 }

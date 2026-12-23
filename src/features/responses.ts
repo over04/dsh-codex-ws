@@ -5,7 +5,8 @@ import type { FileAttachmentRef, ImageAttachmentRef, RequestImageAttachment } fr
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { assistantText, isTimingItem, readSignature, reasoningItem, replayBlocks, replayTiming, wireCallId } from './replay.ts'
 import type { Settings } from '../host/config.ts'
-import { record, type Fields, type Transport } from '../shared/contracts.ts'
+import { record, validId, videoType, type Fields, type Transport, type VideoRead } from '../shared/contracts.ts'
+import type { createVideoStore, VideoPart } from './video.ts'
 import type { CreateBody } from './wire.ts'
 import { replayCheckpoint } from './checkpoint.ts'
 
@@ -13,8 +14,8 @@ export { ResponseStreamMapper } from './mapper.ts'
 export { classifyFailure, errorFinish, abortedFinish } from './failure.ts'
 
 type ImagePart = { type: 'input_image'; image_url: string }
-type InputPart = ImagePart | { type: 'input_text'; text: string }
-type Block = ContentBlock | ImagePart
+type InputPart = ImagePart | VideoPart | { type: 'input_text'; text: string }
+type Block = ContentBlock | ImagePart | VideoPart
 type ProjectedMessage = {
   role: RequestMessage['role']
   content: readonly Block[]
@@ -22,12 +23,14 @@ type ProjectedMessage = {
   toolCallId?: string
   isError?: boolean
 }
-type ProjectedOptions = Omit<GenerateOptions, 'messages'> & { messages: ProjectedMessage[] }
+type ProjectedOptions = Omit<GenerateOptions, 'messages'> & { messages: ProjectedMessage[]; videos?: Map<string, VideoOrigin> }
+export type VideoOrigin = Pick<VideoRead, 'message' | 'index' | 'name'>
 export interface Projection {
   profile?: Fields
   resolvePath(attachment: FileAttachmentRef): string | undefined
   modelInfo(): Promise<{ inputModalities?: readonly string[] }>
   readImage(ref: ImageAttachmentRef): Promise<RequestImageAttachment>
+  readVideo?: ReturnType<typeof createVideoStore>
   imageLimits(): Fields
 }
 
@@ -57,12 +60,12 @@ function joinText(content: readonly Block[]) {
 
 /** Keep text-only payloads stable for replay and preserve mixed content order. */
 function inputParts(blocks: readonly Block[]): InputPart[] {
-  if (!blocks.some((block) => block?.type === 'input_image')) {
+  if (!blocks.some((block) => block?.type === 'input_image' || block?.type === 'input_video_reference')) {
     const text = joinText(blocks)
     return text ? [{ type: 'input_text', text }] : []
   }
   return blocks.flatMap<InputPart>((block) => {
-    if (block?.type === 'input_image') return [block]
+    if (block?.type === 'input_image' || block?.type === 'input_video_reference') return [block]
     return block?.type === 'text' && block.text ? [{ type: 'input_text', text: block.text }] : []
   })
 }
@@ -176,7 +179,11 @@ export function buildCreateBody(
   const effort = persistent ? undefined : wireEffort(options.reasoningEffort ?? profile.reasoning, record(modelProfile).reasoningEfforts)
   const reasoning = persistent ? { experimental: { persistent: { deadline: '24h' } } }
     : effort === undefined ? undefined : effort === 'none' ? { effort } : { effort, summary: 'auto' }
-  const declarations = persistent ? [...tools, { type: 'clock' }] : tools
+  const declarations: Fields[] = persistent ? [...tools, { type: 'clock' }] : tools
+  if (items.some(item => item.role === 'user' && Array.isArray(item.content) &&
+    item.content.some(part => record(part).type === 'input_video_reference'))) {
+    declarations.push({ type: 'video_read', execution: 'server' })
+  }
   const body: CreateBody = {
     model: options.model,
     ...(settings.fast === 'fast' ? { service_tier: 'priority' } : {}),
@@ -230,8 +237,10 @@ export const textOnlyImageText = (attachment: ImageAttachmentRef) =>
  * attachment store. Tool-change blocks are represented by the current tool
  * declarations, while developer text stays at its original history position.
  */
-export async function projectOptions(options: GenerateOptions, { resolvePath, modelInfo, readImage, imageLimits }: Projection): Promise<ProjectedOptions> {
+export async function projectOptions(options: GenerateOptions, { resolvePath, modelInfo, readImage, imageLimits, readVideo }: Projection,
+  settings?: Settings): Promise<ProjectedOptions> {
   const messages: ProjectedMessage[] = []
+  const videos = new Map<string, VideoOrigin>()
   const images = new Map<string, ImagePart>()
   const lengths: number[] = []
   let supportsImages
@@ -242,10 +251,19 @@ export async function projectOptions(options: GenerateOptions, { resolvePath, mo
     let content: readonly Block[] = message.content
     if (Array.isArray(content)) {
       let next: Block[] | null = null
+      let videoIndex = 0
       for (const [index, block] of message.content.entries()) {
         if (block?.type === 'file') {
           next ??= content.slice(0, index)
-          next.push({ type: 'text', text: fileHandleText(block.attachment, resolvePath(block.attachment)) })
+          const ref = block.attachment
+          const source = record(record(message).source).kind
+          if (settings && readVideo && !options.purpose && message.role === 'user' &&
+              (source === undefined || source === 'user' || source === 'retry') && videoType(ref.name)) {
+            const part = await readVideo(ref, settings, options.provider, options.sessionId, options.signal)
+            next.push(part)
+            const id = record(message).id
+            if (validId(id)) videos.set(part.file_id, { message: id, index: videoIndex++, name: ref.name })
+          } else next.push({ type: 'text', text: fileHandleText(ref, resolvePath(ref)) })
         } else if (block?.type === 'image') {
           next ??= content.slice(0, index)
           options.signal?.throwIfAborted()
@@ -290,7 +308,7 @@ export async function projectOptions(options: GenerateOptions, { resolvePath, mo
       })
     : options.tools
   if (tools !== options.tools) changed = true
-  return changed ? { ...options, messages, tools } : options
+  return changed ? { ...options, messages, tools, ...(videos.size ? { videos } : {}) } : options
 }
 
 /** Match llm-pi-ai's per-request bounds, counting each retained occurrence. */

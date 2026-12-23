@@ -6,6 +6,7 @@ import type { HostContext, PresetAgent } from './context.ts'
 import type { Route } from './providers.ts'
 import type { createRuntime } from './runtime.ts'
 import type { registerStateRoute } from './state.ts'
+import { decorate } from '../shared/decorate.ts'
 
 interface Session {
   id: GenerateOptions['sessionId']
@@ -19,19 +20,6 @@ interface Owner { session: Session; options: { provider?: string; model?: string
 export interface CompactionServices {
   compaction: { summarize(input: SummaryInput, owner: Owner, signal?: AbortSignal): Promise<unknown> }
   toolResultPruner: { pruneSession(session: Session): unknown }
-}
-
-/** Both DSH versions dispatch all three triggers through the same instance methods.
- * Shadow only the mounted service (never its prototype); restore its exact descriptor
- * on service reload, and do not undo another plugin’s later decoration. */
-function decorate<T extends object, K extends keyof T>(target: T, key: K, method: T[K]) {
-  const previous = Object.getOwnPropertyDescriptor(target, key)
-  Object.defineProperty(target, key, { value: method, writable: true, configurable: true })
-  return () => {
-    if (Object.getOwnPropertyDescriptor(target, key)?.value !== method) return
-    if (previous) Object.defineProperty(target, key, previous)
-    else Reflect.deleteProperty(target, key)
-  }
 }
 
 type Engine = CompactionServices['compaction']

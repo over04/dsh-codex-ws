@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { allowsPersistent, type ActiveTransport, type ProviderState } from '../shared/contracts.ts'
+import { allowsPersistent, allowsVideo, type ActiveTransport, type ProviderState, type VideoRead } from '../shared/contracts.ts'
 
 const keyOf = (sessionId: string, provider: string, model: string) => JSON.stringify([sessionId, provider, model])
 type Selection = { provider: string; model: string }
@@ -7,7 +7,7 @@ type Selection = { provider: string; model: string }
 /** Ephemeral transport and remote progress signals, never model content. */
 export function createTransportStatus() {
   const recent = new Map<string, { provider: string; transport: ActiveTransport }>()
-  const viewers = new Map<ServerResponse, Selection & { key: string; sessionId: string; modes: boolean }>()
+  const viewers = new Map<ServerResponse, Selection & { key: string; sessionId: string; modes: boolean; video: boolean }>()
   // Per-session choices stay in the host, never in the provider defaults or a browser profile.
   const selected = new Map<string, Selection>()
   const remote = new Set<string>()
@@ -77,7 +77,8 @@ export function createTransportStatus() {
     const model = query.get('model')
     const row = providers.find(candidate => candidate.enabled && candidate.provider === provider)
     const modes = !!model && query.get('persistent') === '1' && allowsPersistent(row, model)
-    if (!sessionId || !provider || !model || !row || (!modes && row.transport !== 'auto')) {
+    const video = !!model && query.get('video') === '1' && allowsVideo(row, model)
+    if (!sessionId || !provider || !model || !row || (!video && !modes && row.transport !== 'auto')) {
       res.statusCode = 204
       res.end()
       return
@@ -85,8 +86,17 @@ export function createTransportStatus() {
     const key = keyOf(sessionId, provider, model)
     openStream(res, row.transport === 'auto' ? recent.get(key)?.transport ?? 'websocket' : row.transport)
     if (modes) notifyMode(res, sessionId, provider, model)
-    viewers.set(res, { key, provider, model, sessionId, modes })
+    viewers.set(res, { key, provider, model, sessionId, modes, video })
     res.once('close', () => viewers.delete(res))
+  }
+
+  function video(sessionId: string, provider: string, model: string) {
+    const key = keyOf(sessionId, provider, model)
+    return (read: VideoRead | null) => {
+      for (const [res, viewer] of viewers) {
+        if (viewer.key === key && viewer.video) res.write('event: video\ndata: ' + JSON.stringify(read) + '\n\n')
+      }
+    }
   }
 
   function observe({ sessionId, provider, model, purpose }: {
@@ -117,7 +127,7 @@ export function createTransportStatus() {
   }
 
   return {
-    observe, reset, watch, compacting, persistent, select, revoke,
+    observe, reset, watch, compacting, persistent, select, revoke, video,
     dispose() {
       selected.clear()
       for (const res of progress.keys()) res.end()

@@ -129,7 +129,7 @@ export async function remoteSummary(settings: Settings, options: GenerateOptions
   const { provider, model } = options
   // Both remote paths belong to the conversation. Only clear the auxiliary
   // purpose on this copy: native DSH summaries still have a separate cache key.
-  const projected = await projectOptions({ ...options, purpose: undefined }, projection)
+  const projected = await projectOptions({ ...options, purpose: undefined }, projection, settings)
   const userItems: Fields[] = []
   const { body, requestId } = buildCreateBody(settings, projected, { transport: settings.transport, profile: projection.profile, userItems })
   const signal = options.signal ?? new AbortController().signal

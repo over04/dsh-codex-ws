@@ -16,6 +16,15 @@ await mkdir(dir, { recursive: true })
 const root = fileURLToPath(new URL('..', import.meta.url))
 const spec = process.env.DSH_PLUGIN_SPEC ?? root
 const powerOnly = process.argv[3] === '--power'
+const videoOnly = process.argv[2] === '--video'
+const video = videoOnly && execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=160x90:r=5:d=4',
+  '-codec:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1'])
+const uploads = []
+if (videoOnly) {
+  const workspace = join(dir, 'deepseek-harness', 'default-workspace')
+  await mkdir(workspace, { recursive: true })
+  await writeFile(join(workspace, 'clip.mp4'), video)
+}
 const skin = powerOnly ? process.argv[4] : undefined
 const mainMenu = !!skin && process.argv[5] === '--menu'
 const env = { ...process.env, DEMO_PROVIDER_KEY: 'offline-test-only' }
@@ -30,9 +39,19 @@ let handshakes = 0
 const reply = (method, body) => {
   requests.push({ method, body })
   const output = [{ type: 'message', role: 'assistant', id: 'msg', content: [{ type: 'output_text', text: 'Local ' + method + ' reply' }] }]
+  if (videoOnly && body.generate !== false) {
+    output[0].content[0].text += ' at 00:01'
+    output.unshift({ type: 'video_read_call', execution: 'server', start_seconds: 1, end_seconds: 3, id: 'vrc1', call_id: 'call1', status: 'completed' })
+  }
   return JSON.stringify({ type: 'response.completed', response: { id: 'res_' + requests.length, status: 'completed', output } })
 }
 const relay = createServer(async (req, res) => {
+  if (videoOnly && req.method === 'POST' && req.url === '/v1/files') {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    uploads.push(Buffer.concat(chunks))
+    return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'file-video' }))
+  }
   if (req.method !== 'POST' || req.url !== '/v1/responses') return res.writeHead(404).end()
   let body = ''
   for await (const chunk of req) body += chunk
@@ -47,7 +66,10 @@ relay.on('upgrade', (req, socket, head) => {
 relay.listen(0, '127.0.0.1')
 await once(relay, 'listening')
 const patch = join(dir, 'demo.patch.yml')
-await writeFile(patch, `- id: agent-default-model
+await writeFile(patch, `- id: workspace-controller
+  config:
+    documentsDirectory: ${JSON.stringify(dir)}
+- id: agent-default-model
   config:
     provider: demo-relay
     model: custom-model
@@ -112,6 +134,7 @@ try {
     page.setDefaultTimeout(10000)
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
+    if (videoOnly) page.on('console', m => { if (/slot entry crashed|codex-ws:/.test(m.text())) errors.push(m.text().slice(0, 200)) })
     await page.goto(url, { waitUntil: 'domcontentloaded' })
     const welcome = page.getByRole('button', { name: /^(继续|Continue|下一步)$/ })
     const input = page.locator('[data-composer-input]:visible').first()
@@ -220,6 +243,98 @@ try {
         await welcome.waitFor({ state: 'hidden' })
       }
       await input.waitFor()
+      if (videoOnly) {
+        await openSettings()
+        if (await toggle.getAttribute('aria-checked') !== 'true') await setMode(true)
+        await change('SSE')
+        await expandModel(1)
+        const videoInput = settings.getByRole('checkbox', { name: '视频', exact: true })
+        await videoInput.waitFor()
+        const changeVideo = async () => {
+          const response = page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
+          await click(videoInput.locator('..'))
+          await response
+        }
+        if (await videoInput.isChecked()) await changeVideo()
+        await closeSettings()
+        const upload = { name: 'clip.mp4', mimeType: 'video/mp4', buffer: video }
+        await card.locator('input[type=file]').first().setInputFiles(upload)
+        const playable = card.locator('.cw-video')
+        await playable.waitFor()
+        assert.doesNotMatch(await card.innerText(), /可分析画面|仅作为普通文件发送/)
+        await input.fill('check video')
+        await click(button('发送消息'))
+        await page.getByText('当前模型不支持视频，请切换支持视频的模型', { exact: true }).waitFor()
+        assert.match(await input.innerText(), /check video/)
+        assert.equal(await playable.count(), 1)
+        const count = uploads.length
+        await openSettings()
+        await expandModel(1)
+        await changeVideo()
+        await closeSettings()
+        await click(playable)
+        await page.locator('dialog.cw-player[open]').waitFor()
+        await click(page.locator('dialog.cw-player button'))
+        await click(button('发送消息'))
+        await page.getByText('Local SSE reply at 00:01').last().waitFor()
+        assert.equal(uploads.length, count + 1)
+        assert.ok(uploads.at(-1).includes(video))
+        const sent = requests.findLast(r => r.body.tools?.some(t => t.type === 'video_read'))
+        assert.ok(sent?.body.input.some(m => m.content?.some(c => c.type === 'input_video_reference' && c.file_id === 'file-video')))
+        const history = page.locator('[data-message-attachments] .cw-video').last()
+        await history.waitFor()
+        const media = await history.locator('video').getAttribute('src')
+        assert.ok(media?.includes('codex-ws/video?'))
+        const range = await page.request.get(new URL(media, page.url()).href, { headers: { range: 'bytes=0-9' } })
+        assert.equal(range.status(), 206)
+        assert.deepEqual(await range.body(), video.subarray(0, 10))
+        const reads = page.locator('details.cw-video-reads').last()
+        await reads.waitFor()
+        await click(reads.locator('summary'))
+        assert.equal(await reads.getByRole('button').innerText(), '00:01 – 00:03')
+        const seek = page.locator('button.cw-seek').last()
+        await click(seek)
+        await page.locator('dialog.cw-player[open]').waitFor()
+        await page.waitForFunction(() => document.querySelector('dialog.cw-player video')?.currentTime >= 0.9)
+        await click(page.locator('dialog.cw-player button'))
+        if (mode === 'desktop') {
+          allowWS = true
+          await openSettings()
+          await change('WebSocket')
+          await closeSettings()
+          await input.fill('watch that again')
+          await input.press('Enter')
+          await page.locator('p').getByText('Local WS reply at 00:01', { exact: true }).last().waitFor()
+          assert.equal(uploads.length, count + 1)
+          assert.ok(requests.some(r => r.method === 'WS' && r.body.input.some(m => m.content?.some(c => c.file_id === 'file-video'))))
+          await page.reload({ waitUntil: 'domcontentloaded' })
+          await history.waitFor()
+          await page.waitForFunction(() => document.querySelector('[data-message-attachments] .cw-video video')?.duration > 0)
+          await reads.waitFor()
+          await input.click()
+          await page.keyboard.type('@clip')
+          await page.locator('[data-trigger-menu]').waitFor()
+          await click(page.locator('[data-trigger-menu] [role=option]').filter({ hasText: 'clip.mp4' }).first())
+          await click(card.getByRole('button', { name: /作为视频分析/ }))
+          await playable.waitFor()
+          assert.equal(await playable.getAttribute('title'), 'clip.mp4')
+          for (const method of ['paste', 'drop']) {
+            await input.evaluate((target, { method, base64 }) => {
+              const transfer = new DataTransfer()
+              const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0))
+              transfer.items.add(new File([bytes], method + '.mp4', { type: 'video/mp4' }))
+              const event = new Event(method, { bubbles: true, cancelable: true })
+              Object.defineProperty(event, method === 'paste' ? 'clipboardData' : 'dataTransfer', { value: transfer })
+              target.dispatchEvent(event)
+            }, { method, base64: video.toString('base64') })
+            await card.getByRole('button', { name: '播放 ' + method + '.mp4' }).waitFor()
+          }
+          assert.equal(await playable.count(), 3)
+        }
+        assert.deepEqual(errors, [])
+        console.log(mode, 'video checkbox, guard, draft, upload and playback passed')
+        continue
+      }
       if (powerOnly) {
         const trigger = skin ? page.locator('.dsh-claude-effort-btn:visible').first() : card.getByRole('button', { name: /gpt-6.2-sol/ })
         const picker = page.locator('.cw-power:visible').first()

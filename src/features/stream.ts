@@ -1,6 +1,6 @@
 import type { ContentBlock, GenerateOptions, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Settings } from '../host/config.ts'
-import { record, type ActiveTransport, type Fields, type Transport } from '../shared/contracts.ts'
+import { isVideoRead, record, type ActiveTransport, type Fields, type Transport, type VideoRead } from '../shared/contracts.ts'
 import { answerBinding } from './continuation.ts'
 import { guardReplay, usageOf } from './failure.ts'
 import { eventUsage, hasResponseWork, nonempty, terminalType } from './wire.ts'
@@ -26,11 +26,13 @@ export async function* interceptedStream(
   resolveRuntime: () => Promise<{ settings: Settings; transport: Transport }>,
   projection: Projection,
   onTransport?: (transport: ActiveTransport, path: RequestPath) => void,
+  onRead?: (read: VideoRead | null) => void,
 ): AsyncGenerator<StreamChunk> {
   let secret: string | undefined
   let transport: Transport | undefined
   let workStarted = false
   let pendingUsage: TokenUsage | undefined
+  const reads = new Map<string, VideoRead>()
   try {
     const { signal, sessionId, provider, purpose, model } = options
     signal?.throwIfAborted()
@@ -47,9 +49,21 @@ export async function* interceptedStream(
     secret = settings.apiKey
     const mapper = new ResponseStreamMapper({ provider, model, baseURL: settings.baseURL, source: settings.source,
       persistent: settings.persistent && !purpose }, secret)
-    const projected = await whileActive(projectOptions(options, projection), signal)
+    const projected = await whileActive(projectOptions(options, projection, settings), signal)
     signal?.throwIfAborted()
     const { body, requestId } = buildCreateBody(settings, projected, { transport, profile: projection.profile })
+    // Only record time ranges, not the provider’s signed references, audio or frames.
+    function recordRead(item: Fields) {
+      if (!projected.videos || item.type !== 'video_read_call' || item.execution === 'client') return
+      const id = nonempty(item.file_id) ?? nonempty(item.video_id)
+      const origin = (id && projected.videos.get(id)) || (projected.videos.size === 1 ? projected.videos.values().next().value : undefined)
+      const read = { ...origin, start: item.start_seconds, end: item.end_seconds }
+      if (!isVideoRead(read)) return
+      const key = nonempty(item.call_id) ?? nonempty(item.id) ?? JSON.stringify(read)
+      if (reads.has(key) || reads.size >= 256) return
+      reads.set(key, read)
+      onRead?.(read)
+    }
     const content: ContentBlock[] = []
     let finish: StreamChunk | undefined
     let requestPath: RequestPath | undefined
@@ -60,6 +74,11 @@ export async function* interceptedStream(
     })) {
       signal?.throwIfAborted()
       workStarted ||= hasResponseWork(event)
+      if (projected.videos) {
+        recordRead(record(event.item))
+        const finalOutput = record(event.response).output
+        if (Array.isArray(finalOutput)) for (const value of finalOutput) recordRead(record(value))
+      }
       // Some relays report cumulative usage before the terminal snapshot. Emit it at most once.
       if (!terminalType(event)) pendingUsage = usageOf(eventUsage(event)) ?? pendingUsage
       for (const chunk of mapper.handleEvent(event)) {
@@ -79,6 +98,7 @@ export async function* interceptedStream(
     if (!purpose && sessionId && finish?.type === 'finish' && finish.replayState) {
       const replay = finish.replayState
       const response: Fields = { ...record(replay.response), codexWsPath: requestPath }
+      if (reads.size) response.codexWsVideoReads = [...reads.values()]
       const id = nonempty(response.responseId)
       if (body.prompt_cache_key && finish.reason.kind === 'stop' && id && content.length && replay.blocks?.length === content.length) {
         response.codexWsBinding = answerBinding(settings, provider, body, id, content, replay.blocks)
@@ -108,5 +128,7 @@ export async function* interceptedStream(
     }
     if (pendingUsage) yield { type: 'usage', usage: pendingUsage }
     yield guardReplay(errorFinish(error, { secret }), workStarted)
+  } finally {
+    if (reads.size) onRead?.(null)
   }
 }

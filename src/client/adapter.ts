@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react'
 import { isProviderState, isRecord, type PreferencePatch, type ProviderState } from '../shared/contracts.ts'
 import type { ChatEntry } from './progress.ts'
+import type { RailEntry } from './video-attachments.ts'
 
 interface Directory {
   subscribe(onChange: () => void): () => void
@@ -26,8 +27,11 @@ export interface MenuProps extends StatusProps {
 }
 
 export interface WebContext {
+  get?(service: string): unknown
+  sessions?: { binding(sessionId: string): { eventSource: { getSnapshot(): { entries: readonly { event: { seq: number; type: string; data: unknown } }[] } } } | undefined }
   slots: {
     inject(name: string, setup: () => unknown): void
+    entriesOfSlot(name: 'conversation.input.attachments'): readonly RailEntry[]
     entriesOfSlot(name: string): readonly ChatEntry[]
     subscribe(name: string, callback: () => void): () => void
     register<Props>(options: {
@@ -36,12 +40,18 @@ export interface WebContext {
       id?: string
       order?: number
       priority?: number
+      select?(owner: unknown): unknown
       locale?: string
       inject?(sessionId: unknown): object
     }, component: (props: Props) => ReactElement | null): () => void
   }
   modelDirectories: { directoryFor(sessionId: string): ModelDirectory }
-  remote: { $on(name: string, callback: () => void): () => void }
+  remote: {
+    $on(name: string, callback: () => void): () => void
+    workspaceFiles?: {
+      readBytes(sessionId: string, path: string, options: { range: { offset: number } }, signal: AbortSignal): Promise<unknown>
+    }
+  }
   on(name: string, callback: () => void): () => void
   effect(setup: () => () => void, label: string): void
 }
@@ -115,7 +125,7 @@ export async function selectPersistent(sessionId: string, provider: string, mode
   if (!isRecord(value) || value.persistent !== persistent) throw Error('Persistent selection not confirmed')
 }
 
-async function request(init?: RequestInit) {
+export async function request(init?: RequestInit) {
   const response = await fetch(STATE_ROUTE, init)
   if (!response.ok) throw Error(response.status === 409 ? 'Model unavailable' : 'Provider settings unavailable')
   const value: unknown = await response.json()

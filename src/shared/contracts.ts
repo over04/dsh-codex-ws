@@ -32,9 +32,34 @@ export interface ProviderState extends Preferences {
   provider: string
   /** Opt-in only. Older settings and an empty set both mean no model is allowed. */
   persistentModels?: string[]
+  /** Explicit per-model choices. The routing-derived default never goes on disk. */
+  videoModels?: Record<string, boolean>
+  officialVideo?: true
 }
 
-export type PreferencePatch = Partial<Preferences> | { model: string; allowPersistent: boolean }
+export type PreferencePatch = Partial<Preferences> | { model: string; allowPersistent: boolean } | { model: string; allowVideo: boolean }
+
+export function allowsVideo(row: ProviderState | undefined, model: string): boolean {
+  if (!row?.enabled || !validId(model)) return false
+  if (row.videoModels && Object.hasOwn(row.videoModels, model)) return row.videoModels[model] === true
+  return row.officialVideo === true && model === 'gpt-6.3-astra'
+}
+
+export const VIDEO_MAX_BYTES = 512 * 1024 ** 2
+
+export function videoType(name: string) {
+  if (/\.mp4$/i.test(name)) return 'video/mp4'
+  if (/\.webm$/i.test(name)) return 'video/webm'
+}
+
+export interface VideoRead { message: string; index: number; name: string; start: number; end: number }
+export function isVideoRead(value: unknown): value is VideoRead {
+  if (!isRecord(value)) return false
+  const { message, index, name, start, end } = value
+  return validId(message) && typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 &&
+    validId(name) && !!videoType(name) &&
+    typeof start === 'number' && start >= 0 && typeof end === 'number' && end > start && Number.isFinite(end)
+}
 
 export function validId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value === value.trim() && !/[\x00-\x1f\x7f]/.test(value)
@@ -47,6 +72,9 @@ export function allowsPersistent(row: ProviderState | undefined, model: string) 
 export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
     typeof value.enabled === 'boolean' &&
+    (value.officialVideo === undefined || value.officialVideo === true) &&
+    (value.videoModels === undefined || (isRecord(value.videoModels) &&
+      Object.entries(value.videoModels).every(([key, flag]) => validId(key) && typeof flag === 'boolean'))) &&
     (value.persistentModels === undefined || (Array.isArray(value.persistentModels) && value.persistentModels.every(validId))) &&
     isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean'
 }

@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { HostContext } from './context.ts'
 import type { Route } from './providers.ts'
-import { configuredTransport } from './config.ts'
+import { configuredTransport, hasOverride } from './config.ts'
 import { closeIdleSockets, type SocketPool } from '../features/transport.ts'
 import { allowsPersistent, isFastMode, isProviderState, isRecord, isTransport, record, validId, type ProviderState } from '../shared/contracts.ts'
 import { createTransportStatus } from './status.ts'
@@ -63,8 +63,9 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     enabled: false, remoteCompact: false, ...record(value),
   })).filter(isProviderState) : []
   let saved = new Map<string, ProviderState>()
-  for (const { provider, enabled, transport, fast, remoteCompact, persistentModels } of rows) {
+  for (const { provider, enabled, transport, fast, remoteCompact, persistentModels, videoModels } of rows) {
     saved.set(provider, { provider, enabled, transport, fast, remoteCompact,
+      ...(videoModels ? { videoModels } : {}),
       ...(persistentModels?.length ? { persistentModels: [...new Set(persistentModels)] } : {}) })
   }
   const status = createTransportStatus()
@@ -88,7 +89,13 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
   function preferences(provider: string): ProviderState {
     return saved.get(provider) ?? { provider, enabled: false, transport: configuredTransport(config), fast: 'disabled', remoteCompact: false }
   }
-  const publicState = (available: Route[]) => ({ providers: available.map(({ provider }) => preferences(provider)) })
+  function capabilities({ provider, profile, entry }: Route): ProviderState {
+    const base = hasOverride(config) ? record(config).baseURL : profile.baseURL || entry?.defaultBaseURL
+    const row = preferences(provider)
+    return typeof base === 'string' && /^https:\/\/api\.openai\.com\/v1(?:\/responses)?\/*$/i.test(base.trim())
+      ? { ...row, officialVideo: true } : row
+  }
+  const publicState = (available: Route[]) => ({ providers: available.map(capabilities) })
 
   function persistent(route: Route, sessionId: string | undefined, model: string) {
     return allowsPersistent(preferences(route.provider), model) && savedModel(route, model) &&
@@ -149,7 +156,17 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           sendJson(res, 200, { persistent: persistent(route, sessionId, model) })
           return
         }
-        if ('allowPersistent' in body) {
+        if ('allowVideo' in body) {
+          if (Object.keys(body).length !== 3 || !validId(model) || typeof body.allowVideo !== 'boolean') {
+            sendJson(res, 400, { error: 'Expected a model and a video permission' })
+            return
+          }
+          if (!previous.enabled || !savedModel(route, model)) {
+            sendJson(res, 409, { error: 'Save the model and enable Codex mode first' })
+            return
+          }
+          next.videoModels = { ...previous.videoModels, [model]: body.allowVideo }
+        } else if ('allowPersistent' in body) {
           if (Object.keys(body).length !== 3 || !validId(model) || typeof body.allowPersistent !== 'boolean') {
             sendJson(res, 400, { error: 'Expected a model and a Persistent permission' })
             return
@@ -194,5 +211,5 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     return () => { status.dispose(); unregister() }
   }, 'codex-ws: /codex-ws/state')
 
-  return { routes, preferences, persistent, observe: status.observe, compacting: status.compacting }
+  return { routes, preferences, capabilities, persistent, observe: status.observe, compacting: status.compacting, video: status.video }
 }

@@ -2,7 +2,7 @@ import { createPowerPanel, type Choice, type PowerProps } from './power.ts'
 import { createThemeBridge, type Portal } from './theme-bridge.ts'
 import { validId } from '../shared/contracts.ts'
 
-export interface ModelSeat { target: HTMLElement; model: string; disabled: boolean; key: string }
+export interface ModelSeat { target: HTMLElement; inputs: HTMLElement | null; model: string; disabled: boolean; key: string }
 
 // Both supported editors keep the ID first and the numeric capacity fields inside
 // the expanded model body. Never infer the ID from a name, row position or localized label.
@@ -13,7 +13,8 @@ export function modelSeats(provider: HTMLElement): ModelSeat[] {
     const target = row.querySelector('input[inputmode="numeric"]')?.closest('label')?.parentElement
     if (!id || !target || target.parentElement !== row) continue
     const model = id.value
-    seats.push({ target, model, disabled: id.disabled || !validId(model),
+    const inputs = target.querySelector<HTMLElement>(':scope > fieldset > legend + div:has(input[type="checkbox"])')
+    seats.push({ target, inputs, model, disabled: id.disabled || !validId(model),
       key: JSON.stringify([row.parentElement?.dataset.rowKey, model]) })
   }
   return seats
@@ -25,7 +26,7 @@ export const persistentStyles = `
   border-top:1px solid var(--dsw-alias-border-l3, var(--dsw-alias-interactive-bg-hover));
   color:var(--dsw-alias-label-secondary); font-size:12px; line-height:18px;
 }
-li:has(option[value="openai-responses"]:not(:checked)) .dsh-codex-model { display:none }
+li:has(option[value="openai-responses"]:not(:checked)) :is(.dsh-codex-model,[data-cw-video-setting]) { display:none }
 .dsh-codex-model .heading { display:flex; align-items:center; gap:6px; min-height:28px }
 .dsh-codex-model .help {
   color:inherit; background:none; border:1px solid var(--dsw-alias-label-tertiary); border-radius:50%;
