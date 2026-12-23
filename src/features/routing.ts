@@ -7,11 +7,12 @@ export const turnStateHeader = 'x-codex-turn-state'
 export interface TurnRoute { key?: string; id: string; state?: string }
 export interface SessionRoute { turn?: TurnRoute; checkpoint?: string; window?: number }
 
-/** Stable, provider-acceptable cache key from a session id (≤64 chars of [A-Za-z0-9_-]). */
-export function promptCacheKey(sessionId?: string, purpose?: string) {
+// The native adapter already uses the raw DSH session ID. Give Codex its own stable
+// upstream namespace, even when both adapters point at the same gateway.
+export function promptCacheKey(sessionId?: string, purpose?: string, provider?: string) {
   if (!sessionId) return
-  if (!purpose && /^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) return sessionId
-  return createHash('sha256').update(JSON.stringify([sessionId, purpose])).digest('hex')
+  const identity = JSON.stringify(['dsh-codex-ws/v1', provider, sessionId, purpose])
+  return 'cws_' + createHash('sha256').update(identity).digest('base64url')
 }
 
 // Fallback for non-agent callers. The host supplies openTurnStartSeq for live turns.
@@ -24,15 +25,20 @@ export function turnKey(messages: GenerateOptions['messages']) {
   }
 }
 
-export function routeFor(session: SessionRoute, key: string | undefined, body: CreateBody) {
+export function routeFor(session: SessionRoute, key: string | undefined, body: CreateBody, window?: number) {
   // A mid-turn checkpoint replaces the input window, not the turn. Keep the
   // original sampling route even though the next frame must send a full input.
-  const checkpoint = body.input.find(item => item.type === 'compaction')?.encrypted_content
-  if (typeof checkpoint === 'string') {
-    const digest = createHash('sha256').update(checkpoint).digest('hex')
-    if (session.checkpoint !== digest) {
-      session.checkpoint = digest
-      session.window = (session.window ?? 0) + 1
+  if (window !== undefined) {
+    session.window = window
+    session.checkpoint = undefined
+  } else {
+    const checkpoint = [...body.input].reverse().find(item => item.type === 'compaction')?.encrypted_content
+    if (typeof checkpoint === 'string') {
+      const digest = createHash('sha256').update(checkpoint).digest('hex')
+      if (session.checkpoint !== digest) {
+        session.checkpoint = digest
+        session.window = (session.window ?? 0) + 1
+      }
     }
   }
   if (key && session.turn?.key === key) return session.turn
@@ -52,22 +58,31 @@ export function captureMetadata(turn: TurnRoute | undefined, headers: unknown) {
 }
 
 // Project routing from a single logical turn onto handshake/HTTP headers and WS frames.
-export function turnMetadata(body: CreateBody, turn: TurnRoute, thread: string, window: number) {
+export type CompactionKind = 'standalone_turn' | 'pre_turn' | 'mid_turn' | 'model_downshift'
+export function turnMetadata(body: CreateBody, turn: TurnRoute, thread: string, window: number, phase?: CompactionKind) {
   const warm = body.generate === false
   const ids = { session_id: thread, thread_id: thread, turn_id: turn.id, ...(warm ? {} : { root_turn_id: turn.id }) }
   const windowId = thread + ':' + window
+  const compact = phase ?? (body.input.at(-1)?.type === 'compaction_trigger' ? 'mid_turn' : undefined)
+  const manual = compact === 'standalone_turn'
   const json = JSON.stringify({ ...ids, window_id: windowId, window_number: window, model: body.model,
-    request_kind: warm ? 'prewarm' : body.input.at(-1)?.type === 'compaction_trigger' ? 'compaction' : 'turn' })
+    request_kind: warm ? 'prewarm' : compact ? 'compaction' : 'turn',
+    ...(compact ? { compaction: {
+      trigger: manual ? 'manual' : 'auto',
+      reason: manual ? 'user_requested' : compact === 'model_downshift' ? 'model_downshift' : 'context_limit',
+      implementation: 'responses_compaction_v2', phase: compact === 'model_downshift' ? 'pre_turn' : compact, strategy: 'memento',
+    } } : {}),
+  })
   const headers: Record<string, string> = { 'x-codex-window-id': windowId }
   if (json.length <= 8096 && /^[\x20-\x7e]+$/.test(json)) headers['x-codex-turn-metadata'] = json
   return { ids, headers }
 }
 
 // Never include transient delivery metadata in the continuation fingerprint.
-export function wsPayload(body: CreateBody, turn: TurnRoute, thread: string | undefined, window: number) {
+export function wsPayload(body: CreateBody, turn: TurnRoute, thread: string | undefined, window: number, phase?: CompactionKind) {
   const metadata: Fields = { ...record(body.client_metadata) }
   if (thread) {
-    const { ids, headers } = turnMetadata(body, turn, thread, window)
+    const { ids, headers } = turnMetadata(body, turn, thread, window, phase)
     Object.assign(metadata, ids, headers)
   }
   if (turn.state) metadata[turnStateHeader] = turn.state

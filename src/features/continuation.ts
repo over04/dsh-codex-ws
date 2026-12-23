@@ -24,7 +24,7 @@ export function configFingerprint(body: CreateBody) {
 }
 
 // Idle connections retain digests, including for input items with large inline images.
-const fingerprint = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex')
+export const fingerprint = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex')
 
 // A manual DSH selection ends immediately before the last answer. Bind that
 // answer to the original wire prefix and credential in the durable replay

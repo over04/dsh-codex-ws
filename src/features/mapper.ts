@@ -63,6 +63,7 @@ export class ResponseStreamMapper {
 
   private resolve(event: Fields, kind: Kind, value: Fields = {}): Item | undefined {
     const id = nonempty(value.id) ?? nonempty(event.item_id)
+    const callId = kind === 'function_call' ? nonempty(value.call_id) : undefined
     const byId = id ? this.ids.get(id) : undefined
     const position = indexOf(event.output_index) ?? byId?.position
     const byIndex = position === undefined ? undefined : this.positions.get(position)
@@ -70,6 +71,7 @@ export class ResponseStreamMapper {
     let item = byId ?? byIndex
     if (!item && this.items.size) {
       const compatible = [...this.items].filter(candidate => candidate.kind === kind &&
+        (!candidate.callId || !callId || candidate.callId === callId) &&
         (!candidate.id || !id) && (candidate.position === undefined || position === undefined))
       if (compatible.length === 1) item = compatible[0]
       else if (compatible.length > 1) {

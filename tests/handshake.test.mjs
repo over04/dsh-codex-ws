@@ -55,3 +55,28 @@ test('a terminal handshake refusal reaches DSH with no HTTP replay and no blank 
   assert.deepEqual(result.at(-1).reason.failure, { code: 'INVALID_REQUEST', status: 400, requestId: 'rejection',
     message: 'WebSocket connect failed: HTTP 400' })
 })
+
+test('a real upgrade refusal stays on HTTP even beyond the temporary cooldown', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  let attempts = 0, posts = 0
+  const server = createServer((_req, res) => {
+    posts++
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end('data: {"type":"response.completed","response":{"id":"ok","output":[]}}\n\n')
+  })
+  server.on('upgrade', (_, socket) => {
+    attempts++
+    socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { closeIdleSockets(); server.closeAllConnections(); server.close() })
+  const settings = resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test' })
+  const send = () => Array.fromAsync(runTransport(settings, 'auto', { sessionId: 'stable', provider: 'test',
+    requestId: 'test', signal: AbortSignal.timeout(3000), body: { input: [] } }))
+  await send()
+  t.mock.timers.tick(900000)
+  await send()
+  assert.equal(attempts, 1)
+  assert.equal(posts, 2)
+})

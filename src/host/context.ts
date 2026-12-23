@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { FileAttachmentRef, ImageAttachmentRef, ImageRequestTarget, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { CompactionServices } from './compaction.ts'
 
@@ -44,6 +44,8 @@ export interface HostContext {
   }
   get<K extends keyof OptionalServices>(key: K): OptionalServices[K] | undefined
   inject?(services: (keyof OptionalServices)[], setup: (scope: HostContext) => void): void
+  on(name: 'agent/pre-step', listener: (event: { agent: PresetAgent; step: number; messages: Message[] },
+    next: () => Promise<unknown>) => Promise<unknown>, options: { prepend: true }): void
   on(name: 'agent/created' | 'agent/disposed', listener: (event: { agent: PresetAgent }) => void): void
   on(name: 'agent-preset/selected', listener: (sessionId: string) => void): void
   on(name: 'llm/stream', listener: (options: GenerateOptions, next: () => Stream) => Stream): void

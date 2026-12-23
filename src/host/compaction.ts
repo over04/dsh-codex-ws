@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import type { GenerateOptions, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
-import { remoteSummary } from '../features/compact.ts'
+import { remoteSummary, type CompactionPlan } from '../features/compact.ts'
+import { manualSelectionTokens, pressureRange, type Price, type StepInput } from './pressure.ts'
 import { whileActive } from '../features/stream.ts'
 import type { Projection } from '../features/responses.ts'
 import type { HostContext, PresetAgent } from './context.ts'
@@ -9,7 +10,7 @@ import type { createRuntime } from './runtime.ts'
 import type { registerStateRoute } from './state.ts'
 import { decorate } from '../shared/decorate.ts'
 
-interface Session {
+export interface Session {
   id: GenerateOptions['sessionId']
   seq: number
   surface?: { nodes: readonly number[] }
@@ -18,19 +19,22 @@ interface Session {
   } } | undefined
   requestHeader(): { config: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'maxTokens' | 'temperature'> } | undefined
   deriveMessages?(): readonly Message[]
+  deriveEventMessage?(event: NonNullable<ReturnType<Session['eventAt']>>): Message | null
 }
 interface SummaryInput { messages: readonly Message[]; tools?: readonly ToolSchema[] }
 interface Owner { session: Session; options: { provider?: string; model?: string } }
+type Header = NonNullable<ReturnType<Session['requestHeader']>>
 export interface CompactionServices {
   compaction: {
     summarize(input: SummaryInput, owner: Owner, signal?: AbortSignal): Promise<unknown>
     compactIfNeeded?(owner: Owner, trigger: 'pressure' | 'context-overflow', signal: AbortSignal): Promise<unknown>
     compactRegion?(start: number, end: number, owner: Owner, signal?: AbortSignal): Promise<unknown>
+    compactPressure?(owner: Owner, header: Header, signal: AbortSignal, switching: boolean): Promise<unknown>
   }
   toolResultPruner: { pruneSession(session: Session): unknown }
   tokenMeter: {
     contextPressure(session: Session): { contextWindow?: number }
-    measure(session: Session): { totalTokens: number }
+    measure(session: Session, header?: Header): Price
   }
 }
 
@@ -45,38 +49,6 @@ function retainedAnswer(session: Session, input: SummaryInput) {
       !input.messages.every((message, index) => message === history[index])) return
   const last = history.at(-1)
   if (last?.role === 'assistant' && last.content.every(b => b.type === 'text' || b.type === 'reasoning')) return last
-}
-
-// Only extend a pressure-selected prefix through a completed tool step. Let DSH
-// validate and replace that exact span, so a checkpoint never duplicates its tail.
-function pressureEnd(session: Session, start: number, end: number) {
-  const nodes = session.surface?.nodes
-  const last = nodes?.at(-1)
-  if (!nodes || last === undefined || last === end) return end
-  const first = session.eventAt(nodes[0])?.type === 'system/message' ? 1 : 0
-  const cut = nodes.indexOf(end)
-  if (start !== nodes[first] || cut < first) return end
-  const step = session.eventAt(session.seq - 1)
-  const tail = session.eventAt(last)
-  if (step?.type !== 'step/end' || tail?.type !== 'tool/result' || step.data.turn == null ||
-      step.data.step == null || step.data.turn !== tail.data.turn || step.data.step !== tail.data.step) return end
-
-  const pending = new Set<string>()
-  for (const seq of nodes.slice(cut + 1)) {
-    const event = session.eventAt(seq)
-    const message = event?.data.message
-    if (event?.type === 'assistant/message') {
-      if (message?.role !== 'assistant') return end
-      for (const block of message.content) {
-        if (block.type !== 'tool-call') continue
-        if (pending.has(block.id)) return end
-        pending.add(block.id)
-      }
-    } else if (event?.type === 'tool/result') {
-      if (message?.role !== 'tool' || !pending.delete(message.toolCallId)) return end
-    }
-  }
-  return pending.size ? end : last
 }
 
 // Cordis may return a new caller proxy on each serviceFor() lookup.
@@ -147,36 +119,64 @@ export function registerCompaction(
     return routes().find(candidate => candidate.provider === provider)
   }
 
-  // Several agents share this service. Scope the pressure marker to its own async
-  // call chain, never an explicit compactRegion, manual /compact or overflow retry.
+  // Pre-step runs before claimed user input is committed. Count it for the trigger,
+  // but never append it to the old window. Preset engines are shared between agents.
+  const pending = new AsyncLocalStorage<StepInput>()
+  const plans = new AsyncLocalStorage<{ id: string; plan: CompactionPlan }>()
+  ctx.on('agent/pre-step', ({ agent, step, messages }, next) =>
+    pending.run({ id: agent.session?.id, step, messages }, next), { prepend: true })
+  ctx.effect(() => () => { pending.disable(); plans.disable() }, 'codex-ws: release compaction scopes')
+
   function wrapEngine(service: Engine) {
     const restoreSummary = wrapSummary(service)
-    const { compactIfNeeded, compactRegion } = service
+    const { compactIfNeeded, compactRegion, compactPressure } = service
     if (typeof compactIfNeeded !== 'function' || typeof compactRegion !== 'function') return restoreSummary
-    const pressure = new AsyncLocalStorage<{ id: string; seq: number }>()
     const restoreTrigger = decorate(service, 'compactIfNeeded', function (this: Engine, owner, trigger, signal) {
-      const { id, seq } = owner.session
-      if (!id || trigger !== 'pressure') return compactIfNeeded.call(this, owner, trigger, signal)
-      return pressure.run({ id, seq }, () => compactIfNeeded.call(this, owner, trigger, signal))
-    })
-    const restoreRegion = decorate(service, 'compactRegion', function (this: Engine, start, end, owner, signal) {
-      const scope = pressure.getStore()
       const { session } = owner
-      if (scope && scope.id === session.id && scope.seq === session.seq) {
-        const config = session.requestHeader()?.config
-        if (config && selected(config.provider)) {
-          // A large final tool result can already be over the limit. In that case
-          // keep the host's shorter range instead of requesting another overflow.
-          const meter = ctx.get('tokenMeter')
-          const capacity = meter?.contextPressure?.(session).contextWindow
-          if (meter && capacity && meter.measure(session).totalTokens + (config.maxTokens ?? 0) < capacity) {
-            end = pressureEnd(session, start, end)
-          }
-        }
-      }
-      return compactRegion.call(this, start, end, owner, signal)
+      const native = () => compactIfNeeded.call(this, owner, trigger, signal)
+      if (!session.id || !selected(session.requestHeader()?.config.provider)) return native()
+      signal.throwIfAborted()
+      const meter = ctx.get('tokenMeter')
+      const capacity = meter?.contextPressure?.(session).contextWindow
+      if (!meter || !capacity) return native()
+      const step = pending.getStore()
+      const range = pressureRange(session, meter.measure(session), capacity, trigger === 'context-overflow',
+        step?.id === session.id ? step : undefined)
+      if (range === undefined) return native()
+      if (range === null) return Promise.resolve(null)
+      return plans.run({ id: session.id, plan: range.plan }, () =>
+        compactRegion.call(this, range.start, range.end, owner, signal))
     })
-    return () => { restoreRegion(); restoreTrigger(); restoreSummary(); pressure.disable() }
+    // DSH dispatches a model switch directly to compactPressure, bypassing compactIfNeeded.
+    // Price the threshold against the destination, but send the source model's original prefix.
+    const restoreSwitch = typeof compactPressure === 'function' ? decorate(service, 'compactPressure',
+      async function (this: Engine, owner, header, signal, switching) {
+        const native = () => compactPressure.call(this, owner, header, signal, switching)
+        const { session } = owner
+        const previous = session.requestHeader()?.config
+        const { provider, model } = header.config
+        if (!switching || !session.id || !previous || provider !== previous.provider || !selected(provider)) return native()
+        const meter = ctx.get('tokenMeter')
+        const capacity = meter?.contextPressure?.(session).contextWindow
+        if (!meter || !capacity) return native()
+        const seq = session.seq
+        const target = (await ctx.llm.resolveModelInfo(provider, model, signal)).context?.contextWindow
+        signal.throwIfAborted()
+        if (session.seq !== seq) throw Error('切换模型期间会话已变化，保留原窗口')
+        if (!target) return native()
+        const step = pending.getStore()
+        const price = meter.measure(session, header)
+        const range = pressureRange(session, price, capacity, false,
+          step?.id === session.id ? step : { step: 1, messages: [] }, target)
+        if (range === undefined) return native()
+        if (range === null) {
+          if (price.totalTokens >= target) throw Error('目标模型窗口不足，当前历史没有完整的可压缩区间')
+          return null
+        }
+        return plans.run({ id: session.id, plan: range.plan }, () =>
+          compactRegion.call(this, range.start, range.end, owner, signal))
+      }) : undefined
+    return () => { restoreSwitch?.(); restoreTrigger(); restoreSummary() }
   }
 
   function wrapSummary(service: Engine) {
@@ -205,7 +205,12 @@ export function registerCompaction(
           messages: [...input.messages], tools: input.tools && [...input.tools], reasoningEffort: config?.reasoningEffort,
           maxTokens: config?.maxTokens, temperature: config?.temperature,
         }
-        return await whileActive(remoteSummary(settings, options, projection(route, model, signal), answer, manual ? undefined : turnKey), signal)
+        const scope = plans.getStore()
+        const plan: CompactionPlan = manual ? { phase: 'standalone_turn',
+          selectionTokens: manualSelectionTokens(session, input.messages, ctx.get('tokenMeter')?.measure(session)),
+        } : scope && scope.id === session.id ? scope.plan : { phase: 'pre_turn' }
+        return await whileActive(remoteSummary(settings, options, projection(route, model, signal), answer,
+          manual ? undefined : turnKey, plan), signal)
       } finally {
         finish?.()
       }

@@ -16,7 +16,7 @@ export function endpoint(route: ReplayRoute) {
 }
 
 export function messagePhase(value: unknown) {
-  return value === 'commentary' || value === 'final_answer' ? value : undefined
+  return value === 'commentary' || value === 'partial_answer' || value === 'final_answer' ? value : undefined
 }
 
 // Hosted clock events are wire history, never assistant prose or local function calls.

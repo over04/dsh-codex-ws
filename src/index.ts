@@ -67,13 +67,18 @@ export function apply(ctx: HostContext, config: unknown) {
    * Registered without `prepend`, so core `llm/stream` listeners (session
    * checkpointing, …) stay outside this veto and keep running.
    */
-  ctx.on('llm/stream', (options, next) => {
+  ctx.on('llm/stream', (original, next) => {
     // Off means no projection, checkpoint replay, credentials or network calls by this plugin.
-    const { provider, model } = options
+    const { provider, model } = original
     const settings = preferences(provider)
     if (!settings.enabled) return next()
     const route = routes().find(candidate => candidate.provider === provider)
     if (!route) return next()
+    // Both supported agent loops always attach toolHistory (even with zero tools).
+    // An unrelated unlabelled request using a live Agent's session must not consume its WS.
+    const session = original.sessionId && ctx.get?.('agents')?.get(original.sessionId)?.session
+    const auxiliary = session && 'toolHistory' in session && !('toolHistory' in original) && !original.purpose
+    const options = auxiliary ? { ...original, purpose: 'codex-auxiliary' as const } : original
     const { signal, turnKey } = clientFor(options.sessionId, options.signal)
     const persistent = !options.purpose && state.persistent(route, options.sessionId, model)
     return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent),

@@ -22,23 +22,24 @@
 
 ## WS 优先状态机
 
-基线：[Codex 0.177.4 ModelClient](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/client.rs)、[重试决策](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/responses_retry.rs)、[WS 端点](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-api/src/endpoint/responses_websocket.rs)。只使用宿主 Node 内置 WebSocket、fetch 和诊断通道，不依赖 Codex 安装或用户登录。
+基线：[Codex 0.180.0 ModelClient](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/client.rs)、[重试决策](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/responses_retry.rs)、[WS 端点](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/endpoint/responses_websocket.rs)。只使用宿主 Node 内置 WebSocket、fetch 和诊断通道，不依赖 Codex 安装或用户登录。
 
 - [握手](../src/features/handshake.ts)按同步构造的 Undici 请求对象关联状态、服务端等待时间、请求 ID 和连接错误码；成功握手兼容两种协商上限事件。所有监听器在建连完成、失败或取消时释放。
-- [轮次路由](../src/features/routing.ts)按 `agents.turnBoundaryOf(session).openTurnStartSeq` 区分用户和后台触发的真实轮次，缺失宿主投影时使用最后一条直接用户消息的 ID，分离可变元数据和可续接的规范输入。`prewarm` 默认开启：只有启用提示缓存、具备稳定开发者前缀的全新对话才发送 `generate:false`，预热响应不进入模型消息。同一轮自动压缩只推进 `window_number`，复用 `turn_id` 和首次有效的 `x-codex-turn-state`，实际换轮才切换路由。手动压缩单独路由。
-- [重试](../src/features/recovery.ts)以一次流为单位：`streamMaxRetries` 默认 5，连接超时 15 秒，流空闲超时 300 秒；优先取 Retry-After，否则从 200 毫秒开始指数退避并加 ±10% 抖动。HTTP 426、超出协商帧长或关闭码 1009 直接切换。HTTP 接手后使用新的流重试预算。预算耗尽使用 `CODEX_RETRY_EXHAUSTED`，避免叠加 DSH 默认重试。
+- [轮次路由](../src/features/routing.ts)按 `agents.turnBoundaryOf(session).openTurnStartSeq` 区分用户和后台触发的真实轮次，缺失宿主投影时使用最后一条直接用户消息的 ID，分离可变元数据和可续接的规范输入。DSH 派发时输入已就绪，默认跳过推测预热。显式设置 `prewarm: true` 后，只有启用提示缓存、具备稳定开发者前缀的全新对话才发送 `generate:false`，预热响应不进入模型消息。同一轮自动压缩只推进 `window_number`，复用 `turn_id` 和首次有效的 `x-codex-turn-state`，实际换轮才切换路由。手动压缩单独路由。窗口号随检查点持久化，冷恢复、回滚和重复密文均以会话中的窗口为准。
+- [重试](../src/features/recovery.ts)以一次流为单位：`streamMaxRetries` 默认 5，连接超时 15 秒，流空闲超时 300 秒；优先取 Retry-After，否则从 200 毫秒开始指数退避并加 ±10% 抖动。HTTP 426、超出协商帧长或关闭码 1009 直接切换。握手 426 禁用当前客户端的 WS；其他回退在 max(5 分钟, Retry-After) 后由新前台请求重探，旧一代连接不能回池。HTTP 接手后使用新的流重试预算。预算耗尽使用 `CODEX_RETRY_EXHAUSTED`，避免叠加 DSH 默认重试。
 - [运行实例](../src/host/lifecycle.ts)按 Agent 归属连接和降级状态。`agent/disposed` 中止请求并清理本实例，原会话重新加载时保留缓存身份、重新允许 WS。热重载按 Agent 对象验证，避免旧实例释放误伤新客户端。
 - SSE 内层对发起请求时的传输失败和 5xx 独立使用 `requestMaxRetries`（默认 4）。主对话及活跃轮次内 V2 的 HTTP 建连失败进入 `unboundedConnectionRetries`（默认开启），等待 5、10、20、40、60 秒，封顶后持续等待，不消耗普通流预算。流开始后断线、辅助用途、轮外压缩不进入无限等待。
 - 显式 SSE 使用相同的 HTTP 恢复策略，显式 WebSocket 仍由宿主负责常规重试。`recovery` 状态流仅传阶段和次数，切换请求、终止或取消时清除。任何有计量或输出的失败均不自动重放。
 
 ## 远程压缩与缓存
 
-`session-id`、`thread-id`、`x-client-request-id` 使用稳定线程身份，不依赖是否发送 `prompt_cache_key`。禁用提示缓存时省略缓存键和选项；启用且指定 `cacheTtl` 时主请求与 V2 传入 `prompt_cache_options.ttl`（`30m` 或 `12h`）。不向标题和单独的 `/compact` 传时长。默认不覆盖上游计费选择。
+`session-id`、`thread-id`、`x-client-request-id` 按版本命名空间、渠道、会话和用途生成稳定的 `cws_` 身份，隔离原生 DSH 的原始会话键，不依赖是否发送 `prompt_cache_key`。`cacheRetention: none` 或模型优先的 `compat.promptCacheKeyMode: disabled` 禁用提示缓存时省略缓存键和选项；启用且指定 `cacheTtl` 时主请求与 V2 传入 `prompt_cache_options.ttl`（`30m` 或 `12h`）。不向标题和单独的 `/compact` 传时长。默认不覆盖上游计费选择。
 
 1. 启用提示缓存且有会话标识时，V2 和 `/responses/compact` 与对话使用同一 `prompt_cache_key`、`session-id`、`thread-id`、工具和开发者前缀。DSH 原生文本摘要与标题仍按用途隔离。独立接口只发送支持的字段，返回窗口按序保留；原样回显的受保护系统头由 DSH 重放一次。
 2. V2 沿用请求头的推理档、温度和输出上限。[增量续接](../src/features/continuation.ts)要求同一连接上次请求的配置、输入和完整输出逐项匹配。手动压缩仅保留一条回答时还须核对回答来源、响应 ID 和内容，不扩大手动替换区间。
-   - [轮内压力压缩](../src/host/compaction.ts)在原生 `compactRegion` 校验前检查选区。会话未变化、最新工具步骤已结束且调用与结果配对、上下文容得下完整输入及预留输出时，压缩和替换一起覆盖到末条工具结果。正常增量帧只带新工具结果和触发项。
-   - 显式选区、上下文超限、工具未闭合、无法核对容量或历史时沿用宿主选区。短选区优先复用见过相同前缀的连接，不拼接未替换的尾部。
+   - [压力判断](../src/host/pressure.ts)按宿主计量加待提交用户文本计算 90% 触发线。换小窗口按目标容量判断，旧模型生成 V2，目标模型回放。未配对工具不压缩。自动压缩覆盖到最近闭合的回答或工具组，未消费的尾部留在检查点外。
+   - [内容保留](../src/features/retention.ts)按每 4 个 UTF-8 字节一个 token、图片 1,844 token，从新到旧分配 64,000 token。图片只保存附件引用。密文每 12 字节估一 token，计入缩减和下一次实际用量锚定之前的压力。超过 95% 可用窗口时只替换压缩副本的连续工具结果后缀。
+   - 显式选区保持不变。手动压缩经核验包含末条回答时，重放只略过紧邻且摘要指纹相同的回答，编辑后照常发出。计量服务或容量不可用时仍由宿主选区。
 3. 响应 ID 明确失效且无输出、无计量时，用原逻辑输入新建连接并全量重试，WS 优先计入统一重试预算。仅有响应头的 `codex.response.metadata` 或 `response.metadata` 不算输出。只有触发项明确被拒且未产生输出或计量时才改走独立接口。压缩结果不建立对话基线；检查点后首轮发送新窗口，后续才能基于新回答续接。
 4. [插件重装](../src/index.ts)时，同一 Cordis 根下的新版可在 15 秒内接手仍在线的空闲会话连接。只移交有缓存身份的对话连接，按凭据、端点、配置来源、渠道、会话和用途匹配。卸载即中止在途请求，未接管连接超时关闭。健康的会话连接不设本地空闲和年龄上限；辅助连接保留 3 分钟上限。
 5. [完成响应](../src/features/stream.ts)在 DSH 回放元数据中附加 `codexWsBinding`，绑定请求配置、历史、回答、来源与当前凭据。重启、断线或改用 SSE 后，若手动选区恰好只留末条回答，且校验通过，V2 会把该回答还原到触发项前；不向新连接发送旧响应 ID，不增加预热请求。旧版本没有该标记、内容被编辑或配置改变时只发送 DSH 选区。该标记不进入上游请求。
@@ -51,7 +52,7 @@
 用 Node.js 24+ 执行 `npm ci && npm run check`。提交 [构建脚本](../scripts/build.ts)生成的两个入口及锁文件。新增安装资源时同步更新 `package.json` 和四个工作流的 `runtime`。
 
 - `npm test` 只跑离线测试，包括路由、提供商配置、状态显示、消息投影、续接和打包入口。
-- [协议差分](../tests/codex.compat.mjs)：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/codex.compat.mjs --reference`。启动隔离的本机回环服务与临时 CLI 环境，对照实际 Codex 的握手、预热、首帧、元数据、重连和回退轨迹。`compact` 场景对照[官方轮内 V2 测试](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/tests/suite/compact_remote.rs#L1948-L2036)的五帧：预热、采样、压缩、检查点全量、增量续接；校验路由标记、轮次、窗口、缓存键和响应 ID。去掉 `--reference` 即只对固定预期回放，无需安装 Codex。差分设置流重试 2 次，专测回退后断网等待、恢复为 SSE 以及 HTTP 503 的内层重试。默认预算、10 分钟 DNS 中断、切换轮次与取消由 [网络回归](../tests/network-recovery.test.mjs) 验证。
+- [协议差分](../tests/codex.compat.mjs)：`npm exec --yes --ignore-scripts --package=@openai/codex@0.180.0 -- dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/codex.compat.mjs --reference`。CLI 使用临时目录和回环上游。按 [Codex 启动预热](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/startup_prewarm.rs) 的两种时序，分别断言就绪首帧及预热首帧的固定预期，再与 CLI 实际轨迹逐帧比较。`compact` 场景检查压缩元数据、同轮路由、检查点全量和随后续接。去掉 `--reference` 后只验证固定预期，无需安装 CLI。
 - [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖已完成工具步骤的压力压缩、短选区保护、重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。

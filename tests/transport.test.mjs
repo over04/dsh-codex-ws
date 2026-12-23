@@ -10,6 +10,7 @@ const settings = { ...resolveSettings({ baseURL: 'https://relay.invalid/v1', api
   fast: 'disabled', connectTimeoutMs: 80, streamIdleTimeoutMs: 100 }
 const req = { sessionId: 'same', requestId: 'r', provider: 'a', body: { input: [{ role: 'user', content: 'A' }] } }
 const options = { provider: 'a', model: 'custom', sessionId: 'same', messages: [{ role: 'user', content: [{ type: 'text', text: 'A' }] }] }
+const thread = promptCacheKey(req.sessionId, undefined, req.provider)
 const snapshot = (id, text) => ({ type: 'response.completed', response: { id, output: [
   { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] },
 ] } })
@@ -169,6 +170,13 @@ test('branch selection, provider and purpose isolation, and WS-only fields', asy
 
 const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
 const compacted = { type: 'response.completed', response: { id: 'compact', output: [checkpoint] } }
+function compactPayload({ client_metadata, stream, ...payload }) {
+  const meta = JSON.parse(client_metadata['x-codex-turn-metadata'])
+  assert.equal(stream, true)
+  assert.equal(meta.request_kind, 'compaction')
+  assert.equal(meta.compaction.implementation, 'responses_compaction_v2')
+  return payload
+}
 
 test('fixed WS without prompt caching keeps the live turn across compaction and a reconnect', async () => {
   const config = { ...settings, transport: 'websocket' }
@@ -188,7 +196,7 @@ test('fixed WS without prompt caching keeps the live turn across compaction and 
   assert.ok(sent.every(({ body }) => !body.prompt_cache_key && !body.previous_response_id))
   const meta = sent.map(({ body }) => body.client_metadata)
   assert.deepEqual(meta.map(m => m['x-codex-turn-state']), [undefined, 'first', 'first', undefined])
-  assert.deepEqual(meta.map(m => m['x-codex-window-id']), ['same:0', 'same:0', 'same:1', 'same:1'])
+  assert.deepEqual(meta.map(m => m['x-codex-window-id']), [0, 0, 1, 1].map(n => `${thread}:${n}`))
   assert.equal(new Set(meta.slice(0, 3).map(m => m.turn_id)).size, 1)
   assert.notEqual(meta[2].turn_id, meta[3].turn_id)
 })
@@ -224,7 +232,7 @@ test('V2 sends the original prefix untouched but retains only user turns across 
   assert.deepEqual(sent[2].body.input.map(read), ['next'])
   const again = await summary([...more, history])
   assert.deepEqual(again.summary[0].codexWs.output.map(read), [task.content[0].text, 'continue', 'tail', 'next', 'checkpoint'])
-  assert.ok(sent.every(({ body }) => body.prompt_cache_key === options.sessionId))
+  assert.ok(sent.every(({ body }) => body.prompt_cache_key === thread))
   assert.ok(sent.every(({ body }) => !JSON.stringify(body).includes('codexWs')))
 })
 
@@ -266,9 +274,9 @@ test('standalone compact keeps the chat prefix and cache route without duplicati
     const [v2, standalone] = requests
     assert.equal(standalone.url, config.sseUrl + '/compact')
     for (const request of requests) {
-      assert.equal(request.headers['session-id'], promptCacheKey(chat.sessionId))
-      assert.equal(request.headers['thread-id'], promptCacheKey(chat.sessionId))
-      assert.equal(request.headers['x-client-request-id'], promptCacheKey(chat.sessionId))
+      assert.equal(request.headers['session-id'], promptCacheKey(chat.sessionId, undefined, chat.provider))
+      assert.equal(request.headers['thread-id'], request.headers['session-id'])
+      assert.equal(request.headers['x-client-request-id'], request.headers['session-id'])
       assert.equal(request.body.prompt_cache_key, body.prompt_cache_key)
       assert.deepEqual(request.body.tools, body.tools)
       assert.deepEqual(request.body.reasoning, body.reasoning)
@@ -298,8 +306,8 @@ test('cache opt-out and re-enable cannot inherit a stale WS handshake', async ()
   assert.equal(connections.length, 2)
   assert.equal(sent[2].socket, sent[1].socket)
   assert.equal(sent[3].socket, sent[0].socket)
-  for (const { socket } of sent) assert.equal(socket.headers['session-id'], options.sessionId)
-  assert.deepEqual(sent.map(({ body }) => body.prompt_cache_key), [undefined, 'same', 'same', undefined])
+  for (const { socket } of sent) assert.equal(socket.headers['session-id'], thread)
+  assert.deepEqual(sent.map(({ body }) => body.prompt_cache_key), [undefined, thread, thread, undefined])
 })
 
 test('late rate limits preserve the warm socket but stray response frames retire it', async () => {
@@ -352,11 +360,11 @@ test('remote V2 continues the exact conversation prefix, then starts a new windo
   await generate([...window, assistant('done'), ...chat.messages])
   assert.equal(connections.length, 1)
   const [before, compact, after, last] = sent.map(x => x.body)
-  const key = promptCacheKey(chat.sessionId)
+  const key = promptCacheKey(chat.sessionId, undefined, chat.provider)
   assert.equal(connections[0].headers['session-id'], key)
   assert.equal(connections[0].headers['thread-id'], key)
   assert.equal(compact.prompt_cache_key, key)
-  assert.deepEqual(compact, { ...before, previous_response_id: 'before', input: [{ type: 'compaction_trigger' }] })
+  assert.deepEqual(compactPayload(compact), { ...before, previous_response_id: 'before', input: [{ type: 'compaction_trigger' }] })
   assert.equal(after.previous_response_id, undefined)
   assert.deepEqual(after.input, [...summary[0].codexWs.output, ...before.input])
   assert.equal(last.previous_response_id, 'after')
@@ -379,9 +387,13 @@ test('manual V2 verifies the retained answer, retries a lost ID in full and keep
   assert.equal(summary[0].codexWs.requestPath, 'ws-retry')
   assert.equal(connections.length, 2)
   const [before, delta, replay] = sent.map(x => x.body)
-  assert.deepEqual(delta, { ...before, previous_response_id: 'prior', input: [{ type: 'compaction_trigger' }] })
-  assert.deepEqual(replay, { ...before, input: [...before.input, ...output, { type: 'compaction_trigger' }] })
-  assert.deepEqual(summary[0].codexWs.output, [checkpoint], 'retained answer must not inflate user retention budget')
+  assert.deepEqual(compactPayload(delta), { ...before, previous_response_id: 'prior', input: [{ type: 'compaction_trigger' }] })
+  assert.deepEqual(compactPayload(replay), { ...before, input: [...before.input, ...output, { type: 'compaction_trigger' }] })
+  assert.deepEqual(summary[0].codexWs.output, [...before.input, checkpoint], 'retain user content, never copy the assistant into the checkpoint')
+  const saved = { role: 'user', source: { kind: 'compact-checkpoint' }, content: structuredClone(summary) }
+  const restore = tail => buildCreateBody(config, { ...chat, messages: [saved, tail] }, { transport: 'websocket' }).body.input
+  assert.deepEqual(restore(answer), [...before.input, checkpoint], 'the final answer is already covered by V2')
+  assert.equal(restore({ ...answer, content: [{ type: 'text', text: 'edited' }] }).at(-1).content[0].text, 'edited')
 })
 
 test('manual V2 after restart reconstructs the verified conversation without sending a stale ID', async () => {
@@ -414,15 +426,15 @@ test('manual V2 after restart reconstructs the verified conversation without sen
     const { summary } = await remoteSummary(current, selected, { profile }, answer)
     const { body, socket } = sent.at(-1)
     assert.equal(body.previous_response_id, undefined, variant)
-    assert.equal(socket.headers['session-id'], promptCacheKey(selected.sessionId), variant)
-    assert.equal(body.prompt_cache_key, variant === 'disabled' ? undefined : promptCacheKey(selected.sessionId), variant)
+    assert.equal(socket.headers['session-id'], promptCacheKey(selected.sessionId, undefined, selected.provider), variant)
+    assert.equal(body.prompt_cache_key, variant === 'disabled' ? undefined : socket.headers['session-id'], variant)
     assert.deepEqual(body.input, [...before.input, ...variant === 'exact' ? output : [], trigger], variant)
     if (variant === 'exact') {
       assert.equal(summary[0].codexWs.requestPath, 'ws-restored')
       assert.equal(body.prompt_cache_key, before.prompt_cache_key)
       assert.equal(state.response.codexWsBinding.length, 64)
     }
-    assert.deepEqual(summary[0].codexWs.output, [checkpoint])
+    assert.deepEqual(summary[0].codexWs.output, [...before.input, checkpoint])
     assert.doesNotMatch(JSON.stringify(body), /codexWsBinding|test-only|new-key/)
   }
   assert.equal(sent.length, 11, 'no warmup or extra generation on restart')
@@ -467,14 +479,15 @@ test('native compaction, other providers and opt-out sessions do not share the V
   await remoteSummary(config, { ...compact, sessionId: 'another' }, {})
   await remoteSummary(config, compact, { profile: { cacheRetention: 'none' } })
   assert.equal(connections.length, 5)
-  assert.equal(sent[0].body.prompt_cache_key, promptCacheKey(options.sessionId, 'compaction'))
+  assert.equal(sent[0].body.prompt_cache_key, promptCacheKey(options.sessionId, 'compaction', options.provider))
   assert.notEqual(sent[0].body.prompt_cache_key, sent[1].body.prompt_cache_key)
-  assert.equal(sent[1].socket.headers['session-id'], options.sessionId)
-  assert.equal(sent[1].socket.headers['thread-id'], options.sessionId)
-  assert.equal(sent[3].body.prompt_cache_key, 'another')
+  assert.equal(sent[1].socket.headers['session-id'], thread)
+  assert.equal(sent[1].socket.headers['thread-id'], thread)
+  assert.notEqual(sent[2].body.prompt_cache_key, thread, 'another provider must not collide at the gateway')
+  assert.equal(sent[3].body.prompt_cache_key, promptCacheKey('another', undefined, options.provider))
   assert.equal(sent[4].body.prompt_cache_key, undefined)
-  assert.equal(sent[4].socket.headers['session-id'], options.sessionId)
-  assert.equal(sent[4].socket.headers['thread-id'], options.sessionId)
+  assert.equal(sent[4].socket.headers['session-id'], thread)
+  assert.equal(sent[4].socket.headers['thread-id'], thread)
 })
 
 test('remote V2 uses a fresh connection with the same identity while chat is busy', async () => {
@@ -807,7 +820,7 @@ test('WS first: prewarm contains only the prefix; routing is scoped to the tool 
   const answer = snapshot('answer', 'ok')
   install(deliver(meta('route-A'), done('warm', [])), deliver(meta('ignored'), done('r1', [call])),
     deliver(answer), deliver(snapshot('next', 'fine')))
-  assert.deepEqual(await run(first), [meta('ignored'), done('r1', [call])])
+  assert.deepEqual(await Array.fromAsync(runTransport({ ...settings, prewarm: true }, 'auto', first)), [meta('ignored'), done('r1', [call])])
   const follow = { ...first.body, input: [...first.body.input, call, result] }
   await run({ ...first, body: follow })
   await run({ ...first, body: { ...follow, input: [...follow.input, ...answer.response.output, ...req.body.input] } })
@@ -822,7 +835,7 @@ test('WS first: prewarm contains only the prefix; routing is scoped to the tool 
 test('a refused warmup is discarded; a new socket receives the whole logical input exactly once', async () => {
   const body = { prompt_cache_key: 'same', input: [{ role: 'developer', content: 'rules' }, ...req.body.input] }
   install(deliver({ type: 'error', status: 400, error: { message: 'unsupported generate' } }), deliver(snapshot('ok', 'done')))
-  assert.deepEqual(await run({ ...req, body }), [snapshot('ok', 'done')])
+  assert.deepEqual(await Array.fromAsync(runTransport({ ...settings, prewarm: true }, 'auto', { ...req, body })), [snapshot('ok', 'done')])
   assert.equal(connections.length, 2)
   assert.equal(sent[0].body.generate, false)
   assert.equal(sent[1].body.previous_response_id, undefined)
@@ -977,4 +990,101 @@ test('WS first: a compact retry and HTTP switch keep the exact trigger and set t
   assert.equal(answer.at(-1).replayState.response.codexWsPath, 'sse')
   assert.equal(requests.length, 2)
   assert.equal(sent.length, 3)
+})
+
+test('Codex thin completion keeps unindexed tool call IDs and partial_answer on the original socket', async () => {
+  const tool = call_id => ({ type: 'function_call', call_id, name: 'lookup', arguments: '{}' })
+  const partial = { ...snapshot('x', 'progress').response.output[0], id: 'x', phase: 'partial_answer' }
+  const events = [partial, tool('a'), tool('b')].map(item => ({ type: 'response.output_item.done', item }))
+  install(deliver(...events, { type: 'response.completed', response: { id: 'rust' } }), deliver(compacted))
+  const config = { ...settings, transport: 'auto' }
+  const chunks = await Array.fromAsync(interceptedStream(options, async () => ({ settings: config, transport: 'auto' }), {}))
+  assert.equal(chunks.at(-1).reason.kind, 'tool-calls')
+  const source = { ...options, kind: 'model', replayState: chunks.at(-1).replayState }
+  const assistant = { role: 'assistant', source, content: chunks.filter(c => c.type === 'block-end').map(c => c.block) }
+  const outputs = ['a', 'b'].map(toolCallId => ({ role: 'tool', toolCallId, content: [{ type: 'text', text: 'ok' }] }))
+  const messages = [...options.messages, assistant, ...outputs]
+  const full = buildCreateBody(config, { ...options, messages }, { transport: 'auto' })
+  assert.equal(full.body.input[1].phase, 'partial_answer')
+  const result = await remoteSummary(config, { ...options, messages, purpose: 'compaction' }, {}, undefined, 'open')
+  assert.equal(result.summary[0].codexWs.requestPath, 'ws-delta')
+  assert.equal(sent[1].body.previous_response_id, 'rust')
+  assert.deepEqual(sent[1].body.input, [...full.body.input.slice(-2), { type: 'compaction_trigger' }])
+})
+
+test('a different replay response ID vetoes an otherwise identical branch prefix', async () => {
+  install(deliver(snapshot('wrong', 'ok')), deliver(snapshot('new', 'done')))
+  await run()
+  const next = extend('wrong', 'ok')
+  await run({ ...next, precedingResponseId: 'right' })
+  assert.equal(sent[1].body.previous_response_id, undefined)
+  assert.deepEqual(sent[1].body.input, next.body.input)
+})
+
+test('identical encrypted checkpoints still advance on commit and retain the window after cold restart', async () => {
+  const config = { ...settings, transport: 'auto' }
+  const compact = messages => remoteSummary(config, { ...options, messages, purpose: 'compaction' }, {}, undefined, 'turn')
+  const resume = result => ({ role: 'user', source: { kind: 'compact-checkpoint' }, content: structuredClone(result.summary) })
+  install(deliver(compacted), deliver(compacted), deliver(snapshot('back', 'ok')))
+  const one = await compact(options.messages)
+  const two = await compact([resume(one), { role: 'assistant', content: [{ type: 'text', text: 'answered' }] }])
+  assert.equal(two.summary[0].codexWs.windowNumber, 2)
+  closeIdleSockets()
+  await Array.fromAsync(interceptedStream({ ...options, messages: [resume(two), ...options.messages] },
+    async () => ({ settings: config, transport: 'auto' }), {}))
+  assert.deepEqual(sent.map(s => s.body.client_metadata['x-codex-window-id']), [0, 1, 2].map(i => `${thread}:${i}`))
+  assert.ok(sent.every(s => s.body.previous_response_id === undefined && s.body.prompt_cache_key === thread))
+  assert.doesNotMatch(JSON.stringify(sent[2].body), /windowNumber|codexWs|coveredAnswer/)
+})
+
+test('mixed indices and duplicate thin completions never grant incremental reuse', async () => {
+  const item = { ...snapshot('first', 'ok').response.output[0], id: 'msg' }
+  const done = { type: 'response.output_item.done', item }
+  for (const events of [[done, done], [{ ...done, type: 'response.output_item.added', output_index: 0 }, done]]) {
+    closeIdleSockets()
+    install(deliver(...events, { type: 'response.completed', response: { id: 'first' } }), deliver(snapshot('last', 'ok')))
+    await run(); await run(extend('first', 'ok'))
+    assert.equal(sent.at(-1).body.previous_response_id, undefined)
+  }
+})
+
+test('V2 rejects two distinct authoritative checkpoints and an oversized ciphertext without replay', async () => {
+  const config = { ...settings, transport: 'auto' }
+  const done = { type: 'response.output_item.done', item: checkpoint }
+  const other = { ...checkpoint, encrypted_content: 'x'.repeat(120000) }
+  const terminal = { type: 'response.completed', response: { id: 'c', output: [other] } }
+  install(deliver(done, terminal), deliver(done, done, compacted), deliver(terminal))
+  const compact = () => remoteSummary(config, { ...options, purpose: 'compaction' }, {}, undefined, 'turn', { selectionTokens: 5000 })
+  await assert.rejects(compact(), /唯一/)
+  await assert.rejects(compact(), /唯一/)
+  await assert.rejects(compact(), /保留原历史/)
+  assert.equal(sent.length, 3)
+})
+
+test('temporary fallback probes WS only on the next foreground request after cooldown', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  const config = { ...settings, streamMaxRetries: 0, transport: 'auto' }
+  const verify = () => Array.fromAsync(interceptedStream(options, async () => ({ settings: config, transport: 'auto' }), {}))
+  install(s => s.close(), deliver(compacted))
+  const posts = []
+  globalThis.fetch = async (_, init) => {
+    posts.push(init)
+    return new Response('data: ' + JSON.stringify(snapshot('http', 'ok')) + '\n\n')
+  }
+  await verify()
+  t.mock.timers.tick(299999)
+  await verify()
+  assert.equal(connections.length, 1)
+  assert.equal(posts.length, 2)
+  for (const { body, headers } of posts) {
+    const packet = JSON.parse(body)
+    assert.equal(packet.prompt_cache_key, thread)
+    assert.equal(packet.client_metadata['x-codex-turn-metadata'], headers['x-codex-turn-metadata'])
+  }
+  t.mock.timers.tick(1)
+  const result = await remoteSummary(config, { ...options, purpose: 'compaction' }, {}, undefined, 'turn')
+  assert.equal(result.summary[0].codexWs.requestPath, 'ws-new')
+  assert.equal(connections.length, 2)
+  assert.equal(sent[1].body.previous_response_id, undefined)
+  assert.equal(sent[1].body.prompt_cache_key, thread)
 })

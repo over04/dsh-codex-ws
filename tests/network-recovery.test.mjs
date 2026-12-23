@@ -6,7 +6,8 @@ import { bindClients } from '../src/host/lifecycle.ts'
 import { createTransportStatus } from '../src/host/status.ts'
 import { RetryBudget, httpFailure, requestRetryDelay, TransportError } from '../src/features/recovery.ts'
 import { mountSocketPool, runTransport } from '../src/features/transport.ts'
-import { buildCreateBody } from '../src/features/responses.ts'
+import { buildCreateBody, promptCacheKey } from '../src/features/responses.ts'
+const thread = promptCacheKey('thread', undefined, 'test')
 
 const cfg = resolveSettings({ baseURL: 'https://test.invalid/v1', apiKey: 'offline' })
 const request = { provider: 'test', sessionId: 'thread', requestId: 'ignored', body: { model: 'test', input: [] } }
@@ -67,7 +68,8 @@ test('after WS fallback, ten minutes of DNS failures resume on HTTP without rest
   await run()
   assert.equal(upgrades, 1)
   assert.equal(new Set(attempts.map(r => r.headers['x-codex-turn-metadata'])).size, 1)
-  assert.ok(attempts.every(r => r.headers['x-client-request-id'] === 'thread' && !JSON.parse(r.body).previous_response_id))
+  assert.notEqual(thread, 'thread')
+  assert.ok(attempts.every(r => r.headers['x-client-request-id'] === thread && !JSON.parse(r.body).previous_response_id))
 })
 
 test('cancellation interrupts either HTTP backoff without sending another POST', async t => {
@@ -100,10 +102,10 @@ test('auxiliary work and opted-out connections exhaust; billed errors never repl
 
 test('TTL is optional, independent of session identity, and excluded from auxiliary calls', () => {
   const make = (cacheTtl, profile, purpose) => buildCreateBody({ ...cfg, cacheTtl },
-    { sessionId: 'thread', model: 'model', messages: [], purpose }, { transport: 'auto', profile })
+    { provider: 'test', sessionId: 'thread', model: 'model', messages: [], purpose }, { transport: 'auto', profile })
   for (const ttl of ['30m', '12h']) {
     const { body, requestId } = make(ttl)
-    assert.equal(requestId, 'thread')
+    assert.equal(requestId, thread)
     assert.equal(body.prompt_cache_key, requestId)
     assert.deepEqual(body.prompt_cache_options, { ttl })
     const omitted = make(ttl, { cacheRetention: 'none' })

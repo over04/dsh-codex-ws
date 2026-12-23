@@ -13,6 +13,7 @@ import { resolveSettings } from '../src/host/config.ts'
 import { mountSocketPool, runTransport } from '../src/features/transport.ts'
 import { remoteSummary } from '../src/features/compact.ts'
 import { interceptedStream } from '../src/features/stream.ts'
+import { promptCacheKey } from '../src/features/routing.ts'
 
 const execute = promisify(execFile)
 const reference = process.argv.includes('--reference')
@@ -26,7 +27,7 @@ const output = { id: 'msg_test', type: 'message', role: 'assistant', status: 'co
 const completed = (id, items) => ({ type: 'response.completed', response: { id, status: 'completed', output: items } })
 const answer = [{ type: 'response.created', response: { id: 'resp_test' } },
   { type: 'response.output_item.done', item: output, output_index: 0 }, completed('resp_test', [output])]
-// Codex 0.177.4 core/tests/suite/compact_remote.rs: mid-turn V2 on one WS.
+// Codex 0.180.0 core/tests/suite/compact_remote.rs: mid-turn V2 on one WS.
 // Return a different routing header at every step: only the first one should stick.
 const routeHeader = 'x-codex-turn-state'
 const checkpoint = { type: 'compaction', encrypted_content: 'LOCAL_CHECKPOINT' }
@@ -34,8 +35,9 @@ const toolCall = i => ({ type: 'function_call', id: 'fc_' + i, call_id: 'call_' 
   name: 'nonexistent_local_parity_dummy', arguments: '{}', status: 'completed' })
 let compactTurn
 function compactFrame(client, frame, info) {
-  const n = traces.length - 2 // upgrade and prewarm already recorded
-  assert.ok(n >= 0 && n < 4)
+  const n = traces.length - (traces[1] === 'warm' ? 2 : 1) // an arriving turn may skip speculative prewarm
+  assert.ok(n >= 0 && n < 4, JSON.stringify({ traces, n, kind: info.request_kind, window: info.window_number,
+    previous: frame.previous_response_id, input: frame.input.map(item => item.type) }))
   const metadata = frame.client_metadata
   compactTurn ??= metadata.turn_id
   assert.ok(compactTurn)
@@ -45,7 +47,11 @@ function compactFrame(client, frame, info) {
   assert.equal(metadata['x-codex-window-id'], metadata.thread_id + ':' + info.window_number)
   assert.equal(frame.prompt_cache_key, metadata.thread_id)
   assert.equal(frame.input.some(item => item.type === 'compaction'), n === 2)
-  if (n === 1) assert.deepEqual(frame.input.map(item => item.type), ['function_call_output', 'compaction_trigger'])
+  if (n === 1) {
+    assert.deepEqual(frame.input.map(item => item.type), ['function_call_output', 'compaction_trigger'])
+    assert.deepEqual(info.compaction, { trigger: 'auto', reason: 'context_limit',
+      implementation: 'responses_compaction_v2', phase: 'mid_turn', strategy: 'memento' })
+  }
   record([info.request_kind, info.window_number, metadata[routeHeader] ?? '-', frame.previous_response_id ?? 'full'].join(':'))
   const id = 'resp_' + n
   const item = [toolCall(1), checkpoint, toolCall(2), output][n]
@@ -127,7 +133,7 @@ server.on('upgrade', (req, socket, head) => {
       if (scenario === 'disconnect') return client.terminate()
       if (scenario === 'lost-once' && handshakes === 1) { client.terminate(); return }
       if (scenario === 'close-size') { client.close(1009); return }
-      if (handshakes === 1 && (scenario === 'lost-id' || scenario === 'expired')) {
+      if (handshakes === 1 && ((scenario === 'lost-id' && frame.previous_response_id) || scenario === 'expired')) {
         const code = scenario === 'lost-id' ? 'previous_response_not_found' : 'websocket_connection_limit_reached'
         client.send(JSON.stringify({ type: 'error', status: 400, error: { code }, headers: { 'retry-after-ms': '2' } }))
         return
@@ -197,17 +203,28 @@ async function compactPlugin(settings) {
   await step(2)
   await step()
 }
-async function plugin() {
+async function plugin(prewarm = false) {
   const sockets = mountSocketPool()
   try {
-    const settings = { ...resolveSettings({ baseURL, apiKey: 'local-fixture', streamMaxRetries: 2, requestMaxRetries: requestRetries() }), socketPool: sockets.pool }
+    const settings = { ...resolveSettings({ baseURL, apiKey: 'local-fixture', prewarm, streamMaxRetries: 2, requestMaxRetries: requestRetries() }), socketPool: sockets.pool }
     if (scenario === 'compact') return await compactPlugin({ ...settings, transport: 'auto' })
     const response = await Array.fromAsync(runTransport(settings, 'auto', { sessionId: 'local', provider: 'test',
       onRecovery: status => { if (status?.kind === 'network') restore() },
-      requestId: 'offline', signal: AbortSignal.timeout(15000), body: { model: 'gpt-5.4', prompt_cache_key: 'local',
+      requestId: 'offline', signal: AbortSignal.timeout(15000), body: { model: 'gpt-5.4', prompt_cache_key: promptCacheKey('local', undefined, 'test'),
         input: [{ role: 'developer', content: 'Local test' }, { role: 'user', content: prompt }] } }))
     assert.equal(response.at(-1)?.response.id, 'resp_test')
   } finally { sockets.dispose() }
+}
+// The startup worker can prewarm before the first user turn, or cede the socket to it.
+// Verify both separately against fixed expectations, then compare the matching full trace.
+const cold = {
+  compact: ['WS:101', 'turn:0:-:full', 'compaction:0:route-0:resp_0', 'turn:1:route-0:full', 'turn:1:route-0:resp_2'],
+  normal: ['WS:101', 'full'],
+  disconnect: ['WS:101', 'full', 'WS:101', 'full', 'WS:101', 'full', 'SSE'],
+  'lost-once': ['WS:101', 'full', 'WS:101', 'full'],
+  'close-size': ['WS:101', 'full', 'SSE'],
+  'lost-id': ['WS:101', 'full'],
+  expired: ['WS:101', 'full', 'WS:101', 'full'],
 }
 const fixtures = {
   compact: ['WS:101', 'warm', 'turn:0:-:resp_warm', 'compaction:0:route-0:resp_0', 'turn:1:route-0:full', 'turn:1:route-0:resp_2'],
@@ -239,10 +256,13 @@ try {
   if (reference) console.log((await execute('codex', ['--version'])).stdout.trim())
   for (const [name, expected] of Object.entries(fixtures)) {
     scenario = name
-    const actual = await trace(plugin)
-    if (reference) assert.deepEqual(actual, await trace(codex), name + ' vs Codex CLI')
-    assert.deepEqual(actual, expected, name)
-    console.log(name, actual.join(' -> '))
+    const immediate = await trace(plugin)
+    assert.deepEqual(immediate, cold[name] ?? expected, name + ' ready input')
+    const warmed = cold[name] ? await trace(() => plugin(true)) : immediate
+    assert.deepEqual(warmed, expected, name + ' prewarmed')
+    const observed = reference ? await trace(codex) : immediate
+    assert.deepEqual(observed.includes('warm') ? warmed : immediate, observed, name + ' vs Codex CLI')
+    console.log(name, observed.join(' -> '))
   }
 } finally {
   for (const client of ws.clients) client.terminate()

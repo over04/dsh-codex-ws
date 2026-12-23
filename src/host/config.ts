@@ -60,7 +60,7 @@ const SCHEMA = {
     },
     22: {
       type: 'boolean',
-      meta: { default: true, description: '首次对话仅用开发者前缀预热支持 generate:false 的 WebSocket。' },
+      meta: { default: false, description: '在首次对话前用稳定开发者前缀预热 WebSocket。默认直接发送已就绪的请求。' },
     },
     23: {
       type: 'number',
@@ -230,7 +230,7 @@ export function resolveSettings(config: unknown, provider: ProviderSettings = {}
     streamMaxRetries: Math.floor(clampInt(cfg.streamMaxRetries, 5, 0, 100)),
     requestMaxRetries: Math.floor(clampInt(cfg.requestMaxRetries, 4, 0, 100)),
     unboundedConnectionRetries: cfg.unboundedConnectionRetries !== false,
-    prewarm: cfg.prewarm !== false,
+    prewarm: cfg.prewarm === true,
     connectTimeoutMs: clampInt(cfg.connectTimeoutMs, 15000, 1000, 120000),
   }
 }

@@ -52,7 +52,7 @@ export async function* interceptedStream(
       persistent: settings.persistent && !purpose }, secret)
     const projected = await whileActive(projectOptions(options, projection, settings), signal)
     signal?.throwIfAborted()
-    const { body, requestId } = buildCreateBody(settings, projected, { transport, profile: projection.profile })
+    const { body, requestId, window, precedingResponseId } = buildCreateBody(settings, projected, { transport, profile: projection.profile })
     // Only record time ranges, not the provider’s signed references, audio or frames.
     function recordRead(item: Fields) {
       if (!projected.videos || item.type !== 'video_read_call' || item.execution === 'client') return
@@ -69,7 +69,7 @@ export async function* interceptedStream(
     let finish: StreamChunk | undefined
     let requestPath: RequestPath | undefined
     for await (const event of runTransport(settings, transport, {
-      body, requestId, sessionId, provider, purpose, signal,
+      body, requestId, window, precedingResponseId, sessionId, provider, purpose, signal,
       turnKey: sessionId && !purpose ? hostTurn ?? turnKey(options.messages) : undefined,
       onRecovery: onTransport?.recovery,
       onTransport(mode, path) { requestPath = path; onTransport?.(mode, path) },

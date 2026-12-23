@@ -27,13 +27,13 @@ ctx.provide('sessionProjections', { register: async () => ({}) })
 ctx.provide('llm', {
   listProviders: () => providers.map(id => ({ id })),
   listConfigurableProviders: () => providers.map(provider => ({ provider, settingsNs: provider, settingsPath: [] })),
-  resolveModelInfo: async () => ({ context: { contextWindow: 128000 } }),
+  resolveModelInfo: async (_provider, model) => ({ context: { contextWindow: model === 'small' ? 80000 : 128000 } }),
 })
 ctx.provide('tokenMeter', {
   estimateMessage: () => 100,
   contextPressure: () => ({ contextWindow: 128000 }),
   measure: session => ({
-    totalTokens: session.surface.replaceGeneration ? 200 : session.tokens ?? 110000,
+    totalTokens: session.surface.replaceGeneration ? 200 : session.tokens ?? 116000,
     nodes: session.surface.nodes.map(seq => ({ seq, tokens: 30000, heuristicTokens: 30000 })),
   }),
 })
@@ -77,7 +77,7 @@ const pruner = presets.serviceFor(first.agent, 'toolResultPruner')
 assert.equal(ctx.get('compaction'), undefined)
 assert.equal(first.agent.ctx.get('compaction'), undefined)
 const original = engine.summarize = async () => { native++ }
-const originalIfNeeded = engine.compactIfNeeded, originalRegion = engine.compactRegion
+const originalIfNeeded = engine.compactIfNeeded, originalRegion = engine.compactRegion, originalPressure = engine.compactPressure
 const originalPrune = pruner.pruneSession = () => { pruned++ }
 let baseURL = 'https://test.invalid/v1/responses'
 const mount = (loadPlugin = apply) => ctx.plugin({ inject, apply: scope => loadPlugin(scope, {
@@ -185,10 +185,15 @@ try {
   assert.deepEqual(progress, ['false', 'true', 'false'])
   assert.deepEqual(other, ['false'])
   assert.deepEqual(requests[0].body.input.at(-1), { type: 'compaction_trigger' })
-  assert.equal(requests[0].body.prompt_cache_key, 'thread')
+  const thread = requests[0].body.prompt_cache_key
+  assert.match(thread, /^cws_[A-Za-z0-9_-]{43}$/)
+  assert.notEqual(thread, 'thread')
+  const manualMeta = JSON.parse(requests[0].body.client_metadata['x-codex-turn-metadata'])
+  assert.deepEqual(manualMeta.compaction, { trigger: 'manual', reason: 'user_requested',
+    implementation: 'responses_compaction_v2', phase: 'standalone_turn', strategy: 'memento' })
   assert.equal(requests[0].body.max_output_tokens, config.maxTokens)
   assert.equal(requests[0].body.temperature, config.temperature)
-  assert.deepEqual([requests[0].session, requests[0].thread], ['thread', 'thread'])
+  assert.deepEqual([requests[0].session, requests[0].thread], [thread, thread])
   const { session } = manual
   const messages = JSON.parse(JSON.stringify(session.surface.nodes.map(i => deriveEventMessage(session.eventAt(i)))))
   await enable(false)
@@ -210,7 +215,7 @@ try {
   const result = await engine.compactIfNeeded(pressure, 'pressure', signal)
   assert.equal(requests.at(-1).url, 'https://test.invalid/v1/responses/compact')
   const fallback = requests.at(-1)
-  assert.deepEqual([fallback.body.prompt_cache_key, fallback.session, fallback.thread], ['thread', 'thread', 'thread'])
+  assert.deepEqual([fallback.body.prompt_cache_key, fallback.session, fallback.thread], [thread, thread, thread])
   assert.deepEqual(fallback.body.input, requests.at(-2).body.input.slice(0, -1))
   assert.equal(fallback.body.tools[0].name, 'lookup')
   assert.deepEqual(fallback.body.tools, requests[0].body.tools)
@@ -237,17 +242,40 @@ try {
   pruner.pruneSession(off.session)
   assert.equal(await ctx.waterfall('llm/stream', { ...config, messages, signal }, () => 'native'), 'native')
   assert.deepEqual([native, pruned, requests.length], [4, 4, 5], 'off bypasses compression, pruning and checkpoint replay')
-  // Preserve explicit ranges and the shorter span when the full history isn't safe.
+  // The plugin owns 90% pressure only on selected routes. An explicit region stays exact.
   await enable(true)
-  for (const kind of ['explicit', 'context-overflow', 'pending', 'over-budget']) {
-    const scoped = owner(true, 3)
-    finishTool(scoped.session, kind === 'pending')
-    if (kind === 'over-budget') scoped.session.tokens = 120000
+  const below = owner(true)
+  below.session.tokens = 115199
+  const count = requests.length
+  assert.equal(await engine.compactIfNeeded(below, 'pressure', signal), null)
+  const pending = owner(true)
+  finishTool(pending.session, true)
+  assert.equal(await engine.compactIfNeeded(pending, 'pressure', signal), null)
+  assert.equal(requests.length, count)
+  replies.push(stream(completed([checkpoint])))
+  await ctx.waterfall('agent/pre-step', { agent: below, step: 1, messages: [text('user', 'next')] },
+    () => engine.compactIfNeeded(below, 'pressure', signal))
+  assert.equal(requests.length, count + 1, 'pending input reaches the limit')
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).body), /next|tail/)
+  for (const kind of ['explicit', 'context-overflow', 'at-limit', 'oversized']) {
+    const scoped = owner(true, kind === 'explicit' ? 3 : 6)
+    finishTool(scoped.session)
+    if (kind === 'at-limit') scoped.session.tokens = 115200
+    if (kind === 'oversized') {
+      scoped.session.tokens = 130000
+      scoped.session.eventAt(6).data.message.content[0].text = 'x'.repeat(40000)
+    }
     replies.push(stream(completed([checkpoint])))
     if (kind === 'explicit') await engine.compactRegion(1, 3, scoped, signal)
     else await engine.compactIfNeeded(scoped, kind === 'context-overflow' ? kind : 'pressure', signal)
-    assert.equal(requests.at(-1).body.input.some(i => i.type === 'function_call'), false, kind)
-    assert.deepEqual(scoped.session.surface.nodes.slice(-2), [5, 6])
+    const input = requests.at(-1).body.input
+    assert.equal(input.some(i => i.type === 'function_call'), kind !== 'explicit', kind)
+    if (kind === 'oversized') {
+      assert.deepEqual(input.at(-2), { type: 'function_call_output', call_id: tool.call_id,
+        output: 'Output exceeded the available model context and was truncated' })
+      assert.equal(scoped.session.eventAt(6).data.message.content[0].text.length, 40000)
+    }
+    assert.equal(scoped.session.surface.nodes.length, kind === 'explicit' ? 4 : 2)
   }
   // Real /compact excludes the final answer even with retainTokens=0. The WS
   // continuation may use it as context, but the durable span must not grow.
@@ -263,7 +291,8 @@ try {
     socket.on('message', raw => {
       const frame = JSON.parse(raw)
       frames.push(frame)
-      assert.equal(req.headers['session-id'], 'thread')
+      assert.equal(req.headers['session-id'], thread)
+      assert.equal(req.headers['x-codex-beta-features'], 'remote_compaction_v2')
       assert.equal(req.headers['thread-id'], frame.prompt_cache_key)
       const event = completed(frame.input.at(-1).type === 'compaction_trigger' ? [checkpoint] : output)
       event.response.id = 'reply-' + frames.length
@@ -311,7 +340,10 @@ try {
     assert.equal(frames.length, cold ? 4 : 2)
     assert.equal(result.summary[0].codexWs.requestPath, cold ? 'ws-restored' : 'ws-delta')
     const trigger = { type: 'compaction_trigger' }
-    assert.deepEqual(frames.at(-1), cold ? { ...before, input: [...before.input, ...output, trigger] }
+    const { client_metadata, stream: streaming, ...triggerBody } = frames.at(-1)
+    assert.equal(streaming, true)
+    assert.equal(JSON.parse(client_metadata['x-codex-turn-metadata']).compaction.phase, 'standalone_turn')
+    assert.deepEqual(triggerBody, cold ? { ...before, input: [...before.input, ...output, trigger] }
       : { ...before, input: [trigger], previous_response_id: 'reply-1' })
     assert.equal(idle.session.deriveMessages().at(-1), answer)
     assert.deepEqual(idle.session.deriveMessages()[1].content.find(b => b.codexWs).codexWs.output, [before.input[1], checkpoint])
@@ -340,8 +372,41 @@ try {
   assert.deepEqual(after.input, [sampling.input[0], ...installed.summary[0].codexWs.output])
   assert.equal(new Set(frames.map(f => f.client_metadata.turn_id)).size, 1)
   assert.deepEqual(frames.map(f => f.client_metadata['x-codex-turn-state']), [undefined, 'route-1', 'route-1'])
-  assert.deepEqual(frames.map(f => f.client_metadata['x-codex-window-id']), ['thread:0', 'thread:0', 'thread:1'])
+  assert.deepEqual(frames.map(f => f.client_metadata['x-codex-window-id']), [thread + ':0', thread + ':0', thread + ':1'])
+  assert.equal(JSON.parse(compact.client_metadata['x-codex-turn-metadata']).compaction.phase, 'mid_turn')
   await enable(true, 'sse')
+  // A switch uses a different DSH path than normal pressure. The old model compacts
+  // with the previous tools and identity; the target model sees the new window once.
+  const destination = { config: { ...config, model: 'small' }, tools }
+  const downshift = owner(true)
+  downshift.session.tokens = 71999
+  assert.equal(await engine.compactPressure(downshift, destination, signal, true), null)
+  downshift.session.tokens++
+  replies.push(stream(completed([checkpoint])))
+  await engine.compactPressure(downshift, destination, signal, true)
+  const old = requests.at(-1).body
+  assert.equal(old.model, config.model)
+  assert.equal(old.prompt_cache_key, thread)
+  assert.equal(JSON.parse(old.client_metadata['x-codex-turn-metadata']).compaction.reason, 'model_downshift')
+  downshift.session.toolHistory = () => ({})
+  second.agent.session = downshift.session
+  const ask = async extra => {
+    replies.push(stream(completed(output)))
+    const result = await Array.fromAsync(ctx.waterfall('llm/stream', { ...destination.config, tools, signal,
+      sessionId: 'thread', messages: downshift.session.deriveMessages(), ...extra }, () => assert.fail('native')))
+    assert.equal(result.at(-1).reason.kind, 'stop')
+    return requests.at(-1).body
+  }
+  const main = await ask({ toolHistory: {} })
+  assert.equal(main.model, 'small')
+  assert.equal(main.prompt_cache_key, thread)
+  assert.equal(main.input.filter(item => item.type === 'compaction').length, 1)
+  for (const extra of [{}, { purpose: 'session-title' }, { purpose: 'compaction' }]) {
+    const other = await ask(extra)
+    assert.notEqual(other.prompt_cache_key, thread)
+    assert.equal(other.input.some(item => item.type === 'compaction'), false)
+  }
+  assert.equal((await ask({ toolHistory: {} })).prompt_cache_key, thread)
 } finally {
   globalThis.fetch = fetch
   globalThis.WebSocket = previousWS
@@ -354,6 +419,7 @@ try {
 assert.equal(engine.summarize, original)
 assert.equal(engine.compactIfNeeded, originalIfNeeded)
 assert.equal(engine.compactRegion, originalRegion)
+assert.equal(engine.compactPressure, originalPressure)
 assert.equal(pruner.pruneSession, originalPrune)
 await second.close()
 await unregister()

@@ -10,6 +10,7 @@ import { record, validId, videoType, type Fields, type Transport, type VideoRead
 import type { createVideoStore, VideoPart } from './video.ts'
 import type { CreateBody } from './wire.ts'
 import { replayCheckpoint } from './checkpoint.ts'
+import { fingerprint } from './continuation.ts'
 
 export { ResponseStreamMapper } from './mapper.ts'
 export { classifyFailure, errorFinish, abortedFinish } from './failure.ts'
@@ -24,7 +25,12 @@ type ProjectedMessage = {
   toolCallId?: string
   isError?: boolean
 }
-type ProjectedOptions = Omit<GenerateOptions, 'messages'> & { messages: ProjectedMessage[]; videos?: Map<string, VideoOrigin> }
+type ProjectedOptions = Omit<GenerateOptions, 'messages'> & {
+  messages: ProjectedMessage[]
+  videos?: Map<string, VideoOrigin>
+  imageRefs?: Map<ImagePart, ImageAttachmentRef>
+  restoredImages?: Map<unknown, InputPart>
+}
 export type VideoOrigin = Pick<VideoRead, 'message' | 'index' | 'name'>
 export interface Projection {
   profile?: Fields
@@ -48,6 +54,10 @@ export function wireEffort(effort: unknown, mapping?: unknown) {
 }
 
 /** Join the text blocks of one message. */
+export function systemText(content: readonly Block[]) {
+  return content.flatMap(part => part.type === 'text' && part.text ? [part.text] : []).join('\n\n')
+}
+
 function joinText(content: readonly Block[]) {
   return content
     .map(block => block?.type === 'text' && typeof block.text === 'string' ? block.text : '')
@@ -86,12 +96,14 @@ export function buildCreateBody(
   for (; index < messages.length; index += 1) {
     const message = messages[index]
     if (message?.role !== 'system') break
-    const text = joinText(message.content)
+    const text = systemText(message.content)
     if (text.length > 0) instructions.push(text)
   }
   if (typeof options.system === 'string' && options.system.length > 0) instructions.unshift(options.system)
 
   const items: Fields[] = []
+  let windowNumber = 0
+  let precedingResponseId: string | undefined
   // Top-level instructions bypass prompt caching on GPT-6.2+ and aren't carried by previous_response_id.
   if (instructions.length > 0) items.push(messageItem('developer', instructions.join('\n\n')))
   for (; index < messages.length; index += 1) {
@@ -106,11 +118,28 @@ export function buildCreateBody(
         break
       }
       case 'user': {
-        const window = replayCheckpoint(message, {
+        const window = !options.purpose && replayCheckpoint(message, {
           provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
         }, userItems)
         if (window) {
-          items.push(...(persistent ? window : window.filter(item => !isTimingItem(item))))
+          windowNumber = Math.max(windowNumber, window.windowNumber)
+          precedingResponseId = undefined
+          for (const entry of window.output) {
+            if (!persistent && isTimingItem(entry)) continue
+            if (Array.isArray(entry.content) && entry.content.some(part => part?.type === 'codex_image')) {
+              const content = entry.content.map((part: unknown) => {
+                if (record(part).type !== 'codex_image') return part
+                const resolved = options.restoredImages?.get(part)
+                if (!resolved) throw Error('Codex 检查点图片尚未加载')
+                return resolved
+              })
+              items.push({ ...entry, content })
+            } else items.push(entry)
+          }
+          // DSH keeps the final answer outside a manual span. A verified V2 trigger already
+          // included that exact answer. Preserve it in DSH, but do not send it twice.
+          const tail = messages[index + 1]
+          if (window.coveredAnswer && tail?.role === 'assistant' && fingerprint(tail) === window.coveredAnswer) index++
           break
         }
         const content = inputParts(blocks)
@@ -119,14 +148,24 @@ export function buildCreateBody(
           items.push(item)
           // DSH also represents injected reminders as user messages. Send them intact,
           // but do not copy them into the next window as requests from the user.
-          if (message.source == null || record(message.source).kind === 'user') userItems?.push(item)
+          if (userItems && (message.source == null || record(message.source).kind === 'user')) {
+            // Save immutable host references, not base64 or expiring upload IDs.
+            const durable = content.flatMap<Fields>(part => {
+              if (part.type === 'input_text') return [part]
+              const attachment = part.type === 'input_image' && options.imageRefs?.get(part)
+              return attachment ? [{ type: 'codex_image', attachment }] : []
+            })
+            if (durable.length) userItems.push({ ...item, content: durable })
+          }
         }
         break
       }
       case 'assistant': {
-        const replay = replayBlocks(message.source, {
+        const replay = options.purpose ? [] : replayBlocks(message.source, {
           provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
         }, blocks)
+        const id = record(record(record(message.source).replayState).response).responseId
+        precedingResponseId = replay.length && validId(id) ? id : undefined
         for (const [i, block] of blocks.entries()) {
           if (persistent) items.push(...replayTiming(replay[i]?.codexWsBefore))
           if (block.type === 'text' && block.text) {
@@ -180,7 +219,8 @@ export function buildCreateBody(
     item.content.some(part => record(part).type === 'input_video_reference'))) {
     declarations.push({ type: 'video_read', execution: 'server' })
   }
-  const thread = promptCacheKey(options.sessionId, options.purpose)
+  const thread = promptCacheKey(options.sessionId, options.purpose, options.provider)
+  const cacheMode = record(record(modelProfile).compat).promptCacheKeyMode ?? record(profile.compat).promptCacheKeyMode
   const body: CreateBody = {
     model: options.model,
     ...(settings.fast === 'fast' ? { service_tier: 'priority' } : {}),
@@ -191,7 +231,7 @@ export function buildCreateBody(
     tool_choice: declarations.length > 0 ? 'auto' : undefined,
     parallel_tool_calls: true,
     include: ['reasoning.encrypted_content'],
-    ...(thread && profile.cacheRetention !== 'none' ? {
+    ...(thread && profile.cacheRetention !== 'none' && cacheMode !== 'disabled' ? {
       prompt_cache_key: thread,
       ...(settings.cacheTtl && settings.cacheTtl !== 'default' && !options.purpose
         ? { prompt_cache_options: { ttl: settings.cacheTtl } } : {}),
@@ -202,7 +242,7 @@ export function buildCreateBody(
     ...(reasoning ? { reasoning } : {}),
   }
   if (transport === 'sse') body.stream = true
-  return { body, requestId: thread ?? randomUUID() }
+  return { body, requestId: thread ?? randomUUID(), window: windowNumber, precedingResponseId }
 }
 
 function messageItem(role: 'developer' | 'user', text: string) {
@@ -243,12 +283,43 @@ export async function projectOptions(options: GenerateOptions, { resolvePath, mo
   const messages: ProjectedMessage[] = []
   const videos = new Map<string, VideoOrigin>()
   const images = new Map<string, ImagePart>()
+  const imageRefs = new Map<ImagePart, ImageAttachmentRef>()
+  const restoredImages = new Map<unknown, InputPart>()
   const lengths: number[] = []
-  let supportsImages
+  let supportsImages: boolean | undefined
   let changed = false
+  const projectImage = async (ref: ImageAttachmentRef): Promise<InputPart> => {
+    options.signal?.throwIfAborted()
+    supportsImages ??= (await modelInfo()).inputModalities?.includes('image') ?? true
+    options.signal?.throwIfAborted()
+    if (!supportsImages) return { type: 'input_text', text: textOnlyImageText(ref) }
+    let part = images.get(ref.attachmentId)
+    if (!part) {
+      const { data, mediaType } = await readImage(ref)
+      const encoded = Buffer.from(data).toString('base64')
+      part = { type: 'input_image', image_url: `data:${mediaType};base64,${encoded}` }
+      images.set(ref.attachmentId, part)
+      imageRefs.set(part, ref)
+    }
+    lengths.push(part.image_url.length - part.image_url.indexOf(',') - 1)
+    return part
+  }
   for (const message of options.messages) {
     options.signal?.throwIfAborted()
     if (!message) continue
+    if (settings && !options.purpose && message.role === 'user') {
+      const saved = replayCheckpoint(message, { provider: options.provider, model: options.model,
+        baseURL: settings.baseURL, source: settings.source })
+      for (const item of saved?.output ?? []) {
+        if (!Array.isArray(item.content)) continue
+        for (const part of item.content) {
+          if (part?.type !== 'codex_image') continue
+          if (!imageRef(part.attachment)) throw Error('Codex 检查点图片引用损坏')
+          restoredImages.set(part, await projectImage(part.attachment))
+          changed = true
+        }
+      }
+    }
     let content: readonly Block[] = message.content
     if (Array.isArray(content)) {
       let next: Block[] | null = null
@@ -273,24 +344,11 @@ export async function projectOptions(options: GenerateOptions, { resolvePath, mo
             next.push({ type: 'text', text: `[image omitted to fit request image limits; attachment ${ref.attachmentId}]` })
             continue
           }
-          supportsImages ??= (await modelInfo()).inputModalities?.includes('image') ?? true
-          options.signal?.throwIfAborted()
-          if (!supportsImages) {
-            next.push({ type: 'text', text: textOnlyImageText(ref) })
-            continue
-          }
           if (message.role !== 'user' && message.role !== 'tool') {
             throw new Error(`Unsupported image in ${message.role} message`)
           }
-          let part = images.get(ref.attachmentId)
-          if (!part) {
-            const { data, mediaType } = await readImage(ref)
-            const encoded = Buffer.from(data).toString('base64')
-            part = { type: 'input_image', image_url: `data:${mediaType};base64,${encoded}` }
-            images.set(ref.attachmentId, part)
-          }
-          lengths.push(part.image_url.length - part.image_url.indexOf(',') - 1)
-          next.push(part)
+          const image = await projectImage(ref)
+          next.push(image.type === 'input_text' ? { type: 'text', text: image.text } : image)
         } else {
           next?.push(block)
         }
@@ -309,7 +367,14 @@ export async function projectOptions(options: GenerateOptions, { resolvePath, mo
       })
     : options.tools
   if (tools !== options.tools) changed = true
-  return changed ? { ...options, messages, tools, ...(videos.size ? { videos } : {}) } : options
+  return changed ? { ...options, messages, tools, imageRefs, restoredImages, ...(videos.size ? { videos } : {}) } : options
+}
+
+function imageRef(value: unknown): value is ImageAttachmentRef {
+  const ref = record(value)
+  return typeof ref.attachmentId === 'string' && /^sha256:[a-f0-9]{64}$/.test(ref.attachmentId) &&
+    typeof ref.mediaType === 'string' && /^image\/(png|jpeg|gif|webp)$/.test(ref.mediaType) &&
+    [ref.width, ref.height, ref.bytes].every(n => typeof n === 'number' && Number.isSafeInteger(n) && n > 0)
 }
 
 /** Match llm-pi-ai's per-request bounds, counting each retained occurrence. */

@@ -1,20 +1,27 @@
 import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { Settings } from '../host/config.ts'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
-import { checkpointBlock, isCompaction, retainedUsers } from './checkpoint.ts'
-import { answerBinding } from './continuation.ts'
+import { checkpointBlock, isCompaction } from './checkpoint.ts'
+import { hiddenTokens, retainedUsers, textTokens, trimToolSuffix } from './retention.ts'
+import { answerBinding, fingerprint } from './continuation.ts'
+import type { CompactionKind } from './routing.ts'
 import { providerFailure, safeMessage, usageOf } from './failure.ts'
 import { replayBlocks, timingItem } from './replay.ts'
-import { buildCreateBody, projectOptions, type Projection } from './responses.ts'
+import { buildCreateBody, projectOptions, systemText, type Projection } from './responses.ts'
 import { requestHeaders, runTransport, TransportError, type RequestPath } from './transport.ts'
 import { eventError, eventUsage, hasResponseWork, nonempty, terminalType, type CreateBody } from './wire.ts'
 
 // DSH's compaction package supplies this augmentation in the host, not in this bundle.
 declare module '@deepseek-ai/dsh-llm/types' {
-  interface LlmRequestPurposeMap { compaction: true }
+  interface LlmRequestPurposeMap { compaction: true; 'codex-auxiliary': true }
 }
 
-interface WindowResult { output: Fields[]; usage?: unknown; requestPath: RequestPath | 'compact' }
+interface WindowResult { output: Fields[]; usage?: unknown; requestPath: RequestPath | 'compact'; coveredAnswer?: string }
+export interface CompactionPlan {
+  phase?: CompactionKind
+  excessTokens?: number
+  selectionTokens?: number
+}
 
 // Retry only a definite protocol rejection. Quota, auth, timeouts, malformed or partial
 // streams must never cause a second model request or a local summary.
@@ -41,7 +48,9 @@ function continuationTail(settings: Settings, { provider, model }: GenerateOptio
   return { responseId, items: body.input, bound }
 }
 
-async function v2(settings: Settings, options: GenerateOptions, body: CreateBody, requestId: string, answer?: Message, turnKey?: string): Promise<WindowResult | undefined> {
+async function v2(settings: Settings, options: GenerateOptions, request: ReturnType<typeof buildCreateBody>,
+  phase: CompactionPlan['phase'], answer?: Message, turnKey?: string): Promise<WindowResult | undefined> {
+  const { body, requestId, window, precedingResponseId } = request
   const { provider, sessionId, signal } = options
   const cacheKey = body.prompt_cache_key
   const tail = cacheKey ? continuationTail(settings, options, body, answer) : undefined
@@ -53,9 +62,8 @@ async function v2(settings: Settings, options: GenerateOptions, body: CreateBody
   let workStarted = false
   try {
     for await (const event of runTransport(settings, settings.transport, {
-      provider, sessionId, signal, requestId,
-      // A live turn owns its routing state independently of prompt cache opt-in.
-      purpose: cacheKey || turnKey ? undefined : 'codex-compact-v2',
+      provider, sessionId, signal, requestId, window, precedingResponseId,
+      compactionPhase: phase ?? (turnKey ? 'mid_turn' : 'standalone_turn'),
       compactionTail: tail,
       turnKey,
       bounded: !turnKey,
@@ -82,18 +90,23 @@ async function v2(settings: Settings, options: GenerateOptions, body: CreateBody
     throw error
   }
   if (!completed || !requestPath) throw Error('Codex 远程压缩流提前结束')
-  const output = Array.isArray(completed.output) && completed.output.length ? completed.output : done
-  const items = output.filter(item => record(item).type === 'compaction')
-  if (items.length !== 1 || !isCompaction(items[0])) {
+  const snapshot = Array.isArray(completed.output) ? completed.output.filter(isRecord) : []
+  const streamed = done.filter(item => item.type === 'compaction')
+  const final = snapshot.filter(item => item.type === 'compaction')
+  // Rust consumes output_item.done; tolerate snapshot-only relays but not a conflicting checkpoint.
+  const items = streamed.length ? streamed : final
+  if (items.length !== 1 || !isCompaction(items[0]) || final.length > 1 ||
+      (final.length === 1 && (!isCompaction(final[0]) || final[0].encrypted_content !== items[0].encrypted_content))) {
     throw Error('Codex 远程压缩未返回唯一有效的加密检查点')
   }
   const checkpoint: Fields[] = [items[0]]
   if (settings.persistent) {
-    const deadline = output.map(record).find(item => item.type === 'reasoning_deadline')
+    const deadline = [...done, ...snapshot].find(item => item.type === 'reasoning_deadline')
     const timing = deadline && timingItem(deadline)
     if (timing) checkpoint.push(timing)
   }
-  return { output: checkpoint, usage, requestPath }
+  const coveredAnswer = answer && tail && (tail.bound || requestPath === 'ws-delta') ? fingerprint(answer) : undefined
+  return { output: checkpoint, usage, requestPath, coveredAnswer }
 }
 
 // DSH replays its protected system head outside the replacement. Some compact
@@ -105,13 +118,14 @@ function echoesHead(item: Fields | undefined, head: string | undefined) {
     record(parts[0]).type === 'input_text' && record(parts[0]).text === head)
 }
 
-async function standalone(settings: Settings, body: CreateBody, head: string | undefined, signal: AbortSignal, requestId: string, sessionId?: string): Promise<WindowResult> {
+async function standalone(settings: Settings, body: CreateBody, head: string | undefined, signal: AbortSignal,
+  requestId: string, provider: string, sessionId?: string): Promise<WindowResult> {
   // Use only compact-supported fields. Moving the developer prefix to top-level
   // instructions or dropping the tool definitions changes the cacheable prompt.
   const { model, input, tools, reasoning, service_tier, prompt_cache_key } = body
   const response = await fetch(`${settings.sseUrl}/compact`, {
     method: 'POST', redirect: 'error', signal,
-    headers: { ...requestHeaders(settings, { body, requestId, sessionId }), 'content-type': 'application/json' },
+    headers: { ...requestHeaders(settings, { body, requestId, sessionId, provider }), 'content-type': 'application/json' },
     body: JSON.stringify({ model, input, tools, reasoning, service_tier, prompt_cache_key }),
   })
   if (!response.ok) {
@@ -126,27 +140,34 @@ async function standalone(settings: Settings, body: CreateBody, head: string | u
   return { output, usage: result.usage, requestPath: 'compact' }
 }
 
-export async function remoteSummary(settings: Settings, options: GenerateOptions, projection: Projection, answer?: Message, turnKey?: string) {
+export async function remoteSummary(settings: Settings, options: GenerateOptions, projection: Projection,
+  answer?: Message, turnKey?: string, plan: CompactionPlan = {}) {
   if (settings.configurationError) throw Error(settings.configurationError)
   const { provider, model } = options
   // Both remote paths belong to the conversation. Only clear the auxiliary
   // purpose on this copy: native DSH summaries still have a separate cache key.
   const projected = await projectOptions({ ...options, purpose: undefined }, projection, settings)
   const userItems: Fields[] = []
-  const { body, requestId } = buildCreateBody(settings, projected, { transport: settings.transport, profile: projection.profile, userItems })
+  const request = buildCreateBody(settings, projected, { transport: settings.transport, profile: projection.profile, userItems })
+  const { body, requestId, window } = request
+  if (plan.excessTokens) {
+    const trimmed = trimToolSuffix(body.input, plan.excessTokens)
+    if (!trimmed) throw Error('裁剪末尾工具结果后仍超出 Codex 压缩窗口')
+    body.input = trimmed
+  }
   const signal = options.signal ?? new AbortController().signal
   signal.throwIfAborted()
-  let result = await v2(settings, options, body, requestId, answer, turnKey)
+  let result = await v2(settings, options, request, plan.phase, answer, turnKey)
   if (result) {
-    result.output = [...retainedUsers(body.input, userItems), ...result.output]
+    result.output = [...retainedUsers(userItems), ...result.output]
   } else {
     signal.throwIfAborted()
     const head = projected.messages[0]
     const instructions = head?.role === 'system'
-      ? head.content.map(part => part.type === 'text' ? part.text : '').join('') || undefined
+      ? systemText(head.content) || undefined
       : undefined
     result = await standalone(settings, body, instructions, AbortSignal.any([signal, AbortSignal.timeout(settings.streamIdleTimeoutMs)]),
-      requestId, options.sessionId)
+      requestId, provider, options.sessionId)
   }
   signal.throwIfAborted()
   // Compaction changes the window, not the turn. Keep the existing cutoff when
@@ -158,6 +179,9 @@ export async function remoteSummary(settings: Settings, options: GenerateOptions
   }
   const route = { provider, model, baseURL: settings.baseURL, source: settings.source }
   const usage = usageOf(result.usage)
-  const summary = [checkpointBlock(route, result.output, result.requestPath)]
+  const summary = [checkpointBlock(route, result.output, result.requestPath, window + 1, result.coveredAnswer)]
+  if (plan.selectionTokens !== undefined && hiddenTokens(result.output) + textTokens(summary[0].text) >= plan.selectionTokens) {
+    throw Error('Codex 加密检查点已达到原选区大小，保留原历史')
+  }
   return { provider, model, summary, ...(usage ? { usage } : {}) }
 }
