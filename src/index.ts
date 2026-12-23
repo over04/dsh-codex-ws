@@ -1,6 +1,7 @@
 import type { FileAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { HostContext } from './host/context.ts'
 import { createRuntime } from './host/runtime.ts'
+import { bindClients } from './host/lifecycle.ts'
 import { registerStateRoute } from './host/state.ts'
 import { interceptedStream } from './features/stream.ts'
 import { mountSocketPool } from './features/transport.ts'
@@ -28,6 +29,7 @@ export function apply(ctx: HostContext, config: unknown) {
   registerVideoPlayback(ctx, lifetime.signal)
   const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
   const { routes, preferences, observe } = state
+  const clientFor = bindClients(ctx, sockets.pool, lifetime.signal, state.resetSession)
 
   /** Execution-world read path for a file attachment, when one is resolvable. */
   const fileReadPath = (attachment: FileAttachmentRef) => {
@@ -58,7 +60,7 @@ export function apply(ctx: HostContext, config: unknown) {
       return store.readImageRequest(ref, ctx.llm.imageRequestTarget(route.provider, model, ref), signal)
     },
   })
-  registerCompaction(ctx, state, runtime, projection, lifetime.signal)
+  registerCompaction(ctx, state, runtime, projection, clientFor)
 
   /**
    * Use the channel configuration for every model on an eligible route.
@@ -72,10 +74,10 @@ export function apply(ctx: HostContext, config: unknown) {
     if (!settings.enabled) return next()
     const route = routes().find(candidate => candidate.provider === provider)
     if (!route) return next()
-    const signal = options.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal
+    const { signal, turnKey } = clientFor(options.sessionId, options.signal)
     const persistent = !options.purpose && state.persistent(route, options.sessionId, model)
     return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent),
-      projection(route, model, signal), settings.transport === 'auto' ? observe(options) : undefined,
-      !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined)
+      projection(route, model, signal), settings.transport !== 'websocket' ? observe(options) : undefined,
+      !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined, turnKey)
   })
 }

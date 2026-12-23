@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import type { GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { Settings } from '../host/config.ts'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
@@ -42,7 +41,7 @@ function continuationTail(settings: Settings, { provider, model }: GenerateOptio
   return { responseId, items: body.input, bound }
 }
 
-async function v2(settings: Settings, options: GenerateOptions, body: CreateBody, requestId: string, answer?: Message): Promise<WindowResult | undefined> {
+async function v2(settings: Settings, options: GenerateOptions, body: CreateBody, requestId: string, answer?: Message, turnKey?: string): Promise<WindowResult | undefined> {
   const { provider, sessionId, signal } = options
   const cacheKey = body.prompt_cache_key
   const tail = cacheKey ? continuationTail(settings, options, body, answer) : undefined
@@ -55,8 +54,11 @@ async function v2(settings: Settings, options: GenerateOptions, body: CreateBody
   try {
     for await (const event of runTransport(settings, settings.transport, {
       provider, sessionId, signal, requestId,
-      purpose: cacheKey ? undefined : 'codex-compact-v2',
+      // A live turn owns its routing state independently of prompt cache opt-in.
+      purpose: cacheKey || turnKey ? undefined : 'codex-compact-v2',
       compactionTail: tail,
+      turnKey,
+      bounded: !turnKey,
       onTransport: (_, path) => { requestPath = path },
       body: { ...body, input: [...input, { type: 'compaction_trigger' }] },
     })) {
@@ -103,13 +105,13 @@ function echoesHead(item: Fields | undefined, head: string | undefined) {
     record(parts[0]).type === 'input_text' && record(parts[0]).text === head)
 }
 
-async function standalone(settings: Settings, body: CreateBody, head: string | undefined, signal: AbortSignal): Promise<WindowResult> {
+async function standalone(settings: Settings, body: CreateBody, head: string | undefined, signal: AbortSignal, requestId: string, sessionId?: string): Promise<WindowResult> {
   // Use only compact-supported fields. Moving the developer prefix to top-level
   // instructions or dropping the tool definitions changes the cacheable prompt.
   const { model, input, tools, reasoning, service_tier, prompt_cache_key } = body
   const response = await fetch(`${settings.sseUrl}/compact`, {
     method: 'POST', redirect: 'error', signal,
-    headers: { ...requestHeaders(settings, { body, requestId: randomUUID() }), 'content-type': 'application/json' },
+    headers: { ...requestHeaders(settings, { body, requestId, sessionId }), 'content-type': 'application/json' },
     body: JSON.stringify({ model, input, tools, reasoning, service_tier, prompt_cache_key }),
   })
   if (!response.ok) {
@@ -124,7 +126,7 @@ async function standalone(settings: Settings, body: CreateBody, head: string | u
   return { output, usage: result.usage, requestPath: 'compact' }
 }
 
-export async function remoteSummary(settings: Settings, options: GenerateOptions, projection: Projection, answer?: Message) {
+export async function remoteSummary(settings: Settings, options: GenerateOptions, projection: Projection, answer?: Message, turnKey?: string) {
   if (settings.configurationError) throw Error(settings.configurationError)
   const { provider, model } = options
   // Both remote paths belong to the conversation. Only clear the auxiliary
@@ -134,7 +136,7 @@ export async function remoteSummary(settings: Settings, options: GenerateOptions
   const { body, requestId } = buildCreateBody(settings, projected, { transport: settings.transport, profile: projection.profile, userItems })
   const signal = options.signal ?? new AbortController().signal
   signal.throwIfAborted()
-  let result = await v2(settings, options, body, requestId, answer)
+  let result = await v2(settings, options, body, requestId, answer, turnKey)
   if (result) {
     result.output = [...retainedUsers(body.input, userItems), ...result.output]
   } else {
@@ -143,7 +145,8 @@ export async function remoteSummary(settings: Settings, options: GenerateOptions
     const instructions = head?.role === 'system'
       ? head.content.map(part => part.type === 'text' ? part.text : '').join('') || undefined
       : undefined
-    result = await standalone(settings, body, instructions, AbortSignal.any([signal, AbortSignal.timeout(settings.streamIdleTimeoutMs)]))
+    result = await standalone(settings, body, instructions, AbortSignal.any([signal, AbortSignal.timeout(settings.streamIdleTimeoutMs)]),
+      requestId, options.sessionId)
   }
   signal.throwIfAborted()
   // Compaction changes the window, not the turn. Keep the existing cutoff when

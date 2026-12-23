@@ -1,12 +1,15 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { allowsPersistent, allowsVideo, type ActiveTransport, type ProviderState, type VideoRead } from '../shared/contracts.ts'
+import { allowsPersistent, allowsVideo, type ActiveTransport, type ProviderState, type RecoveryNotice, type VideoRead } from '../shared/contracts.ts'
 
 const keyOf = (sessionId: string, provider: string, model: string) => JSON.stringify([sessionId, provider, model])
 type Selection = { provider: string; model: string }
+type Reading = { sessionId: string; provider: string; transport: ActiveTransport; notice: RecoveryNotice | null }
+const writeNotice = (res: ServerResponse, notice: RecoveryNotice | null) =>
+  res.write('event: recovery\ndata: ' + JSON.stringify(notice) + '\n\n')
 
 /** Ephemeral transport and remote progress signals, never model content. */
 export function createTransportStatus() {
-  const recent = new Map<string, { provider: string; transport: ActiveTransport }>()
+  const recent = new Map<string, Reading>()
   const viewers = new Map<ServerResponse, Selection & { key: string; sessionId: string; modes: boolean; video: boolean }>()
   // Per-session choices stay in the host, never in the provider defaults or a browser profile.
   const selected = new Map<string, Selection>()
@@ -78,13 +81,16 @@ export function createTransportStatus() {
     const row = providers.find(candidate => candidate.enabled && candidate.provider === provider)
     const modes = !!model && query.get('persistent') === '1' && allowsPersistent(row, model)
     const video = !!model && query.get('video') === '1' && allowsVideo(row, model)
-    if (!sessionId || !provider || !model || !row || (!video && !modes && row.transport !== 'auto')) {
+    const recovery = row?.transport === 'sse' && query.get('recovery') === '1'
+    if (!sessionId || !provider || !model || !row || (!video && !modes && !recovery && row.transport !== 'auto')) {
       res.statusCode = 204
       res.end()
       return
     }
     const key = keyOf(sessionId, provider, model)
     openStream(res, row.transport === 'auto' ? recent.get(key)?.transport ?? 'websocket' : row.transport)
+    const notice = recent.get(key)?.notice
+    if (notice) writeNotice(res, notice)
     if (modes) notifyMode(res, sessionId, provider, model)
     viewers.set(res, { key, provider, model, sessionId, modes, video })
     res.once('close', () => viewers.delete(res))
@@ -105,14 +111,30 @@ export function createTransportStatus() {
     // Background tasks such as compaction must not replace the conversation's status.
     if (!sessionId || purpose) return
     const key = keyOf(sessionId, provider, model)
-    const current = { provider, transport: recent.get(key)?.transport ?? 'websocket' }
+    const last = recent.get(key)
+    const current: Reading = { sessionId, provider, transport: last?.transport ?? 'websocket', notice: last?.notice ?? null }
     recent.delete(key)
     recent.set(key, current)
     if (recent.size > 256) recent.delete(recent.keys().next().value ?? '')
-    return (transport: ActiveTransport) => {
+    const recovery = (notice: RecoveryNotice | null) => {
+      if (recent.get(key) !== current || current.notice === notice) return
+      current.notice = notice
+      for (const [res, target] of viewers) if (target.key === key) writeNotice(res, notice)
+    }
+    recovery(null)
+    return Object.assign((transport: ActiveTransport) => {
       if (recent.get(key) !== current || current.transport === transport) return
       current.transport = transport
       publish(key, transport)
+    }, { recovery })
+  }
+
+  function resetSession(sessionId: string) {
+    for (const [key, value] of recent) {
+      if (value.sessionId !== sessionId) continue
+      recent.delete(key)
+      for (const [res, target] of viewers) if (target.key === key) writeNotice(res, null)
+      publish(key, 'websocket')
     }
   }
 
@@ -127,7 +149,7 @@ export function createTransportStatus() {
   }
 
   return {
-    observe, reset, watch, compacting, persistent, select, revoke, video,
+    observe, reset, resetSession, watch, compacting, persistent, select, revoke, video,
     dispose() {
       selected.clear()
       for (const res of progress.keys()) res.end()

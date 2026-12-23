@@ -93,12 +93,12 @@ const get = async () => {
   return { status: res.statusCode, body: jsonOf(res) }
 }
 
-const post = async (transport, enabled) => {
+const post = async (transport, enabled, extra = {}) => {
   const res = mockRes()
   const req = {
     method: 'POST',
     on(event, cb) {
-      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider: 'openai', transport, enabled })))
+      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider: 'openai', transport, enabled, ...extra })))
       if (event === 'end') cb()
     },
   }
@@ -111,6 +111,17 @@ assert.equal(state.status, 200)
 assert.deepEqual(state.body, { providers: [{ provider: 'openai', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false }] })
 assert.equal(streamListener({ provider: 'openai', model: 'gpt-test', messages: [] }, next), nextMarker)
 assert.equal((await post('auto', true)).body.providers[0].enabled, true)
+
+assert.equal((await post('auto', true, { cacheTtl: '24h' })).status, 400)
+assert.equal((await post('auto', true, { cacheTtl: '12h' })).body.providers[0].cacheTtl, '12h')
+assert.equal((await get()).body.providers[0].cacheTtl, '12h')
+inheritedProfile.providers.openai.cacheRetention = 'none'
+assert.equal((await get()).body.providers[0].cacheDisabled, true)
+assert.equal((await post('auto', true, { cacheTtl: '30m' })).status, 409)
+delete inheritedProfile.providers.openai.cacheRetention
+assert.equal((await get()).body.providers[0].cacheDisabled, undefined)
+assert.equal((await get()).body.providers[0].cacheTtl, '12h')
+assert.equal((await post('auto', true, { cacheTtl: 'default' })).body.providers[0].cacheTtl, undefined)
 
 // An unreadable image terminates locally before a transport can open.
 {

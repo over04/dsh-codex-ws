@@ -76,9 +76,10 @@ test('installed client registers the provider card and a read-only status before
   const panel = view('relay').children[0]
   assert.equal(panel.children[1].props.role, 'switch')
   assert.equal(panel.children[1].props['aria-checked'], true)
+  assert.equal(panel.children.slice(3).some(Boolean), false, 'no extra hint below the settings')
   const controls = panel.children[2]
   assert.deepEqual(controls.children.map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
-    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'],
+    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'], ['默认', '30 分钟', '12 小时'],
   ])
   assert.equal(controls.children[2].children[1].children[0][0].props['aria-pressed'], true)
   assert.equal(view('other').children[0].children[2].children[2].children[1].children[0][1].props['aria-pressed'], true)

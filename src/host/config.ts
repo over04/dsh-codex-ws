@@ -7,7 +7,7 @@
  * Explicit plugin overrides must supply their own endpoint and credential pair.
  */
 
-import { TRANSPORTS, isTransport, record, type FastMode, type Transport } from '../shared/contracts.ts'
+import { TRANSPORTS, isTransport, record, type CacheTtl, type FastMode, type Transport } from '../shared/contracts.ts'
 import type { SocketPool } from '../features/transport.ts'
 import { readFileSync } from 'node:fs'
 
@@ -62,6 +62,14 @@ const SCHEMA = {
       type: 'boolean',
       meta: { default: true, description: '首次对话仅用开发者前缀预热支持 generate:false 的 WebSocket。' },
     },
+    23: {
+      type: 'number',
+      meta: { min: 0, max: 100, default: 4, description: 'HTTP 请求层的重试次数，独立于流重试。' },
+    },
+    24: {
+      type: 'boolean',
+      meta: { default: true, description: '主会话 HTTP 建连失败时持续等待网络，直到恢复或取消。' },
+    },
     62: {
       type: 'object',
       meta: { default: {} },
@@ -74,6 +82,8 @@ const SCHEMA = {
         streamIdleTimeoutMs: 17,
         connectTimeoutMs: 19,
         streamMaxRetries: 21,
+        requestMaxRetries: 23,
+        unboundedConnectionRetries: 24,
         prewarm: 22,
       },
     },
@@ -122,7 +132,7 @@ export const Config = {
 // ---------------------------------------------------------------------------------------------
 
 export const TARGET_PROVIDER = 'openai'
-export type Settings = ReturnType<typeof resolveSettings> & { fast: FastMode; persistent?: boolean; socketPool?: SocketPool }
+export type Settings = ReturnType<typeof resolveSettings> & { fast: FastMode; persistent?: boolean; cacheTtl?: CacheTtl; socketPool?: SocketPool }
 export interface ProviderSettings { baseURL?: string; apiKey?: string }
 
 function text(value: unknown) {
@@ -218,6 +228,8 @@ export function resolveSettings(config: unknown, provider: ProviderSettings = {}
     verbosity: ['low', 'medium', 'high'].includes(verbosity) ? verbosity : '',
     streamIdleTimeoutMs: clampInt(cfg.streamIdleTimeoutMs, 300000, 10000, 2147483647),
     streamMaxRetries: Math.floor(clampInt(cfg.streamMaxRetries, 5, 0, 100)),
+    requestMaxRetries: Math.floor(clampInt(cfg.requestMaxRetries, 4, 0, 100)),
+    unboundedConnectionRetries: cfg.unboundedConnectionRetries !== false,
     prewarm: cfg.prewarm !== false,
     connectTimeoutMs: clampInt(cfg.connectTimeoutMs, 15000, 1000, 120000),
   }

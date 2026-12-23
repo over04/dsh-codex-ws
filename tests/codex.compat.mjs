@@ -11,6 +11,8 @@ import { join, dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { resolveSettings } from '../src/host/config.ts'
 import { mountSocketPool, runTransport } from '../src/features/transport.ts'
+import { remoteSummary } from '../src/features/compact.ts'
+import { interceptedStream } from '../src/features/stream.ts'
 
 const execute = promisify(execFile)
 const reference = process.argv.includes('--reference')
@@ -24,7 +26,43 @@ const output = { id: 'msg_test', type: 'message', role: 'assistant', status: 'co
 const completed = (id, items) => ({ type: 'response.completed', response: { id, status: 'completed', output: items } })
 const answer = [{ type: 'response.created', response: { id: 'resp_test' } },
   { type: 'response.output_item.done', item: output, output_index: 0 }, completed('resp_test', [output])]
-let scenario, handshakes
+// Codex 0.177.4 core/tests/suite/compact_remote.rs: mid-turn V2 on one WS.
+// Return a different routing header at every step: only the first one should stick.
+const routeHeader = 'x-codex-turn-state'
+const checkpoint = { type: 'compaction', encrypted_content: 'LOCAL_CHECKPOINT' }
+const toolCall = i => ({ type: 'function_call', id: 'fc_' + i, call_id: 'call_' + i,
+  name: 'nonexistent_local_parity_dummy', arguments: '{}', status: 'completed' })
+let compactTurn
+function compactFrame(client, frame, info) {
+  const n = traces.length - 2 // upgrade and prewarm already recorded
+  assert.ok(n >= 0 && n < 4)
+  const metadata = frame.client_metadata
+  compactTurn ??= metadata.turn_id
+  assert.ok(compactTurn)
+  assert.equal(metadata.turn_id, compactTurn)
+  assert.equal(metadata.root_turn_id, compactTurn)
+  assert.equal(info.window_number, n < 2 ? 0 : 1)
+  assert.equal(metadata['x-codex-window-id'], metadata.thread_id + ':' + info.window_number)
+  assert.equal(frame.prompt_cache_key, metadata.thread_id)
+  assert.equal(frame.input.some(item => item.type === 'compaction'), n === 2)
+  if (n === 1) assert.deepEqual(frame.input.map(item => item.type), ['function_call_output', 'compaction_trigger'])
+  record([info.request_kind, info.window_number, metadata[routeHeader] ?? '-', frame.previous_response_id ?? 'full'].join(':'))
+  const id = 'resp_' + n
+  const item = [toolCall(1), checkpoint, toolCall(2), output][n]
+  const done = completed(id, [item])
+  const input = n === 0 ? 96000 : 80
+  done.response.usage = { input_tokens: input, output_tokens: 20, total_tokens: input + 20,
+    input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }
+  for (const event of [{ type: 'response.metadata', headers: { [routeHeader]: 'route-' + n } },
+    { type: 'response.created', response: { id, status: 'in_progress', output: [] } },
+    { type: 'response.output_item.done', item, output_index: 0 }, done]) client.send(JSON.stringify(event))
+}
+let scenario, handshakes, posts, restoredAt
+function checkHeaders(headers) {
+  assert.ok(headers['thread-id'])
+  assert.equal(headers['x-client-request-id'], headers['thread-id'])
+  assert.equal(headers['x-codex-window-id'], headers['thread-id'] + ':0')
+}
 const server = createServer(async (req, res) => {
   if (req.method !== 'POST' || req.url !== '/v1/responses') return res.writeHead(404).end()
   let raw = ''
@@ -34,6 +72,13 @@ const server = createServer(async (req, res) => {
   assert.equal(body.previous_response_id, undefined)
   assert.equal(body.generate, undefined)
   assert.ok(raw.includes('CHECK_LOCAL_ONLY'))
+  checkHeaders(req.headers)
+  assert.equal(body.prompt_cache_key, req.headers['session-id'])
+  if (scenario === 'offline') assert.ok(performance.now() - restoredAt >= 4700, 'wait for first 5s network delay')
+  if (scenario === 'http-retry' && ++posts < 3) {
+    record('SSE:503')
+    return res.writeHead(503, { 'retry-after-ms': '1' }).end()
+  }
   record('SSE')
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   res.end(answer.map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join(''))
@@ -43,10 +88,12 @@ ws.on('headers', list => {
 })
 server.on('upgrade', (req, socket, head) => {
   assert.equal(req.url, '/v1/responses')
+  checkHeaders(req.headers)
   assert.equal(req.headers['openai-beta'], 'responses_websockets=2026-02-06')
   handshakes++
-  if (scenario === '426' || scenario === '503' || (scenario === 'once' && handshakes === 1)) {
-    const status = scenario === '426' ? 426 : 503
+  const upgrade = scenario === '426' || scenario === 'http-retry'
+  if (upgrade || scenario === '503' || (scenario === 'once' && handshakes === 1)) {
+    const status = upgrade ? 426 : 503
     record('WS:' + status)
     socket.end(`HTTP/1.1 ${status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`)
     return
@@ -62,9 +109,10 @@ server.on('upgrade', (req, socket, head) => {
       assert.equal(metadata.session_id, req.headers['session-id'])
       assert.equal(metadata.thread_id, req.headers['thread-id'])
       assert.equal(req.headers['x-client-request-id'], metadata.thread_id)
-      assert.equal(metadata['x-codex-window-id'], metadata.thread_id + ':0')
       const info = JSON.parse(metadata['x-codex-turn-metadata'])
       assert.equal(info.turn_id, metadata.turn_id)
+      if (scenario === 'compact' && frame.generate !== false) return compactFrame(client, frame, info)
+      assert.equal(metadata['x-codex-window-id'], metadata.thread_id + ':0')
       assert.equal(info.request_kind, frame.generate === false ? 'prewarm' : 'turn')
       if (frame.generate !== false) assert.equal(metadata.root_turn_id, metadata.turn_id)
       if (frame.generate === false) {
@@ -90,38 +138,81 @@ server.on('upgrade', (req, socket, head) => {
 })
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
-const baseURL = `http://127.0.0.1:${server.address().port}/v1`
+const port = server.address().port
+const baseURL = `http://127.0.0.1:${port}/v1`
+// Refuse the upgrade and initial HTTP connection at the TCP layer. Re-enable
+// the loopback endpoint only after the client reports the network-wait branch.
+function restore() {
+  if (scenario !== 'offline' || restoredAt !== undefined) return
+  restoredAt = performance.now()
+  record('wait')
+  server.listen(port, '127.0.0.1')
+}
 const prompt = 'CHECK_LOCAL_ONLY. Reply OK without tools.'
 const flags = ['model_provider="local_parity"', 'model_providers.local_parity.name="Local parity"',
   `model_providers.local_parity.base_url="${baseURL}"`, 'model_providers.local_parity.wire_api="responses"',
   'model_providers.local_parity.supports_websockets=true', 'model_providers.local_parity.stream_max_retries=2',
-  'model_providers.local_parity.request_max_retries=0', 'analytics.enabled=false', 'feedback.enabled=false']
+  'analytics.enabled=false', 'feedback.enabled=false']
 async function codex() {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-ws-reference-'))
+  const params = scenario === 'compact' ? [...flags, 'model_providers.local_parity.capabilities.remote_compaction="v2"',
+    'model_context_window=400000', 'model_auto_compact_token_limit=75000'] : flags
   try {
-    const run = execute('codex', ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules',
-      '--skip-git-repo-check', '--color', 'never', '-s', 'read-only', '-m', 'gpt-5.4',
-      ...flags.flatMap(value => ['-c', value]), prompt], { cwd: dir, timeout: 15000,
+    const run = execute('codex', ['exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules',
+      '--skip-git-repo-check', '--color', 'never', '-s', 'read-only', '-m', scenario === 'compact' ? 'gpt-6.3-astra' : 'gpt-5.4',
+      ...params.flatMap(value => ['-c', value]), '-c', `model_providers.local_parity.request_max_retries=${requestRetries()}`,
+      prompt], { cwd: dir, timeout: 20000,
       env: { PATH: process.env.PATH, HOME: dir, CODEX_HOME: dir, TMPDIR: dir, NO_PROXY: '127.0.0.1', CI: 'true', RUST_LOG: 'off' } })
+    let events = ''
+    run.child.stdout.on('data', chunk => {
+      events += chunk
+      if (events.includes('waiting for network')) restore()
+    })
     run.child.stdin.end()
     const { stdout } = await run
-    assert.match(stdout, /OK/)
+    assert.match(stdout, /"text":"OK"/)
   } finally {
     assert.equal(dirname(resolve(dir)), resolve(tmpdir()))
     await rm(dir, { recursive: true, force: true })
   }
 }
+const requestRetries = () => scenario === 'http-retry' ? 2 : 0
+async function compactPlugin(settings) {
+  const turn = 'local:12'
+  const base = { sessionId: 'local', provider: 'test', model: 'gpt-6.3-astra', signal: AbortSignal.timeout(15000) }
+  const text = text => [{ type: 'text', text }]
+  const system = { role: 'system', content: text('Stable prefix') }
+  const messages = [system, { role: 'user', id: 'u', source: { kind: 'user' }, content: text(prompt) }]
+  const step = async i => {
+    const response = await Array.fromAsync(interceptedStream({ ...base, messages },
+      async () => ({ settings, transport: 'auto' }), {}, undefined, undefined, turn))
+    if (!i) return assert.equal(response.at(-1).reason.kind, 'stop')
+    const { name, call_id: id } = toolCall(i)
+    messages.push({ role: 'assistant', content: [{ type: 'tool-call', name, id, arguments: '{}' }] },
+      { role: 'tool', toolCallId: id, content: text('No such tool') })
+  }
+  await step(1)
+  const result = await remoteSummary(settings, { ...base, messages, purpose: 'compaction' }, {}, undefined, turn)
+  messages.splice(1, messages.length - 1, { role: 'user', source: { kind: 'compact-checkpoint' }, content: result.summary })
+  await step(2)
+  await step()
+}
 async function plugin() {
   const sockets = mountSocketPool()
   try {
-    const settings = { ...resolveSettings({ baseURL, apiKey: 'local-fixture', streamMaxRetries: 2 }), socketPool: sockets.pool }
+    const settings = { ...resolveSettings({ baseURL, apiKey: 'local-fixture', streamMaxRetries: 2, requestMaxRetries: requestRetries() }), socketPool: sockets.pool }
+    if (scenario === 'compact') return await compactPlugin({ ...settings, transport: 'auto' })
     const response = await Array.fromAsync(runTransport(settings, 'auto', { sessionId: 'local', provider: 'test',
-      requestId: 'offline', signal: AbortSignal.timeout(10000), body: { model: 'gpt-5.4', prompt_cache_key: 'local',
+      onRecovery: status => { if (status?.kind === 'network') restore() },
+      requestId: 'offline', signal: AbortSignal.timeout(15000), body: { model: 'gpt-5.4', prompt_cache_key: 'local',
         input: [{ role: 'developer', content: 'Local test' }, { role: 'user', content: prompt }] } }))
     assert.equal(response.at(-1)?.response.id, 'resp_test')
   } finally { sockets.dispose() }
 }
 const fixtures = {
+  compact: ['WS:101', 'warm', 'turn:0:-:resp_warm', 'compaction:0:route-0:resp_0', 'turn:1:route-0:full', 'turn:1:route-0:resp_2'],
+  offline: ['wait', 'SSE'],
+  'http-retry': ['WS:426', 'SSE:503', 'SSE:503', 'SSE'],
   normal: ['WS:101', 'warm', 'delta'],
   once: ['WS:503', 'WS:101', 'full'],
   426: ['WS:426', 'SSE'],
@@ -134,7 +225,13 @@ const fixtures = {
   limit: ['WS:101', 'SSE'],
 }
 async function trace(fn) {
-  traces.length = handshakes = 0
+  traces.length = handshakes = posts = 0
+  compactTurn = undefined
+  restoredAt = undefined
+  if (scenario === 'offline') {
+    server.close()
+    await once(server, 'close')
+  }
   await fn()
   return [...traces]
 }

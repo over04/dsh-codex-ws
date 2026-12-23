@@ -57,6 +57,7 @@ function hasPayload(value: Fields) {
 }
 
 export const isRateLimit = (type: string) => type === 'codex.rate_limits' || type === 'rate_limits.updated'
+export const isResponseMetadata = (type: string) => type === 'response.metadata' || type === 'codex.response.metadata'
 export const isLifecycle = (type: string) => type === 'response.created' || type === 'response.in_progress' || type === 'response.queued'
 
 // Only known control frames may precede a safe rejection. Treat unfamiliar stream
@@ -64,7 +65,7 @@ export const isLifecycle = (type: string) => type === 'response.created' || type
 export function hasResponseWork(event: ResponseEvent) {
   const response = record(event.response)
   if (hasPayload(event) || hasPayload(response) || hasPayload(record(event.error)) || hasPayload(record(response.error))) return true
-  if (event.type === 'response.metadata' || event.type === 'codex.response.metadata') {
+  if (isResponseMetadata(event.type)) {
     return !isRecord(event.headers) || Object.keys(event).some(key => !['type', 'headers', 'sequence_number', 'response_id', 'stream_id'].includes(key))
   }
   return !isRateLimit(event.type) && !isLifecycle(event.type) && !terminalType(event)

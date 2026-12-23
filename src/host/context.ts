@@ -4,12 +4,16 @@ import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { CompactionServices } from './compaction.ts'
 
-export interface PresetAgent { ctx: unknown; session?: { seq: number; snapshotEvents(offset: number): readonly unknown[] } }
+export interface PresetAgent { ctx: unknown; session?: { id?: string; seq: number; snapshotEvents(offset: number): readonly unknown[] } }
 
 // Only these services are available on every supported DSH composition.
 // Optional services must be retrieved via get() on the Cordis context proxy.
 interface OptionalServices extends CompactionServices {
-  agents: { list(): PresetAgent[]; get(sessionId: string): PresetAgent | undefined }
+  agents: {
+    list(): PresetAgent[]
+    get(sessionId: string): PresetAgent | undefined
+    turnBoundaryOf?(session: NonNullable<PresetAgent['session']>): { openTurnStartSeq: number | null }
+  }
   agentPresets: {
     serviceFor<K extends keyof CompactionServices>(agent: PresetAgent, name: K): CompactionServices[K] | undefined
   }

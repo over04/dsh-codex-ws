@@ -6,7 +6,7 @@ import type { HostContext } from './context.ts'
 import type { Route } from './providers.ts'
 import { configuredTransport, hasOverride } from './config.ts'
 import { closeIdleSockets, type SocketPool } from '../features/transport.ts'
-import { allowsPersistent, isFastMode, isProviderState, isRecord, isTransport, record, validId, type ProviderState } from '../shared/contracts.ts'
+import { allowsPersistent, isCacheTtl, isFastMode, isProviderState, isRecord, isTransport, record, validId, type ProviderState } from '../shared/contracts.ts'
 import { createTransportStatus } from './status.ts'
 
 // A draft may not yet belong to the saved catalog. Inherited catalogs have no explicit list.
@@ -63,8 +63,9 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     enabled: false, remoteCompact: false, ...record(value),
   })).filter(isProviderState) : []
   let saved = new Map<string, ProviderState>()
-  for (const { provider, enabled, transport, fast, remoteCompact, persistentModels, videoModels } of rows) {
+  for (const { provider, enabled, transport, fast, cacheTtl, remoteCompact, persistentModels, videoModels } of rows) {
     saved.set(provider, { provider, enabled, transport, fast, remoteCompact,
+      ...(cacheTtl && cacheTtl !== 'default' ? { cacheTtl } : {}),
       ...(videoModels ? { videoModels } : {}),
       ...(persistentModels?.length ? { persistentModels: [...new Set(persistentModels)] } : {}) })
   }
@@ -91,7 +92,8 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
   }
   function capabilities({ provider, profile, entry }: Route): ProviderState {
     const base = hasOverride(config) ? record(config).baseURL : profile.baseURL || entry?.defaultBaseURL
-    const row = preferences(provider)
+    const row = { ...preferences(provider) }
+    if (profile.cacheRetention === 'none') row.cacheDisabled = true
     return typeof base === 'string' && /^https:\/\/api\.openai\.com\/v1(?:\/responses)?\/*$/i.test(base.trim())
       ? { ...row, officialVideo: true } : row
   }
@@ -180,18 +182,25 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           else allowed.delete(model)
           if (allowed.size) next.persistentModels = [...allowed]
           else delete next.persistentModels
-        } else if (!('enabled' in body || 'transport' in body || 'fast' in body || 'remoteCompact' in body) ||
+        } else if (!('enabled' in body || 'transport' in body || 'fast' in body || 'cacheTtl' in body || 'remoteCompact' in body) ||
             ('enabled' in body && typeof body.enabled !== 'boolean') ||
             ('remoteCompact' in body && typeof body.remoteCompact !== 'boolean') ||
             ('transport' in body && !isTransport(body.transport)) ||
+            ('cacheTtl' in body && !isCacheTtl(body.cacheTtl)) ||
             ('fast' in body && !isFastMode(body.fast)) ||
-            Object.keys(body).some(key => !['provider', 'enabled', 'transport', 'fast', 'remoteCompact'].includes(key))) {
+            Object.keys(body).some(key => !['provider', 'enabled', 'transport', 'fast', 'cacheTtl', 'remoteCompact'].includes(key))) {
           sendJson(res, 400, { error: 'Expected a provider and valid Codex preferences' })
           return
         }
         if (typeof body.enabled === 'boolean') next.enabled = body.enabled
         if (isTransport(body.transport)) next.transport = body.transport
         if (isFastMode(body.fast)) next.fast = body.fast
+        if (body.cacheTtl && body.cacheTtl !== 'default' && route.profile.cacheRetention === 'none') {
+          sendJson(res, 409, { error: 'Prompt cache is disabled on this provider' })
+          return
+        }
+        if (body.cacheTtl === 'default') delete next.cacheTtl
+        else if (isCacheTtl(body.cacheTtl)) next.cacheTtl = body.cacheTtl
         if (typeof body.remoteCompact === 'boolean') next.remoteCompact = body.remoteCompact
         const updated = new Map(saved).set(provider, next)
         try { writeState(dir, updated) } catch {
@@ -211,5 +220,5 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     return () => { status.dispose(); unregister() }
   }, 'codex-ws: /codex-ws/state')
 
-  return { routes, preferences, capabilities, persistent, observe: status.observe, compacting: status.compacting, video: status.video }
+  return { routes, preferences, capabilities, persistent, observe: status.observe, resetSession: status.resetSession, compacting: status.compacting, video: status.video }
 }

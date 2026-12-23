@@ -28,7 +28,7 @@ test('WS defaults and limits follow the stream policy, not the outer DSH retry b
   assert.throws(() => budget.decide(error, false), e => e.exhausted)
 })
 
-test('turn state survives a tool call and socket loss, without crossing a user turn or a compaction boundary', () => {
+test('a checkpoint advances the window, while only a different turn changes its route', () => {
   const input = [{ type: 'message', role: 'user', content: 'prompt' }]
   const body = { input, model: 'model', tools: [] }
   const session = {}
@@ -47,10 +47,23 @@ test('turn state survives a tool call and socket loss, without crossing a user t
   const next = routeFor(session, turnKey([{ ...user, id: 'u2' }]), body)
   assert.notEqual(turn.id, next.id)
   assert.equal(next.state, undefined)
+  captureMetadata(next, { 'x-codex-turn-state': 'sampling-state' })
   const window = { input: [{ type: 'compaction', encrypted_content: 'checkpoint' }] }
   const resumed = routeFor(session, 'u2', window)
-  assert.notEqual(next.id, resumed.id)
+  assert.equal(resumed, next)
+  captureMetadata(resumed, { 'x-codex-turn-state': 'replacement-state' })
+  assert.equal(resumed.state, 'sampling-state')
   assert.equal(routeFor(session, 'u2', window), resumed)
   assert.equal(session.window, 1)
   assert.equal(wsPayload(window, resumed, 'thread', session.window).client_metadata['x-codex-window-id'], 'thread:1')
+  const again = { input: [{ type: 'compaction', encrypted_content: 'another' }] }
+  assert.equal(routeFor(session, 'u2', again), next)
+  assert.equal(session.window, 2)
+  const fresh = routeFor(session, 'u3', again)
+  assert.notEqual(fresh.id, resumed.id)
+  assert.equal(fresh.state, undefined)
+  assert.equal(session.window, 2)
+  const manual = routeFor(session, undefined, again)
+  assert.notEqual(manual.id, fresh.id)
+  assert.equal(manual.state, undefined)
 })

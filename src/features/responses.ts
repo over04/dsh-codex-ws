@@ -1,6 +1,7 @@
 /** DSH GenerateOptions → Responses input shared by WebSocket and SSE. */
 
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
+import { promptCacheKey } from './routing.ts'
 import type { FileAttachmentRef, ImageAttachmentRef, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { assistantText, isTimingItem, readSignature, reasoningItem, replayBlocks, replayTiming, wireCallId } from './replay.ts'
@@ -34,12 +35,7 @@ export interface Projection {
   imageLimits(): Fields
 }
 
-/** Stable, provider-acceptable cache key from a session id (≤64 chars of [A-Za-z0-9_-]). */
-export function promptCacheKey(sessionId?: string, purpose?: string) {
-  if (!sessionId) return
-  if (!purpose && /^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) return sessionId
-  return createHash('sha256').update(JSON.stringify([sessionId, purpose])).digest('hex')
-}
+export { promptCacheKey } from './routing.ts'
 
 /** Respect the DSH channel's model-specific wire spelling without escalating unknown levels. */
 export function wireEffort(effort: unknown, mapping?: unknown) {
@@ -76,7 +72,7 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
  * Keeping this full body available permits safe reconstruction after connection loss.
  */
 export function buildCreateBody(
-  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
+  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent' | 'cacheTtl'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
   options: ProjectedOptions,
   { transport, profile = {}, userItems }: { transport: Transport; profile?: Fields; userItems?: Fields[] },
 ) {
@@ -184,6 +180,7 @@ export function buildCreateBody(
     item.content.some(part => record(part).type === 'input_video_reference'))) {
     declarations.push({ type: 'video_read', execution: 'server' })
   }
+  const thread = promptCacheKey(options.sessionId, options.purpose)
   const body: CreateBody = {
     model: options.model,
     ...(settings.fast === 'fast' ? { service_tier: 'priority' } : {}),
@@ -194,14 +191,18 @@ export function buildCreateBody(
     tool_choice: declarations.length > 0 ? 'auto' : undefined,
     parallel_tool_calls: true,
     include: ['reasoning.encrypted_content'],
-    ...(profile.cacheRetention !== 'none' ? { prompt_cache_key: promptCacheKey(options.sessionId, options.purpose) } : {}),
+    ...(thread && profile.cacheRetention !== 'none' ? {
+      prompt_cache_key: thread,
+      ...(settings.cacheTtl && settings.cacheTtl !== 'default' && !options.purpose
+        ? { prompt_cache_options: { ttl: settings.cacheTtl } } : {}),
+    } : {}),
     ...(options.maxTokens !== undefined ? { max_output_tokens: Math.max(16, Math.floor(options.maxTokens)) } : {}),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(settings.verbosity.length > 0 ? { text: { verbosity: settings.verbosity } } : {}),
     ...(reasoning ? { reasoning } : {}),
   }
   if (transport === 'sse') body.stream = true
-  return { body, requestId: randomUUID() }
+  return { body, requestId: thread ?? randomUUID() }
 }
 
 function messageItem(role: 'developer' | 'user', text: string) {

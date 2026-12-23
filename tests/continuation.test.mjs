@@ -156,7 +156,7 @@ try {
  scripts.push(respond(completed('terminal-stop')))
  for await(const event of websocketEvents(settings,{body:base,sessionId:'terminal-stop'})){break}
  assert.equal(sockets.at(-1).readyState,3)
- // Global idle bound and original connection age (reuse must not reset creation time).
+ // Auxiliary sockets are bounded; time alone does not retire a live conversation.
  closeIdleSockets()
  const beforeBound=sockets.length
  for(let i=0;i<35;i++){scripts.push(respond(completed()));await collect(base,'bound'+i)}
@@ -164,13 +164,15 @@ try {
  closeIdleSockets()
  const realNow=Date.now;let now=realNow();Date.now=()=>now
  try {
-  scripts.push(respond(completed()));await collect(base,'aged');const aged=sockets.at(-1)
+  scripts.push(respond(completed()));await collect(base,'aged'); const aged=sockets.at(-1)
   for (let minute = 1; minute <= 49; minute++) {
     now+=60*1000;scripts.push(respond(completed()));await collect(next,'aged')
   }
   assert.equal(sockets.at(-1),aged)
   now+=2*60*1000;scripts.push(respond(completed()));await collect(base,'aged')
-  assert.notEqual(sockets.at(-1),aged);assert.equal(aged.readyState,3)
+  assert.equal(sockets.at(-1),aged);assert.equal(aged.readyState,1)
+  aged.close();scripts.push(respond(completed()));await collect(next,'aged')
+  assert.notEqual(sockets.at(-1),aged);assert.equal(sockets.at(-1).sent[0].previous_response_id,undefined)
  } finally {Date.now=realNow}
  // In-flight abort discards socket and state.
  const controller=new AbortController()

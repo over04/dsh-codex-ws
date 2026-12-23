@@ -7,8 +7,14 @@ export const turnStateHeader = 'x-codex-turn-state'
 export interface TurnRoute { key?: string; id: string; state?: string }
 export interface SessionRoute { turn?: TurnRoute; checkpoint?: string; window?: number }
 
-// GenerateOptions has no turn number. A durable *human* input ID survives tool
-// steps and reconnects. Never key routing by user text, an injected reminder or a fork.
+/** Stable, provider-acceptable cache key from a session id (≤64 chars of [A-Za-z0-9_-]). */
+export function promptCacheKey(sessionId?: string, purpose?: string) {
+  if (!sessionId) return
+  if (!purpose && /^[A-Za-z0-9_-]{1,64}$/.test(sessionId)) return sessionId
+  return createHash('sha256').update(JSON.stringify([sessionId, purpose])).digest('hex')
+}
+
+// Fallback for non-agent callers. The host supplies openTurnStartSeq for live turns.
 export function turnKey(messages: GenerateOptions['messages']) {
   for (let i = messages.length - 1; i >= 0; --i) {
     const message = messages[i]
@@ -19,19 +25,19 @@ export function turnKey(messages: GenerateOptions['messages']) {
 }
 
 export function routeFor(session: SessionRoute, key: string | undefined, body: CreateBody) {
-  // Each installed compacted window changes the routing window, not the session.
+  // A mid-turn checkpoint replaces the input window, not the turn. Keep the
+  // original sampling route even though the next frame must send a full input.
   const checkpoint = body.input.find(item => item.type === 'compaction')?.encrypted_content
   if (typeof checkpoint === 'string') {
     const digest = createHash('sha256').update(checkpoint).digest('hex')
     if (session.checkpoint !== digest) {
       session.checkpoint = digest
       session.window = (session.window ?? 0) + 1
-      session.turn = undefined
     }
   }
   if (key && session.turn?.key === key) return session.turn
   const turn = { id: randomUUID(), key }
-  if (key) session.turn = turn
+  session.turn = key ? turn : undefined
   return turn
 }
 
@@ -45,20 +51,24 @@ export function captureMetadata(turn: TurnRoute | undefined, headers: unknown) {
   }
 }
 
-// Stamp on send, not while building the canonical body. These fields must never
-// invalidate a continuation, enter history, or leak into a fallback HTTP body.
+// Project routing from a single logical turn onto handshake/HTTP headers and WS frames.
+export function turnMetadata(body: CreateBody, turn: TurnRoute, thread: string, window: number) {
+  const warm = body.generate === false
+  const ids = { session_id: thread, thread_id: thread, turn_id: turn.id, ...(warm ? {} : { root_turn_id: turn.id }) }
+  const windowId = thread + ':' + window
+  const json = JSON.stringify({ ...ids, window_id: windowId, window_number: window, model: body.model,
+    request_kind: warm ? 'prewarm' : body.input.at(-1)?.type === 'compaction_trigger' ? 'compaction' : 'turn' })
+  const headers: Record<string, string> = { 'x-codex-window-id': windowId }
+  if (json.length <= 8096 && /^[\x20-\x7e]+$/.test(json)) headers['x-codex-turn-metadata'] = json
+  return { ids, headers }
+}
+
+// Never include transient delivery metadata in the continuation fingerprint.
 export function wsPayload(body: CreateBody, turn: TurnRoute, thread: string | undefined, window: number) {
   const metadata: Fields = { ...record(body.client_metadata) }
   if (thread) {
-    const warm = body.generate === false
-    const id = warm ? randomUUID() : turn.id
-    const ids = { session_id: thread, thread_id: thread, turn_id: id, ...(warm ? {} : { root_turn_id: id }) }
-    const windowId = thread + ':' + window
-    Object.assign(metadata, ids, {
-      'x-codex-window-id': windowId,
-      'x-codex-turn-metadata': JSON.stringify({ ...ids, window_id: windowId, window_number: window, model: body.model,
-        request_kind: warm ? 'prewarm' : body.input.at(-1)?.type === 'compaction_trigger' ? 'compaction' : 'turn' }),
-    })
+    const { ids, headers } = turnMetadata(body, turn, thread, window)
+    Object.assign(metadata, ids, headers)
   }
   if (turn.state) metadata[turnStateHeader] = turn.state
   metadata['x-codex-ws-stream-request-start-ms'] = String(Date.now())

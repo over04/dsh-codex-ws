@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test, afterEach } from 'node:test'
-import { closeIdleSockets, mountSocketPool, runTransport, sseEvents } from '../src/features/transport.ts'
+import { closeIdleSockets, closeSession, mountSocketPool, runTransport, sseEvents } from '../src/features/transport.ts'
 import { remoteSummary } from '../src/features/compact.ts'
 import { buildCreateBody, promptCacheKey } from '../src/features/responses.ts'
 import { interceptedStream } from '../src/features/stream.ts'
@@ -55,6 +55,24 @@ const pooled = (mount, request = req, overrides = {}) => Array.fromAsync(runTran
   { ...request, body: { ...request.body, prompt_cache_key: request.sessionId } },
 ))
 
+test('after 74 minutes a healthy WS keeps its continuation and a disposed client cannot retain it', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  const mount = mountSocketPool()
+  install(deliver(snapshot('old', 'hello')), deliver(snapshot('next', 'ok')), deliver(snapshot('fresh', 'ok')))
+  await pooled(mount)
+  t.mock.timers.tick(74 * 60_000)
+  await pooled(mount, extend('old', 'hello'))
+  assert.equal(connections.length, 1)
+  assert.equal(sent[1].body.previous_response_id, 'old')
+  closeSession(mount.pool, req.sessionId)
+  assert.equal(connections[0].readyState, 3)
+  await pooled(mount, extend('old', 'hello'))
+  assert.equal(connections.length, 2)
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  assert.equal(sent[2].socket.headers['thread-id'], sent[0].socket.headers['thread-id'])
+  mount.dispose()
+})
+
 test('hot reinstall transfers only eligible idle leases once and resumes ordinary conversation', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
   const root = {}
@@ -82,20 +100,18 @@ test('hot reinstall transfers only eligible idle leases once and resumes ordinar
   assert.equal(mountSocketPool(root).pool.idle.size, 0)
 })
 
-test('reloading cannot prolong idle age, revive a closed connection, or cross endpoint and credential changes', async t => {
+test('reloading cannot revive a closed connection or cross endpoint and credential changes', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
-  for (const variant of ['expired', 'close', 'key', 'url', 'source', 'provider', 'session', 'timeout']) {
+  for (const variant of ['close', 'key', 'url', 'source', 'provider', 'session', 'timeout']) {
     const root = {}
     const original = mountSocketPool(root)
     install(deliver(snapshot('chat', 'answer')), deliver(snapshot('other', 'reply')))
     await pooled(original)
     const first = sent.at(-1).socket
-    if (variant === 'expired') t.mock.timers.tick(30 * 60_000 - 1000)
     original.dispose()
     if (variant === 'close') first.close()
     if (variant === 'timeout') t.mock.timers.tick(15_001)
     const replacement = mountSocketPool(root)
-    if (variant === 'expired') t.mock.timers.tick(1001)
     const overrides = {}
     const next = extend('chat', 'answer')
     if (variant === 'key') overrides.apiKey = 'rotated'
@@ -153,6 +169,29 @@ test('branch selection, provider and purpose isolation, and WS-only fields', asy
 
 const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
 const compacted = { type: 'response.completed', response: { id: 'compact', output: [checkpoint] } }
+
+test('fixed WS without prompt caching keeps the live turn across compaction and a reconnect', async () => {
+  const config = { ...settings, transport: 'websocket' }
+  const projection = { profile: { cacheRetention: 'none' } }
+  const metadata = state => ({ type: 'codex.response.metadata', headers: { 'x-codex-turn-state': state } })
+  install(deliver(metadata('first'), snapshot('before', 'ok')), deliver(metadata('second'), compacted),
+    deliver(snapshot('after', 'done')), deliver(snapshot('new', 'new')))
+  const generate = (messages, key) => Array.fromAsync(interceptedStream({ ...options, messages },
+    async () => ({ settings: config, transport: config.transport }), projection, undefined, undefined, key))
+  await generate(options.messages, 't1')
+  const { summary } = await remoteSummary(config, { ...options, purpose: 'compaction' }, projection, undefined, 't1')
+  connections[0].close()
+  const window = [{ role: 'user', source: { kind: 'compact-checkpoint' }, content: summary }]
+  await generate(window, 't1')
+  await generate(window, 't2')
+  assert.equal(connections.length, 2)
+  assert.ok(sent.every(({ body }) => !body.prompt_cache_key && !body.previous_response_id))
+  const meta = sent.map(({ body }) => body.client_metadata)
+  assert.deepEqual(meta.map(m => m['x-codex-turn-state']), [undefined, 'first', 'first', undefined])
+  assert.deepEqual(meta.map(m => m['x-codex-window-id']), ['same:0', 'same:0', 'same:1', 'same:1'])
+  assert.equal(new Set(meta.slice(0, 3).map(m => m.turn_id)).size, 1)
+  assert.notEqual(meta[2].turn_id, meta[3].turn_id)
+})
 
 test('V2 sends the original prefix untouched but retains only user turns across repeated DSH reinjection', async () => {
   const config = { ...settings, transport: 'websocket' }
@@ -227,8 +266,9 @@ test('standalone compact keeps the chat prefix and cache route without duplicati
     const [v2, standalone] = requests
     assert.equal(standalone.url, config.sseUrl + '/compact')
     for (const request of requests) {
-      assert.equal(request.headers['session-id'], body.prompt_cache_key)
-      assert.equal(request.headers['thread-id'], body.prompt_cache_key)
+      assert.equal(request.headers['session-id'], promptCacheKey(chat.sessionId))
+      assert.equal(request.headers['thread-id'], promptCacheKey(chat.sessionId))
+      assert.equal(request.headers['x-client-request-id'], promptCacheKey(chat.sessionId))
       assert.equal(request.body.prompt_cache_key, body.prompt_cache_key)
       assert.deepEqual(request.body.tools, body.tools)
       assert.deepEqual(request.body.reasoning, body.reasoning)
@@ -258,7 +298,8 @@ test('cache opt-out and re-enable cannot inherit a stale WS handshake', async ()
   assert.equal(connections.length, 2)
   assert.equal(sent[2].socket, sent[1].socket)
   assert.equal(sent[3].socket, sent[0].socket)
-  for (const { socket, body } of sent) assert.equal(socket.headers['session-id'], body.prompt_cache_key)
+  for (const { socket } of sent) assert.equal(socket.headers['session-id'], options.sessionId)
+  assert.deepEqual(sent.map(({ body }) => body.prompt_cache_key), [undefined, 'same', 'same', undefined])
 })
 
 test('late rate limits preserve the warm socket but stray response frames retire it', async () => {
@@ -373,7 +414,8 @@ test('manual V2 after restart reconstructs the verified conversation without sen
     const { summary } = await remoteSummary(current, selected, { profile }, answer)
     const { body, socket } = sent.at(-1)
     assert.equal(body.previous_response_id, undefined, variant)
-    assert.equal(socket.headers['session-id'], body.prompt_cache_key, variant)
+    assert.equal(socket.headers['session-id'], promptCacheKey(selected.sessionId), variant)
+    assert.equal(body.prompt_cache_key, variant === 'disabled' ? undefined : promptCacheKey(selected.sessionId), variant)
     assert.deepEqual(body.input, [...before.input, ...variant === 'exact' ? output : [], trigger], variant)
     if (variant === 'exact') {
       assert.equal(summary[0].codexWs.requestPath, 'ws-restored')
@@ -431,8 +473,8 @@ test('native compaction, other providers and opt-out sessions do not share the V
   assert.equal(sent[1].socket.headers['thread-id'], options.sessionId)
   assert.equal(sent[3].body.prompt_cache_key, 'another')
   assert.equal(sent[4].body.prompt_cache_key, undefined)
-  assert.equal(sent[4].socket.headers['session-id'], undefined)
-  assert.equal(sent[4].socket.headers['thread-id'], undefined)
+  assert.equal(sent[4].socket.headers['session-id'], options.sessionId)
+  assert.equal(sent[4].socket.headers['thread-id'], options.sessionId)
 })
 
 test('remote V2 uses a fresh connection with the same identity while chat is busy', async () => {
@@ -690,14 +732,14 @@ test('SSE fallback handles split CRLF, UTF-8, multiple data lines and stops on t
 })
 
 test('HTTP fallback retains error facts and rejects a stalled or nonterminal SSE stream', async () => {
-  const stream = () => Array.fromAsync(interceptedStream(options, async () => ({ settings, transport: 'sse' }), {}))
+  const stream = () => Array.fromAsync(interceptedStream(options, async () => ({ settings: { ...settings, streamMaxRetries: 0 }, transport: 'sse' }), {}))
   globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'invalid key test-only' } }),
     { status: 401, headers: { 'x-request-id': 'a', 'retry-after-ms': '12' } })
   assert.deepEqual((await stream())[0].reason.failure, {
     code: 'AUTH', status: 401, message: 'invalid key [redacted]', requestId: 'a', providerRetryAfterMs: 12,
   })
   globalThis.fetch = async () => new Response('data: [DONE]\n\n')
-  assert.equal((await stream())[0].reason.failure.code, 'STREAM_CLOSED')
+  assert.equal((await stream())[0].reason.failure.code, 'CODEX_RETRY_EXHAUSTED')
   globalThis.fetch = async () => new Response(new ReadableStream({}))
   await assert.rejects(Array.fromAsync(sseEvents({ ...settings, streamIdleTimeoutMs: 8 }, req)), /idle timeout/)
 })
@@ -860,7 +902,7 @@ test('auto owns the complete retry budget; a terminal failure cannot start the D
   assert.equal(failure.status, 503)
   assert.equal(failure.requestId, 'final')
   assert.equal(connections.length, 6)
-  assert.equal(posts, 6)
+  assert.equal(posts, 6 * 5, 'initial + 5 streams, each initial + 4 HTTP attempts')
 })
 
 test('auto never replays after usage, an item or a partial output, even on connection loss', async () => {
@@ -885,6 +927,7 @@ test('auto: /compact, 70 minute sleep, first handshake fails, new socket replays
   assert.equal(result.summary[0].codexWs.requestPath, 'ws-delta')
   assert.equal(sent[1].body.previous_response_id, 'before')
   t.mock.timers.tick(70 * 60_000)
+  connections[0].close() // Service retired the old socket while the laptop was asleep.
   const Socket = globalThis.WebSocket
   let lost = 0
   globalThis.WebSocket = class extends Socket {

@@ -1,6 +1,6 @@
 import type { ContentBlock, GenerateOptions, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Settings } from '../host/config.ts'
-import { isVideoRead, record, type ActiveTransport, type Fields, type Transport, type VideoRead } from '../shared/contracts.ts'
+import { isVideoRead, record, type ActiveTransport, type Fields, type RecoveryListener, type Transport, type VideoRead } from '../shared/contracts.ts'
 import { answerBinding } from './continuation.ts'
 import { guardReplay, usageOf } from './failure.ts'
 import { eventUsage, hasResponseWork, nonempty, terminalType } from './wire.ts'
@@ -25,8 +25,9 @@ export async function* interceptedStream(
   options: GenerateOptions,
   resolveRuntime: () => Promise<{ settings: Settings; transport: Transport }>,
   projection: Projection,
-  onTransport?: (transport: ActiveTransport, path: RequestPath) => void,
+  onTransport?: ((transport: ActiveTransport, path: RequestPath) => void) & { recovery?: RecoveryListener },
   onRead?: (read: VideoRead | null) => void,
+  hostTurn?: string,
 ): AsyncGenerator<StreamChunk> {
   let secret: string | undefined
   let transport: Transport | undefined
@@ -69,7 +70,8 @@ export async function* interceptedStream(
     let requestPath: RequestPath | undefined
     for await (const event of runTransport(settings, transport, {
       body, requestId, sessionId, provider, purpose, signal,
-      turnKey: transport === 'auto' && sessionId && !purpose ? turnKey(options.messages) : undefined,
+      turnKey: sessionId && !purpose ? hostTurn ?? turnKey(options.messages) : undefined,
+      onRecovery: onTransport?.recovery,
       onTransport(mode, path) { requestPath = path; onTransport?.(mode, path) },
     })) {
       signal?.throwIfAborted()

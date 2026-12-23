@@ -1,7 +1,7 @@
 import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
 import { createPersistentControls, modelSeats, modeQuery, persistentStyles, type ModelSeat } from './persistent.ts'
 import { registerProgress } from './progress.ts'
-import { allowsPersistent, allowsVideo, FAST_MODES, TRANSPORTS, isVideoRead, record, validId,
+import { allowsPersistent, allowsVideo, CACHE_TTLS, FAST_MODES, TRANSPORTS, isVideoRead, record, validId,
   type ActiveTransport, type PreferencePatch, type VideoRead } from '../shared/contracts.ts'
 import { videoBadgeStyle, videoCheckbox } from './video-setting.ts'
 import { registerVideoSubmit } from './video-submit.ts'
@@ -29,7 +29,7 @@ li:has(option[value="openai-responses"]:not(:checked)) .dsh-codex-ws { display:n
 }
 .dsh-codex-ws [aria-checked=true] .track { justify-content:flex-end; background:var(--dsw-alias-button-primary-fill) }
 .dsh-codex-ws .choices { display:grid; grid-template-columns:1fr 1fr; gap:16px }
-.dsh-codex-ws .choices > :last-child { grid-column:1 / -1 }
+.dsh-codex-ws .choices > div { min-width:0 }
 .dsh-codex-ws .label { display:block; font-weight:500; margin-bottom:6px }
 .dsh-codex-ws .options {
   display:flex; gap:2px; padding:3px; border-radius:10px;
@@ -43,7 +43,8 @@ li:has(option[value="openai-responses"]:not(:checked)) .dsh-codex-ws { display:n
 .dsh-codex-ws .options button[aria-pressed=true] {
   background:var(--dsw-alias-button-primary-fill); color:var(--dsw-alias-label-primary-foreground); font-weight:500;
 }
-.dsh-codex-ws button:disabled { cursor:wait }
+.dsh-codex-ws button:disabled { cursor:not-allowed; opacity:.6 }
+.dsh-codex-ws[aria-busy=true] button:disabled { cursor:wait }
 .dsh-codex-ws button:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:1px }
 .dsh-codex-ws [role=alert] { color:var(--dsw-alias-state-error-primary) }
 @container (max-width: 510px) {
@@ -128,12 +129,12 @@ window.__ModuleLoader__?.load({
             change: () => save({ model, allowPersistent: !checked }), error: errorModel === model ? error : undefined }))
       }
       const group = <T extends string>(label: string, options: readonly T[], names: Record<T, string>,
-        selected: T, change: (value: T) => void) =>
+        selected: T, change: (value: T) => void, disabled = false) =>
         h('div', { role: 'group', 'aria-label': label },
           h('span', { className: 'label' }, label),
           h('div', { className: 'options' }, options.map(value =>
             h('button', {
-              key: value, type: 'button', 'aria-pressed': selected === value, disabled: pending,
+              key: value, type: 'button', 'aria-pressed': !disabled && selected === value, disabled: pending || disabled,
               onClick: () => { if (selected !== value) change(value) },
             }, names[value]))))
       const name = zh ? 'Codex 模式' : 'Codex mode'
@@ -152,7 +153,10 @@ window.__ModuleLoader__?.load({
           }, row.fast, fast => save({ fast })),
           group(zh ? '远程压缩' : 'Remote compaction', ['off', 'on'] as const, {
             off: zh ? '禁用' : 'Off', on: zh ? '启用' : 'On',
-          }, row.remoteCompact ? 'on' : 'off', value => save({ remoteCompact: value === 'on' }))),
+          }, row.remoteCompact ? 'on' : 'off', value => save({ remoteCompact: value === 'on' })),
+          group(zh ? '提示缓存时长' : 'Prompt cache duration', CACHE_TTLS, {
+            default: zh ? '默认' : 'Default', '30m': zh ? '30 分钟' : '30 min', '12h': zh ? '12 小时' : '12 hr',
+          }, row.cacheTtl ?? 'default', cacheTtl => save({ cacheTtl }), row.cacheDisabled)),
         error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 

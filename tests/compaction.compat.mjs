@@ -31,8 +31,9 @@ ctx.provide('llm', {
 })
 ctx.provide('tokenMeter', {
   estimateMessage: () => 100,
+  contextPressure: () => ({ contextWindow: 128000 }),
   measure: session => ({
-    totalTokens: session.surface.replaceGeneration ? 200 : 120000,
+    totalTokens: session.surface.replaceGeneration ? 200 : session.tokens ?? 110000,
     nodes: session.surface.nodes.map(seq => ({ seq, tokens: 30000, heuristicTokens: 30000 })),
   }),
 })
@@ -45,7 +46,8 @@ const { createScope, scopeTarget } = await load('@deepseek-ai/dsh-scope')
 const loader = new Loader(ctx)
 loader.builtins.group = Group
 const live = new Map()
-ctx.provide('agents', { list: () => [...live.values()], get: id => live.get(id) })
+ctx.provide('agents', { list: () => [...live.values()], get: id => live.get(id),
+  turnBoundaryOf: session => ({ openTurnStartSeq: session.openTurnStartSeq ?? null }) })
 const presets = new AgentPresetRegistry(ctx, {})
 const unregister = await presets.register({ id: 'standard', plugins: [{
   id: 'compaction', name: 'cordis:group', group: true, isolate: { compaction: true, toolResultPruner: true },
@@ -75,6 +77,7 @@ const pruner = presets.serviceFor(first.agent, 'toolResultPruner')
 assert.equal(ctx.get('compaction'), undefined)
 assert.equal(first.agent.ctx.get('compaction'), undefined)
 const original = engine.summarize = async () => { native++ }
+const originalIfNeeded = engine.compactIfNeeded, originalRegion = engine.compactRegion
 const originalPrune = pruner.pruneSession = () => { pruned++ }
 let baseURL = 'https://test.invalid/v1/responses'
 const mount = (loadPlugin = apply) => ctx.plugin({ inject, apply: scope => loadPlugin(scope, {
@@ -97,7 +100,7 @@ ctx.emit('agent-preset/selected', 'thread', 'standard')
 assert.notEqual(engine.summarize, original)
 
 const text = (role, text) => ({ role, content: [{ type: 'text', text }] })
-function owner(active = false) {
+function owner(active = false, expectedEnd = 2) {
   const log = [
     { type: 'system/message', data: { message: text('system', 'rules') } },
     { type: 'user/message', data: text('user', 'task') },
@@ -113,14 +116,26 @@ function owner(active = false) {
       const event = { type, data, seq: log.length }
       log.push(event)
       if (meta?.surfaceOp) {
-        assert.deepEqual(meta.surfaceOp, { op: 'replace', startSeq: 1, endSeq: 2 })
-        this.surface = { nodes: [0, event.seq, 3], replaceGeneration: 1 }
+        assert.deepEqual(meta.surfaceOp, { op: 'replace', startSeq: 1, endSeq: expectedEnd })
+        const end = this.surface.nodes.indexOf(expectedEnd)
+        assert.ok(end > 0)
+        this.surface = { nodes: [0, event.seq, ...this.surface.nodes.slice(end + 1)], replaceGeneration: 1 }
       }
       return event
     },
   }
-  if (active) session.append('turn/start', { turn: 1 })
+  if (active) session.openTurnStartSeq = session.append('turn/start', { turn: 1 }).seq
   return { session, runMaintenance: fn => fn(new AbortController().signal) }
+}
+const tool = { type: 'function_call', call_id: 'lookup-1', name: 'lookup', arguments: '{}' }
+function finishTool(session, pending = false) {
+  const step = { turn: 1, step: 1 }
+  const call = { type: 'tool-call', id: tool.call_id, name: tool.name, arguments: tool.arguments }
+  const content = pending ? [call, { ...call, id: 'lookup-2' }] : [call]
+  const assistant = session.append('assistant/message', { ...step, message: { role: 'assistant', content } })
+  const result = session.append('tool/result', { ...step, message: { ...text('tool', '42'), toolCallId: tool.call_id } })
+  session.surface.nodes.push(assistant.seq, result.seq)
+  session.append('step/end', step)
 }
 async function enable(remoteCompact, transport = 'sse', enabled = true) {
   const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact })
@@ -222,6 +237,18 @@ try {
   pruner.pruneSession(off.session)
   assert.equal(await ctx.waterfall('llm/stream', { ...config, messages, signal }, () => 'native'), 'native')
   assert.deepEqual([native, pruned, requests.length], [4, 4, 5], 'off bypasses compression, pruning and checkpoint replay')
+  // Preserve explicit ranges and the shorter span when the full history isn't safe.
+  await enable(true)
+  for (const kind of ['explicit', 'context-overflow', 'pending', 'over-budget']) {
+    const scoped = owner(true, 3)
+    finishTool(scoped.session, kind === 'pending')
+    if (kind === 'over-budget') scoped.session.tokens = 120000
+    replies.push(stream(completed([checkpoint])))
+    if (kind === 'explicit') await engine.compactRegion(1, 3, scoped, signal)
+    else await engine.compactIfNeeded(scoped, kind === 'context-overflow' ? kind : 'pressure', signal)
+    assert.equal(requests.at(-1).body.input.some(i => i.type === 'function_call'), false, kind)
+    assert.deepEqual(scoped.session.surface.nodes.slice(-2), [5, 6])
+  }
   // Real /compact excludes the final answer even with retainTokens=0. The WS
   // continuation may use it as context, but the durable span must not grow.
   await enable(true, 'websocket')
@@ -230,7 +257,7 @@ try {
   await once(server, 'listening')
   baseURL = 'http://127.0.0.1:' + server.address().port + '/v1/responses'
   const frames = [], sockets = [], clients = []
-  const output = [{ type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'kept answer' }] }]
+  let output = [{ type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'kept answer' }] }]
   server.on('connection', (socket, req) => {
     sockets.push(socket)
     socket.on('message', raw => {
@@ -240,6 +267,8 @@ try {
       assert.equal(req.headers['thread-id'], frame.prompt_cache_key)
       const event = completed(frame.input.at(-1).type === 'compaction_trigger' ? [checkpoint] : output)
       event.response.id = 'reply-' + frames.length
+      if (frame.client_metadata) socket.send(JSON.stringify({ type: 'response.metadata',
+        headers: { 'x-codex-turn-state': 'route-' + frames.length } }))
       socket.send(JSON.stringify(event))
     })
   })
@@ -287,6 +316,31 @@ try {
     assert.equal(idle.session.deriveMessages().at(-1), answer)
     assert.deepEqual(idle.session.deriveMessages()[1].content.find(b => b.codexWs).codexWs.output, [before.input[1], checkpoint])
   }
+  // V2 must use and replace the same balanced history, including the last tool pair.
+  await enable(true, 'auto')
+  frames.length = 0
+  const active = owner(true, 6)
+  second.agent.session = active.session
+  const sample = async () => Array.fromAsync(ctx.waterfall('llm/stream', { ...config, sessionId: 'thread', tools,
+    messages: active.session.deriveMessages(), signal }, () => assert.fail('unexpected native request')))
+  output = [tool]
+  await sample()
+  finishTool(active.session)
+  const installed = await engine.compactIfNeeded(active, 'pressure', signal)
+  assert.deepEqual(installed.shadowedSeqs, [1, 2, 3, 5, 6])
+  assert.equal(installed.summary[0].codexWs.requestPath, 'ws-delta')
+  assert.equal(active.session.surface.nodes.length, 2)
+  output = [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }]
+  await sample()
+  const [sampling, compact, after] = frames
+  assert.equal(frames.length, 3)
+  assert.equal(compact.previous_response_id, 'reply-1')
+  assert.deepEqual(compact.input, [{ type: 'function_call_output', call_id: tool.call_id, output: '42' }, { type: 'compaction_trigger' }])
+  assert.equal(after.previous_response_id, undefined)
+  assert.deepEqual(after.input, [sampling.input[0], ...installed.summary[0].codexWs.output])
+  assert.equal(new Set(frames.map(f => f.client_metadata.turn_id)).size, 1)
+  assert.deepEqual(frames.map(f => f.client_metadata['x-codex-turn-state']), [undefined, 'route-1', 'route-1'])
+  assert.deepEqual(frames.map(f => f.client_metadata['x-codex-window-id']), ['thread:0', 'thread:0', 'thread:1'])
   await enable(true, 'sse')
 } finally {
   globalThis.fetch = fetch
@@ -298,8 +352,10 @@ try {
   }
 }
 assert.equal(engine.summarize, original)
+assert.equal(engine.compactIfNeeded, originalIfNeeded)
+assert.equal(engine.compactRegion, originalRegion)
 assert.equal(pruner.pruneSession, originalPrune)
 await second.close()
 await unregister()
 await empty()
-console.log('DSH isolated presets, manual, pressure, overflow, WS hot reinstall and cold restore passed')
+console.log('DSH isolated presets, manual, balanced mid-turn V2, pressure, overflow, WS hot reinstall and cold restore passed')

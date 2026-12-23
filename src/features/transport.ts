@@ -1,12 +1,13 @@
+import { randomUUID } from 'node:crypto'
 import { poolKey, continuationBody, commitContinuation, matchesCompactPrefix, missingPreviousResponse } from './continuation.ts'
-import { eventError, eventUsage, failureStatus, hasResponseWork, isLifecycle, isRateLimit, nonempty, parseEvent,
+import { eventError, eventUsage, failureStatus, hasResponseWork, isLifecycle, isRateLimit, isResponseMetadata, nonempty, parseEvent,
   terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
-import { isRecord, record, type ActiveTransport, type Fields, type Transport } from '../shared/contracts.ts'
+import { isRecord, record, type ActiveTransport, type Fields, type RecoveryListener, type Transport } from '../shared/contracts.ts'
 import type { Settings } from '../host/config.ts'
 import { providerHeaders } from '../host/attribution.ts'
 import { handshake, networkCode } from './handshake.ts'
-import { RetryBudget, TransportError, checkAbort, resetError, transientEvent, waitForRetry } from './recovery.ts'
-import { captureMetadata, rememberRoute, routeFor, turnStateHeader, wsPayload, type SessionRoute, type TurnRoute } from './routing.ts'
+import { RetryBudget, TransportError, checkAbort, httpFailure, requestRetryDelay, resetError, transientEvent, waitForRetry } from './recovery.ts'
+import { captureMetadata, promptCacheKey, rememberRoute, routeFor, turnMetadata, turnStateHeader, wsPayload, type SessionRoute, type TurnRoute } from './routing.ts'
 export { TransportError } from './recovery.ts'
 
 // The DSH Node host exposes Undici's WebSocket constructor with handshake headers.
@@ -22,6 +23,9 @@ interface Request {
   compactionTail?: { responseId: string; items: Fields[]; bound: boolean }
   turnKey?: string
   turn?: TurnRoute
+  window?: number
+  onRecovery?: RecoveryListener
+  bounded?: boolean
   signal?: AbortSignal
   onTransport?: (transport: ActiveTransport, path: RequestPath) => void
 }
@@ -32,7 +36,7 @@ interface Lease {
   key: string
   socket: Socket
   maxMessageBytes?: number
-  createdAt: number
+  policy?: SessionTransport
   provider?: string
   generation: symbol
   continuation: ReturnType<typeof commitContinuation>
@@ -46,10 +50,7 @@ const OPENAI_BETA_WEBSOCKETS = 'responses_websockets=2026-02-06'
 const IDLE_POOL_SIZE = 2
 const GLOBAL_IDLE_LIMIT = 32
 const IDLE_SOCKET_TTL_MS = 3 * 60 * 1000
-// A user may be reading the answer before issuing /compact. Only conversation
-// leases with a cache identity get the longer budget. Never send keepalives.
-const CHAT_IDLE_TTL_MS = 30 * 60 * 1000
-const MAX_SOCKET_AGE_MS = 50 * 60 * 1000
+// Live conversation sockets belong to the model client. Only auxiliary leases time out.
 const MAX_PENDING_EVENTS = 4096
 const MAX_PENDING_BYTES = 32 * 1024 * 1024
 
@@ -57,43 +58,53 @@ function closeSocket(socket: Socket, reason = 'done') {
   try { socket.close(1000, reason) } catch {}
 }
 function reusable(entry: Lease) {
-  return entry.socket.readyState === 1 && Date.now() - entry.createdAt < MAX_SOCKET_AGE_MS
+  return entry.socket.readyState === 1
 }
-function sessionHeader(body: CreateBody) {
-  const cacheKey = nonempty(body.prompt_cache_key)
-  return cacheKey && /^[a-zA-Z0-9_-]{1,64}$/.test(cacheKey) ? cacheKey : undefined
+function threadOf(request: Request) {
+  return promptCacheKey(request.sessionId, request.purpose === 'codex-compact-v2' ? undefined : request.purpose)
 }
-export function requestHeaders(settings: Settings, { requestId, body }: Request) {
-  const session = sessionHeader(body)
+export function requestHeaders(settings: Settings, request: Request) {
+  const { body, turn, window } = request
+  const session = threadOf(request)
+  const requestId = session ?? request.requestId
   return {
     authorization: `Bearer ${settings.apiKey}`,
     ...providerHeaders(),
     originator: 'dsh-codex-ws',
     ...(session ? { 'session-id': session, 'thread-id': session } : {}),
     ...(requestId ? { 'x-client-request-id': requestId } : {}),
+    ...(session && turn ? turnMetadata(body, turn, session, window ?? 0).headers : {}),
   }
 }
 
 // The root survives a DSH profile recomposition; the plugin module does not.
 // Keep leases separate per mount, and only pass finished conversation sockets
 // to a replacement in the same root. A permanent removal expires the handoff.
-interface SessionTransport extends SessionRoute { provider?: string; http: boolean; initialized: boolean }
+interface SessionTransport extends SessionRoute { sessionId?: string; purpose?: string; provider?: string; http: boolean; initialized: boolean }
 export interface SocketPool {
+  owners: Map<string, WeakRef<object>>
   idle: Set<Lease>
   generations: Map<string | undefined, symbol>
   sessions: Map<string, SessionTransport>
 }
-const newPool = (): SocketPool => ({ idle: new Set(), generations: new Map(), sessions: new Map() })
+const newPool = (): SocketPool => ({ owners: new Map(), idle: new Set(), generations: new Map(), sessions: new Map() })
 const defaultPool = newPool()
 
 // Session policy outlives a socket, but never crosses providers, credentials or
 // auxiliary purposes. Only ephemeral routing metadata, never chat content.
-function sessionTransport(pool: SocketPool, key: string, provider?: string, sessionId?: string) {
-  const state = pool.sessions.get(key) ?? { provider, http: false, initialized: false }
+function sessionTransport(pool: SocketPool, key: string, provider?: string, sessionId?: string, purpose?: string) {
+  const state: SessionTransport = pool.sessions.get(key) ?? { sessionId, provider, purpose, http: false, initialized: false }
   if (sessionId) {
     pool.sessions.delete(key)
     pool.sessions.set(key, state)
-    if (pool.sessions.size > 1024) pool.sessions.delete(pool.sessions.keys().next().value!)
+    if (pool.sessions.size > 1024) {
+      for (const [oldest, policy] of pool.sessions) {
+        if (policy.sessionId && pool.owners.has(policy.sessionId) && policy.purpose === undefined) continue
+        pool.sessions.delete(oldest)
+        for (const lease of pool.idle) if (lease.key === oldest) remove(lease, true)
+        break
+      }
+    }
   }
   return state
 }
@@ -111,7 +122,10 @@ export function mountSocketPool(root?: object) {
     handoffs.delete(root)
     clearTimeout(previous.timer)
     if (previous.pool.sessions && Date.now() < previous.deadline) {
-      for (const [key, state] of previous.pool.sessions) pool.sessions.set(key, { ...state, turn: undefined })
+      for (const [id, owner] of previous.pool.owners ?? []) pool.owners.set(id, owner)
+      for (const [key, state] of previous.pool.sessions) {
+        if (state.sessionId) pool.sessions.set(key, { ...state, turn: undefined })
+      }
     }
     for (const entry of [...previous.pool.idle]) {
       remove(entry)
@@ -120,6 +134,8 @@ export function mountSocketPool(root?: object) {
         continue
       }
       entry.pool = pool
+      entry.policy = pool.sessions.get(entry.key)
+      if (!entry.policy) { remove(entry, true); continue }
       entry.generation = generation(pool, entry.provider)
       release(entry, true, entry.idleUntil)
     }
@@ -132,7 +148,8 @@ export function mountSocketPool(root?: object) {
     for (const entry of pool.idle) {
       if (!root || !entry.conversation || !reusable(entry)) remove(entry, true)
     }
-    if (!root || (!pool.idle.size && !pool.sessions.size)) return
+    if (!root) { pool.sessions.clear(); pool.owners.clear(); return }
+    if (!pool.idle.size && !pool.sessions.size) return
     const owner = root
     handoffs.get(owner)?.expire()
     const expire = () => {
@@ -175,7 +192,8 @@ function idleNotice(data: unknown) {
 }
 function release(entry: Lease, keep: boolean, idleUntil?: number) {
   const { idle, generations } = entry.pool
-  if (!keep || entry.generation !== generations.get(entry.provider) || !reusable(entry) || entry.pool.sessions.get(entry.key)?.http) {
+  if (!keep || entry.generation !== generations.get(entry.provider) || !reusable(entry) ||
+      entry.policy !== entry.pool.sessions.get(entry.key) || entry.policy?.http) {
     remove(entry, true)
     return
   }
@@ -185,21 +203,22 @@ function release(entry: Lease, keep: boolean, idleUntil?: number) {
     remove(entry, true)
   }
   for (const type of ['error', 'close', 'message']) entry.socket.addEventListener(type, entry.retire)
-  const deadline = idleUntil ?? Date.now() + (entry.conversation ? CHAT_IDLE_TTL_MS : IDLE_SOCKET_TTL_MS)
-  entry.idleUntil = Math.min(deadline, entry.createdAt + MAX_SOCKET_AGE_MS)
-  entry.timer = setTimeout(() => remove(entry, true), Math.max(0, entry.idleUntil - Date.now()))
-  entry.timer.unref?.()
+  entry.idleUntil = entry.conversation ? Infinity : idleUntil ?? Date.now() + IDLE_SOCKET_TTL_MS
+  if (!entry.conversation) {
+    entry.timer = setTimeout(() => remove(entry, true), Math.max(0, entry.idleUntil - Date.now()))
+    entry.timer.unref?.()
+  }
   const peers = [...idle].filter((other) => other.key === entry.key)
   for (const extra of peers.slice(0, -IDLE_POOL_SIZE)) remove(extra, true)
-  for (const extra of [...idle].slice(0, -GLOBAL_IDLE_LIMIT)) remove(extra, true)
+  for (const extra of [...idle].filter(other => !other.conversation).slice(0, -GLOBAL_IDLE_LIMIT)) remove(extra, true)
 }
-async function acquire(settings: Settings, request: Request, fresh: boolean): Promise<{
+async function acquire(settings: Settings, request: Request, fresh: boolean, handshakeRequest: Request): Promise<{
   entry: Lease; body: CreateBody; replay?: CreateBody; path: RequestPath
 }> {
   checkAbort(request.signal)
   const { body, sessionId, provider, purpose } = request
   const pool = settings.socketPool ?? defaultPool
-  const affinity = sessionHeader(body)
+  const affinity = nonempty(body.prompt_cache_key)
   const key = poolKey(settings, sessionId, provider, purpose, affinity)
   if (!fresh) {
     const available: Lease[] = []
@@ -234,9 +253,9 @@ async function acquire(settings: Settings, request: Request, fresh: boolean): Pr
     }
   }
   const epoch = generation(pool, provider)
-  const createdAt = Date.now()
-  const { socket, maxMessageBytes } = await connect(settings, request)
-  const entry: Lease = { key, socket, maxMessageBytes, createdAt, provider, generation: epoch, continuation: null,
+  const policy = pool.sessions.get(key)
+  const { socket, maxMessageBytes } = await connect(settings, handshakeRequest)
+  const entry: Lease = { key, socket, maxMessageBytes, policy, provider, generation: epoch, continuation: null,
     pool, idleUntil: 0, conversation: !!provider && !!sessionId && !!affinity && !purpose }
   return { entry, body, path: fresh ? 'ws-retry' : request.compactionTail?.bound ? 'ws-restored' : 'ws-new' }
 }
@@ -398,18 +417,18 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
 // of a new chat, never user content, a restored window, or a compaction request.
 function warmPrefix(request: Request) {
   const { input } = request.body
-  if (request.purpose || !request.sessionId || !sessionHeader(request.body)) return 0
+  if (request.purpose || !request.sessionId || !nonempty(request.body.prompt_cache_key)) return 0
   const length = input.findIndex(item => item.role !== 'developer' && item.role !== 'system')
   return length > 0 && input.slice(length).every(item => item.role === 'user') ? length : 0
 }
 
-async function warmup(entry: Lease, settings: Settings, request: Attempt, length: number) {
+async function warmup(entry: Lease, settings: Settings, request: Attempt, length: number, prewarmTurn: TurnRoute) {
   const warm = { ...request.body, input: request.body.input.slice(0, length), generate: false }
   let id: string | undefined
   let output = false
-  const payload = wsPayload(warm, request.turn, request.thread, request.window)
+  const payload = wsPayload(warm, prewarmTurn, request.thread, request.window)
   for await (const event of exchange(entry, settings, payload, false, request.signal)) {
-    if (event.type === 'response.metadata') captureMetadata(request.turn, event.headers)
+    if (isResponseMetadata(event.type)) captureMetadata(request.turn, event.headers)
     const terminal = terminalType(event)
     if (terminal === 'completed') {
       const response = record(event.response)
@@ -424,8 +443,9 @@ async function warmup(entry: Lease, settings: Settings, request: Attempt, length
 }
 
 async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, auto: boolean) {
-  const socketRequest = auto && request.thread ? { ...request, requestId: request.thread } : request
-  const { entry, body, replay, path } = await acquire(settings, socketRequest, fresh)
+  const prewarmTurn = request.warmPrefix ? { id: randomUUID() } : undefined
+  const socketRequest = prewarmTurn ? { ...request, turn: prewarmTurn, body: { ...request.body, generate: false } } : request
+  const { entry, body, replay, path } = await acquire(settings, request, fresh, socketRequest)
   // Preserve the verified retained answer on *every* subsequent path, including HTTP.
   if (replay) request.body = replay
   const full = request.body
@@ -446,15 +466,17 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
   try {
     let frame = body
     const prefix = request.warmPrefix
-    if (prefix && path === 'ws-new') {
-      const id = await warmup(entry, settings, request, prefix)
+    if (prefix && prewarmTurn && path === 'ws-new') {
+      const id = await warmup(entry, settings, request, prefix, prewarmTurn)
       if (id) frame = { ...full, previous_response_id: id, input: full.input.slice(prefix) }
     }
     request.warmPrefix = 0
     request.onTransport?.('websocket', frame.previous_response_id ? 'ws-delta' : path)
-    const payload = auto ? wsPayload(frame, request.turn, request.thread, request.window) : frame
+    // Fixed WS also carries the host's turn; keep unscoped raw WS calls unchanged.
+    const routed = auto || !!request.turnKey
+    const payload = routed ? wsPayload(frame, request.turn, request.thread, request.window) : frame
     for await (const event of exchange(entry, settings, payload, fresh, request.signal)) {
-      if (auto && event.type === 'response.metadata') captureMetadata(request.turn, event.headers)
+      if (routed && isResponseMetadata(event.type)) captureMetadata(request.turn, event.headers)
       const terminal = terminalType(event)
       workStarted ||= hasResponseWork(event)
       if (!workStarted && terminal === 'failed') {
@@ -507,6 +529,14 @@ export async function* websocketEvents(settings: Settings, request: Request) {
   yield* runTransport(settings, 'websocket', request)
 }
 
+export function closeSession(pool: SocketPool, sessionId: string) {
+  pool.owners.delete(sessionId)
+  for (const [key, state] of pool.sessions) {
+    if (state.sessionId === sessionId) pool.sessions.delete(key)
+  }
+  for (const entry of pool.idle) if (entry.policy?.sessionId === sessionId) remove(entry, true)
+}
+
 export function closeIdleSockets(provider?: string, pool: SocketPool = defaultPool) {
   const { idle, generations } = pool
   // In-flight requests can finish, but cannot repopulate a disabled provider's pool.
@@ -522,6 +552,22 @@ export function closeIdleSockets(provider?: string, pool: SocketPool = defaultPo
 
 // Fallback always uses the full logical request, never a WS suffix.
 export async function* sseEvents(settings: Settings, request: Request) {
+  for (let retries = 0; ; retries++) {
+    try {
+      yield* sseAttempt(settings, request)
+      return
+    } catch (error) {
+      checkAbort(request.signal)
+      const limit = settings.requestMaxRetries ?? 4
+      const delay = requestRetryDelay(error, retries, limit)
+      if (delay === undefined) throw error
+      if (delay >= 10_000) request.onRecovery?.({ kind: 'retry', attempt: retries + 1, limit })
+      await waitForRetry(delay, request.signal)
+    }
+  }
+}
+
+async function* sseAttempt(settings: Settings, request: Request) {
   const { signal } = request
   checkAbort(signal)
   const body = { ...request.body }
@@ -536,6 +582,7 @@ export async function* sseEvents(settings: Settings, request: Request) {
   let timer: NodeJS.Timeout | undefined
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let timedOut = false
+  let receivedHeaders = false
   const cancel = () => {
     controller.abort()
     void reader?.cancel().catch(() => {})
@@ -553,14 +600,15 @@ export async function* sseEvents(settings: Settings, request: Request) {
     const response = await fetch(settings.sseUrl, {
       method: 'POST', redirect: 'error', headers, body: JSON.stringify({ ...body, stream: true }), signal: controller.signal,
     })
-    rememberRoute(request.turn, response.headers.get(turnStateHeader))
+    receivedHeaders = true
+    if (response.ok) rememberRoute(request.turn, response.headers.get(turnStateHeader))
     if (!response.ok) {
       const text = await response.text().catch(() => '')
       let envelope: Fields = {}
       try { envelope = record(JSON.parse(text)) } catch { /* HTTP status is sufficient */ }
       const detail = record(envelope.error)
       const error = new TransportError(nonempty(detail.message) ?? 'HTTP ' + response.status, {
-        code: nonempty(detail.code) ?? response.status,
+        phase: 'request', code: nonempty(detail.code) ?? response.status,
       })
       error.status = response.status
       error.headers = Object.fromEntries(response.headers)
@@ -606,10 +654,8 @@ export async function* sseEvents(settings: Settings, request: Request) {
     }
   } catch (error) {
     checkAbort(signal)
-    if (timedOut) throw new TransportError('SSE idle timeout', { code: 'STREAM_CLOSED' })
-    if (error instanceof TransportError) throw error
-    const reason = networkCode(error) ?? 'connection lost'
-    throw new TransportError(`SSE connection failed: ${reason}`, { code: 'STREAM_CLOSED' })
+    if (!timedOut && error instanceof TransportError) throw error
+    throw httpFailure(networkCode(error), receivedHeaders, timedOut)
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', cancel)
@@ -619,22 +665,27 @@ export async function* sseEvents(settings: Settings, request: Request) {
 
 interface Attempt extends Request { warmPrefix: number; turn: TurnRoute; thread?: string; window: number }
 
-/** Own a single recovery budget across connect, warmup, send and receive. Never
- * carry an incremental frame to a fresh socket or replay a charged stream. */
 export async function* runTransport(settings: Settings, transport: Transport, request: Request) {
+  try { yield* recoverStream(settings, transport, request) }
+  finally { request.onRecovery?.(null) }
+}
+
+// Stream and HTTP-request retries have separate budgets. A fresh socket never
+// receives the old incremental frame; once billable work starts we never replay.
+async function* recoverStream(settings: Settings, transport: Transport, request: Request) {
   const { provider, sessionId, purpose, signal } = request
   checkAbort(signal)
-  if (transport === 'sse') { yield* sseEvents(settings, request); return }
   const body = structuredClone(request.body)
   for (const key of ['type', 'stream', 'background', 'previous_response_id', 'generate']) delete body[key]
   const pool = settings.socketPool ?? defaultPool
-  const key = poolKey(settings, sessionId, provider, purpose, sessionHeader(body))
+  const key = poolKey(settings, sessionId, provider, purpose, nonempty(body.prompt_cache_key))
   const auto = transport === 'auto'
-  const session = sessionTransport(pool, key, provider, sessionId)
-  const budget = new RetryBudget(settings.streamMaxRetries ?? 5, auto && session.http)
+  const session = sessionTransport(pool, key, provider, sessionId, purpose)
+  const budget = new RetryBudget(settings.streamMaxRetries ?? 5, transport === 'sse' || (auto && session.http))
+  const waitForNetwork = settings.unboundedConnectionRetries !== false && !purpose && !!sessionId && !request.bounded
   const turn = routeFor(session, request.turnKey, body)
   const attempt: Attempt = {
-    ...request, body, turn, thread: sessionHeader(body), window: session.window ?? 0,
+    ...request, body, turn, thread: threadOf(request), window: session.window ?? 0,
     // A synthetic prefix must not start a reasoning deadline before the real user request.
     warmPrefix: auto && !session.initialized && !budget.http && !settings.persistent && settings.prewarm !== false ? warmPrefix(request) : 0,
   }
@@ -649,7 +700,10 @@ export async function* runTransport(settings: Settings, transport: Transport, re
     try {
       for await (const event of events) {
         const terminal = terminalType(event)
-        work ||= hasResponseWork(event)
+        if (!work) {
+          work = hasResponseWork(event)
+          if (work || terminal) attempt.onRecovery?.(null)
+        }
         if (auto && !work && terminal === 'failed') {
           const error = transientEvent(event)
           if (error) throw error
@@ -662,12 +716,12 @@ export async function* runTransport(settings: Settings, transport: Transport, re
     } catch (error) {
       checkAbort(signal)
       if (!(error instanceof TransportError) || work || error.workStarted || ended) throw error
-      if (!auto) {
+      if (transport === 'websocket') {
         // Explicit WS preserves the original opt-in contract: only a refused
         // continuation gets one full reconstruction; DSH owns other retries.
         if (fresh || error.code !== 'WS_RESET') throw error
       } else {
-        const delay = budget.decide(error, attempt.warmPrefix > 0)
+        const delay = budget.decide(error, attempt.warmPrefix > 0, waitForNetwork, attempt.onRecovery)
         if (!http && budget.http) {
           session.http = true
           for (const lease of pool.idle) if (lease.key === key) remove(lease, true)

@@ -21,7 +21,17 @@ export function isFastMode(value: unknown): value is FastMode {
   return FAST_MODES.some(mode => mode === value)
 }
 
+export const CACHE_TTLS = ['default', '30m', '12h'] as const
+export type CacheTtl = typeof CACHE_TTLS[number]
+export function isCacheTtl(value: unknown): value is CacheTtl {
+  return CACHE_TTLS.some(ttl => ttl === value)
+}
+
+export type RecoveryNotice = { kind: 'network' | 'fallback' } | { kind: 'retry'; attempt: number; limit: number }
+export type RecoveryListener = (notice: RecoveryNotice | null) => void
+
 export interface Preferences {
+  cacheTtl?: CacheTtl
   enabled: boolean
   transport: Transport
   fast: FastMode
@@ -35,6 +45,8 @@ export interface ProviderState extends Preferences {
   /** Explicit per-model choices. The routing-derived default never goes on disk. */
   videoModels?: Record<string, boolean>
   officialVideo?: true
+  /** Derived from the active channel, never persisted as a preference. */
+  cacheDisabled?: true
 }
 
 export type PreferencePatch = Partial<Preferences> | { model: string; allowPersistent: boolean } | { model: string; allowVideo: boolean }
@@ -72,7 +84,9 @@ export function allowsPersistent(row: ProviderState | undefined, model: string) 
 export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
     typeof value.enabled === 'boolean' &&
+    (value.cacheTtl === undefined || isCacheTtl(value.cacheTtl)) &&
     (value.officialVideo === undefined || value.officialVideo === true) &&
+    (value.cacheDisabled === undefined || value.cacheDisabled === true) &&
     (value.videoModels === undefined || (isRecord(value.videoModels) &&
       Object.entries(value.videoModels).every(([key, flag]) => validId(key) && typeof flag === 'boolean'))) &&
     (value.persistentModels === undefined || (Array.isArray(value.persistentModels) && value.persistentModels.every(validId))) &&

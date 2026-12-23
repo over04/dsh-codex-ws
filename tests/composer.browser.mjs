@@ -548,6 +548,7 @@ try {
       await click(modelOption(1))
       assert.deepEqual(await panel.locator('.choices .label,.choices button').allTextContents(), [
         '传输方式', 'WS 优先', 'WebSocket', 'SSE', '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
+        '提示缓存时长', '默认', '30 分钟', '12 小时',
       ])
       await click(advanced)
       await panel.waitFor({ state: 'hidden' })
@@ -556,6 +557,11 @@ try {
       await selected('WS 优先')
       assert.equal(await panel.getByRole('button', { name: '禁用', exact: true, pressed: true }).count(), 2)
       await change('启用')
+      // The mobile viewport reopens the same provider edited by the desktop run.
+      if (mode === 'mobile') { await selected('12 小时'); await change('默认') }
+      else await selected('默认')
+      await change('30 分钟')
+      await change('12 小时')
       await save(panel, 'mode-on')
       assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
       const editProvider = provider => click(settings.getByRole('button', { name: new RegExp('编辑 ' + provider) }))
@@ -588,6 +594,7 @@ try {
       await selected('SSE')
       await selected('Fast')
       await selected('启用')
+      await selected('12 小时')
       await setMode(false)
       await closeSettings()
       await badge.waitFor({ state: 'hidden' })
@@ -621,16 +628,21 @@ try {
           await click(button('发送消息'))
           await replies.nth(count).waitFor()
           await status(transport)
-          assert.ok(requests.slice(before).some(req => req.method === transport && req.body.service_tier === 'ultrafast'))
+          const main = requests.slice(before).find(req => req.method === transport && req.body.input.some(item =>
+            item.role === 'user' && item.content?.some?.(part => part.text === message)))
+          assert.ok(main, 'expected the conversation request, not its asynchronous title')
+          assert.equal(main.body.service_tier, 'ultrafast')
+          assert.equal(main.body.prompt_cache_options?.ttl, '12h')
+          return main.body
         }
-        await send('SSE', 'First local test')
-        assert.equal(requests.at(-1).body.reasoning?.experimental, undefined)
+        const first = await send('SSE', 'First local test')
+        assert.equal(first.reasoning?.experimental, undefined)
         assert.ok(handshakes > 0)
         allowWS = true
         await choose(true)
-        await send('SSE', 'Second local test') // Fallback persists even when WS is available again.
-        assert.deepEqual(requests.at(-1).body.reasoning, { experimental: { persistent: { deadline: '24h' } } })
-        assert.equal(requests.at(-1).body.tools.at(-1).type, 'clock')
+        const second = await send('SSE', 'Second local test') // Fallback persists even when WS is available again.
+        assert.deepEqual(second.reasoning, { experimental: { persistent: { deadline: '24h' } } })
+        assert.equal(second.tools.at(-1).type, 'clock')
         await choose(false)
         await openSettings()
         await change('WebSocket')
