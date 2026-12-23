@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-ws",
-  "version": "0.0.1",
+  "version": "0.0.1-dev.19",
   "description": "在 DSH 模型设置中为各个 OpenAI Responses 提供商配置传输方式、加速档位和 Codex 远程压缩。",
   "type": "module",
   "main": "./lib/index.js",
