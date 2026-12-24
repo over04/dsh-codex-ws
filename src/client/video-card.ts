@@ -9,6 +9,12 @@ export function timeLabel(value: number) {
 }
 
 export const videoStyles = `
+/* Claude reserves space for tall image previews on both wrappers. Keep that
+   space for mixed image rails, but let rows of file cards size to their content. */
+body[data-dsh-claude-style] [data-composer-card] .cw-video-files ~ div:has(> div > [role="group"]) {
+  min-height:0 !important; padding-block:10px 2px !important;
+}
+body[data-dsh-claude-style] [data-composer-card] .cw-video-files ~ div > div > [role="group"] { min-height:0 !important }
 /* Only replace the glyph and details of a ready card. DSH owns rail order, retry, progress and remove. */
 :is(div,span):has(> .cw-video) > :is(:first-child,:nth-child(2)):not(.cw-video) { display:none }
 .cw-video { display:flex; gap:10px; align-items:center; padding:0; min-width:0; flex:1; background:none; border:0;

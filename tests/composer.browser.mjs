@@ -17,7 +17,8 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const spec = process.env.DSH_PLUGIN_SPEC ?? root
 const powerOnly = process.argv[3] === '--power'
 const videoOnly = process.argv[2] === '--video'
-const video = videoOnly && execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=160x90:r=5:d=4',
+const videoLayout = powerOnly && process.argv.includes('--video')
+const video = (videoOnly || videoLayout) && execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=160x90:r=5:d=4',
   '-codec:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1'])
 const uploads = []
 if (videoOnly) {
@@ -25,7 +26,7 @@ if (videoOnly) {
   await mkdir(workspace, { recursive: true })
   await writeFile(join(workspace, 'clip.mp4'), video)
 }
-const skin = powerOnly ? process.argv[4] : undefined
+const skin = powerOnly && !process.argv[4]?.startsWith('--') ? process.argv[4] : undefined
 const mainMenu = !!skin && process.argv[5] === '--menu'
 const env = { ...process.env, DEMO_PROVIDER_KEY: 'offline-test-only' }
 for (const plugin of [spec, skin].filter(Boolean)) {
@@ -46,7 +47,8 @@ const reply = (method, body) => {
   return JSON.stringify({ type: 'response.completed', response: { id: 'res_' + requests.length, status: 'completed', output } })
 }
 const relay = createServer(async (req, res) => {
-  if (videoOnly && req.method === 'POST' && req.url === '/v1/files') {
+  // This gateway exposes /v1/responses but only the unversioned Files mount.
+  if (video && req.method === 'POST' && req.url === '/files') {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     uploads.push(Buffer.concat(chunks))
@@ -125,7 +127,7 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  const viewports = skin ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
+  const viewports = skin && !videoLayout ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
   for (const mode of viewports) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
@@ -413,7 +415,7 @@ try {
           assert.equal(await badge.count(), 0)
           const checkOrdinary = await watchTheme()
           await range.press('End')
-          await picker.getByText('最高', { exact: true }).waitFor()
+          await picker.getByText('Max', { exact: true }).waitFor()
           await ready()
           const track = await range.boundingBox()
           await drag(track.x + track.width - 13, .5, false)
@@ -425,7 +427,8 @@ try {
           await picker.waitFor({ state: 'hidden' })
         }
         await page.evaluate(async () => {
-          for (const patch of [{ enabled: true }, { model: 'custom-model', allowPersistent: true }]) {
+          for (const patch of [{ enabled: true }, { model: 'custom-model', allowPersistent: true },
+            { model: 'custom-model', allowVideo: true }]) {
             const response = await fetch('codex-ws/state', { method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ provider: 'demo-relay', ...patch }) })
             if (!response.ok) throw Error('Could not prepare the power-picker fixture')
@@ -433,6 +436,20 @@ try {
           window.dispatchEvent(new Event('focus'))
         })
         await badge.waitFor()
+        if (videoLayout) {
+          await card.locator('input[type=file]').first().setInputFiles({ name: 'clip.mp4', mimeType: 'video/mp4', buffer: video })
+          await card.locator('.cw-video').waitFor()
+          await input.fill('1. 检查视频与正文的间距。\n2. 试一下推理设置。')
+          await save(card, 'video-draft')
+          const frame = await card.locator('.cw-video').evaluate(button => {
+            const box = button.parentElement.getBoundingClientRect()
+            const card = button.closest('[data-composer-card]')
+            const editor = card.querySelector('[data-composer-input]').getBoundingClientRect()
+            return { top: box.top - card.getBoundingClientRect().top, gap: editor.top - box.bottom }
+          })
+          console.log(mode, 'video draft spacing', frame)
+          assert.ok(frame.top <= 20 && frame.gap >= 0 && frame.gap <= 18, JSON.stringify(frame))
+        }
         if (mainMenu) {
           const menu = page.locator('.dsh-claude-model-popover[data-dsh-claude-model-owner="composer"][data-open=true]:not(.dsh-claude-model-popover-sub)')
           await click(card.locator('.dsh-claude-model-btn'))
@@ -441,7 +458,7 @@ try {
           await ready()
           const checkMenu = await watchTheme()
           const box = await range.boundingBox()
-          for (const [fraction, label] of [[1, '最高'], [.25, '中'], [.75, '极高']]) {
+          for (const [fraction, label] of [[1, 'Max'], [.25, '中'], [.75, '极高']]) {
             const position = { x: 13 + (box.width - 26) * fraction, y: box.height / 2 }
             if (mode === 'mobile') await range.tap({ position })
             else await range.click({ position })
@@ -473,7 +490,21 @@ try {
         await picker.getByText('极高', { exact: true }).waitFor()
         await ready()
         await save(surface, 'effort')
-        await click(infinity)
+        if (mode === 'desktop') {
+          const orb = await infinity.boundingBox()
+          const y = rect.y + rect.height / 2
+          await page.mouse.move(rect.x + stop(.75).x, y)
+          await page.mouse.down()
+          await page.mouse.move(orb.x + orb.width / 2, y, { steps: 8 })
+          await picker.locator('.cw-charge').waitFor()
+          assert.equal(await infinity.getAttribute('aria-checked'), 'false')
+          await save(surface, 'hold')
+          await picker.getByRole('switch', { checked: true, disabled: false }).waitFor()
+          await page.mouse.up()
+        } else {
+          assert.ok(rect.height >= 44 && rect.x >= 0 && rect.x + rect.width <= page.viewportSize().width)
+          await click(infinity)
+        }
         await picker.getByText('Persistent', { exact: true }).waitFor()
         await ready()
         assert.ok(await picker.locator('.cw-star').count() >= 20)
@@ -517,9 +548,16 @@ try {
           await inline.waitFor()
           const checkMenu = await watchTheme()
           await inline.getByRole('slider').press('End')
-          await inline.getByText('最高', { exact: true }).waitFor()
+          await inline.getByText('Max', { exact: true }).waitFor()
           await inline.getByRole('slider', { disabled: false }).waitFor()
           await checkMenu()
+        }
+        if (videoLayout && mode === 'desktop') {
+          await click(input)
+          await input.press('Enter')
+          const history = page.locator('[data-message-attachments] .cw-video').last()
+          await history.waitFor()
+          await save(history.locator('xpath=ancestor::*[@data-chat-node-key][1]'), 'video-history')
         }
         assert.deepEqual(errors, [])
         console.log(mode, skin ? 'Claude' : 'DSH', 'ordinary model, Persistent slide back, restore and navigation passed')

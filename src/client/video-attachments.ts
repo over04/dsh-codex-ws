@@ -24,7 +24,9 @@ export interface RailEntry {
 interface CardTarget { host: HTMLElement; name: string; source: File | string; size: string; id: string }
 
 function sizeOf(element: Element) {
-  return (element.children[1]?.lastElementChild?.textContent ?? '').replace(/^(?:MP4|WEBM)\s*/i, '')
+  const meta = element.children[1]?.lastElementChild?.textContent ?? ''
+  const ext = element.getAttribute('title')?.split('.').at(-1)?.toUpperCase()
+  return ext && meta.toUpperCase().startsWith(ext) ? meta.slice(ext.length).trimStart() : meta
 }
 
 function same(a: CardTarget[], b: CardTarget[]) {
@@ -116,8 +118,10 @@ export function registerVideoAttachments(ctx: WebContext, React: typeof import('
       }
       setCards(prev => same(prev, next) ? prev : next)
     }, [attachments, uploads, enabled])
+    const compact = attachments.every(a => a.kind === 'file') &&
+      attachments.some(a => (enabled || drafts.has(a.file)) && videoType(a.file.name))
     return h(React.Fragment, null,
-      h('span', { hidden: true, ref: anchor }), h('style', null, videoStyles),
+      h('span', { hidden: true, ref: anchor, className: compact ? 'cw-video-files' : undefined }), h('style', null, videoStyles),
       h(original, { ...props, onAddFiles: intake }), display(cards),
       enabled && sessionId && videoPaths(references).map(path => {
         if (attachments.some(a => a.file.name === path.split(/[\\/]/).at(-1))) return null

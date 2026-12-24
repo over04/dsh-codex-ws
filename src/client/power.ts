@@ -2,7 +2,7 @@ import type { ChangeEvent, KeyboardEvent, PointerEvent } from 'react'
 import { isRecord, record, validId } from '../shared/contracts.ts'
 import { selectPersistent, type MenuProps } from './adapter.ts'
 import { powerStyle } from './power-style.ts'
-import { bindSlider, position } from './slider.ts'
+import { bindSlider, position, type Pull } from './slider.ts'
 import { bindThemeMenu } from './theme-bridge.ts'
 
 export type Choice = { provider: string; model: string; sessionId: string }
@@ -15,7 +15,8 @@ export interface PowerProps extends Pick<MenuProps, 'locked' | 'selectEffort'> {
   openModels?: () => void
 }
 
-const zhLevels: Record<string, string> = { off: '关闭', none: '无', minimal: '极低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最高' }
+const zhLevels: Record<string, string> = { off: '关闭', none: '无', minimal: '极低', low: '轻度', medium: '中', high: '高', xhigh: '极高', max: 'Max' }
+const infinity = 'M12 12c-2.2-2.7-3.5-4.4-5.9-4.4a4.4 4.4 0 1 0 0 8.8c4.2 0 7.6-8.8 11.8-8.8a4.4 4.4 0 1 1 0 8.8c-2.4 0-3.7-1.7-5.9-4.4Z'
 
 // The slider reflects the provider’s catalog order. The reset action, not a fabricated
 // extra stop, represents an unspecified provider default.
@@ -98,6 +99,18 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     const [native, setNative] = useState<HTMLButtonElement>()
     const [pending, setPending] = useState(false)
     const [preview, setPreview] = useState<number>()
+    const [pull, setPull] = useState<Pull>()
+    const [engaging, setEngaging] = useState(false)
+    const [notice, setNotice] = useState(false)
+    const previous = useRef(active)
+    useLayoutEffect(() => {
+      const entered = active && previous.current === false
+      previous.current = active
+      setNotice(!!entered)
+      if (!entered) return
+      const timer = window.setTimeout(() => setNotice(false), 2400)
+      return () => window.clearTimeout(timer)
+    }, [active])
     const [error, setError] = useState('')
     useLayoutEffect(() => {
       if (!root.current || openModels) return
@@ -118,8 +131,11 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     }, [blocked])
     const shown = preview ?? index
     const count = levels.length
-    const infinite = active && preview === undefined
-    const label = infinite ? 'Persistent' : levels[shown]?.label ?? (zh ? '默认' : 'Default')
+    const infinite = (active || engaging) && preview === undefined
+    const holding = pull === 'hold'
+    const label = infinite || holding ? 'Persistent' : levels[shown]?.label ?? (zh ? '默认' : 'Default')
+    const hint = holding ? (zh ? '继续按住即可启用' : 'Keep holding to enable')
+      : infinite && notice ? (zh ? '使用额度消耗更快' : 'Uses your quota faster') : undefined
     const reset = zh ? '恢复默认推理等级' : 'Reset to default effort'
     const mode = active ? (zh ? '退出持续推理' : 'Turn off Persistent') : (zh ? '开启持续推理' : 'Turn on Persistent')
     const effort = zh ? '推理等级' : 'Reasoning effort'
@@ -139,7 +155,7 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
         const message = zh ? '无法切换，请检查模型设置。' : 'Could not switch. Check model settings.'
         if (reportFailure) reportFailure(message)
         else setError(message)
-      } finally { setPending(false); setPreview(undefined) }
+      } finally { setPending(false); setPreview(undefined); setEngaging(false) }
     }
     const setPersistent = (enabled: boolean) => selectPersistent(choice.sessionId, choice.provider, choice.model, enabled)
     const choose = async (id?: string) => {
@@ -154,7 +170,14 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
       if (levels[index]?.id !== id) await choose(id)
       if (active) await setPersistent(false)
     })
-    const commit = (next: number) => {
+    const commit = (next: number | 'persistent') => {
+      if (next === 'persistent') {
+        if (allowPersistent && !active && !blocked) {
+          setEngaging(true)
+          void change(() => setPersistent(true))
+        }
+        return
+      }
       if (blocked || (!active && index === next) || !levels[next]) { setPreview(undefined); return }
       setPreview(next)
       void selectLevel(levels[next].id)
@@ -167,8 +190,9 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     useLayoutEffect(() => { settle.current = commit })
     useLayoutEffect(() => {
       if (!row.current || disabled) return
-      return bindSlider(row.current, { count, index, active: !!active, preview: setPreview, commit: next => settle.current(next) })
-    }, [disabled, count, index, active])
+      return bindSlider(row.current, { count, index, active: !!active, preview: setPreview,
+        pull: allowPersistent ? setPull : undefined, commit: next => settle.current(next) })
+    }, [disabled, count, index, active, allowPersistent])
     const open = openModels ?? (native ? () => native.click() : undefined)
     const title = zh ? `切换模型：${name}` : `Change model: ${name}`
     const fixed = !allowPersistent && (!count || (count === 1 && levels[0].id === standard))
@@ -179,7 +203,7 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
       levels.map(({ id }, i) => h('span', { key: id, className: 'cw-point', 'data-lit': i < shown || undefined,
         style: { left: position(i, count) } })),
       count > 0 && h('span', { className: 'cw-knob' }),
-      allowPersistent && h('span', { className: 'cw-sky', 'aria-hidden': true }, infinite && stars.map((style, key) =>
+      allowPersistent && h('span', { className: 'cw-sky', 'aria-hidden': true }, (infinite || pull) && stars.map((style, key) =>
         h('span', { key, className: 'cw-star', style }))),
       h('input', { type: 'range', min: 0, max: infinite ? count : Math.max(count - 1, 0), step: 1,
         disabled: disabled && !savingInPopup, 'aria-disabled': savingInPopup || undefined,
@@ -195,14 +219,15 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
       }))
 
     return h('div', { className: 'cw-power', ref: root, tabIndex: native ? -1 : undefined, role: 'group', 'aria-label': effort, 'aria-busy': pending,
-      'data-infinite': infinite || undefined,
+      'data-infinite': infinite || undefined, 'data-pull': pull,
       'data-surface': openModels ? 'effort' : native ? 'native' : 'inline', 'data-efforts': hasReasoning ? '' : undefined,
     },
     h('style', null, powerStyle),
-    h('div', { className: 'cw-title', 'aria-live': 'polite', title: label }, label),
+    h('div', { className: 'cw-title', 'aria-live': 'polite', title: label }, h('span', { key: label }, label)),
     h(open ? 'button' : 'div', { className: 'cw-model', title: name,
       ...(open ? { type: 'button', role: 'menuitem', 'aria-label': title, disabled: locked || pending, onClick: open } : {}),
-    }, h('span', null, shortName(name)), open && icon('M9 5l7 7-7 7', 10, 2.5)),
+    }, h('span', { key: hint ?? name, className: hint ? 'cw-hint' : undefined }, hint ?? shortName(name)),
+    open && !hint && icon('M9 5l7 7-7 7', 10, 2.5)),
     fixed || (locked && !busy)
       ? h('span', { className: 'cw-lock', role: 'img', title: lock, 'aria-label': lock },
         icon('M6 10h12a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3', 16))
@@ -212,7 +237,9 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     (count > 0 || allowPersistent) && h('div', { className: 'cw-row', ref: row }, slider,
       allowPersistent && h('button', { className: 'cw-infinity', type: 'button', role: 'switch', 'aria-label': 'Persistent', title: mode,
         'aria-checked': active === true, disabled: blocked, onClick: () => change(() => setPersistent(!active)),
-      }, icon('M12 12c-2.2-2.7-3.5-4.4-5.9-4.4a4.4 4.4 0 1 0 0 8.8c4.2 0 7.6-8.8 11.8-8.8a4.4 4.4 0 1 1 0 8.8c-2.4 0-3.7-1.7-5.9-4.4Z', 17, 1.6))),
+      }, h('svg', { viewBox: '0 0 24 24', width: 17, height: 17, fill: 'none', stroke: 'currentColor',
+        strokeWidth: 1.6, strokeLinecap: 'round', 'aria-hidden': true },
+        h('path', { d: infinity }), holding && h('path', { d: infinity, className: 'cw-charge', pathLength: 1 })))),
     error && h('div', { className: 'cw-error', role: 'alert' }, error))
   }
 }

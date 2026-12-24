@@ -59,9 +59,16 @@ export function allowsVideo(row: ProviderState | undefined, model: string): bool
 
 export const VIDEO_MAX_BYTES = 512 * 1024 ** 2
 
+// Codex TUI sidebar_file.rs recognises these containers; MIME subtypes are not filenames.
+const videoTypes = new Map([
+  ['mp4', 'video/mp4'], ['mov', 'video/quicktime'], ['webm', 'video/webm'],
+  ['mkv', 'video/x-matroska'], ['m4v', 'video/x-m4v'], ['avi', 'video/x-msvideo'],
+])
+export const videoFormats = [...videoTypes.keys()].map(ext => ext.toUpperCase()).join('、')
+
 export function videoType(name: string) {
-  if (/\.mp4$/i.test(name)) return 'video/mp4'
-  if (/\.webm$/i.test(name)) return 'video/webm'
+  const dot = name.lastIndexOf('.')
+  return dot < 0 ? undefined : videoTypes.get(name.slice(dot + 1).toLowerCase())
 }
 
 export interface VideoRead { message: string; index: number; name: string; start: number; end: number }

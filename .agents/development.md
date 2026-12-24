@@ -10,14 +10,15 @@
 - [Web 适配](../src/client/adapter.ts)在 `settings.models.provider-card` 插槽内取得当前行。两个版本没有独立的高级设置插槽，[界面](../src/client/index.ts)用宿主 React Portal 挂载到该行的原生折叠区（新版 FoldSection，旧版 details），跟随编辑器挂载、折叠和草稿协议；卸载断开行内观察器。
 - [状态路由](../src/host/state.ts)按提供商 ID 保存 `enabled`、协议、加速、缓存时长与远程压缩偏好。旧记录缺失 `enabled` 时按关闭处理，改变选项不会隐式开启。关闭或切换协议时按渠道清理连接和传输状态，已提交请求沿用发起时的配置。
 - [推理面板](../src/client/power.ts)通过 `conversation.input.model.options` 为所有当前模型展示，普通档位直接使用会话模型目录的 `select`，不依赖 Codex 渠道。[滑块](../src/client/slider.ts)连续更新位置，跨档时更新预览，松手或滚轮停下后提交一次。[主题适配](../src/client/theme-bridge.ts)只在当前输入框有独立推理入口时挂载，不修改主题文件。
-- Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[模型开关](../src/client/persistent.ts)决定面板是否显示 ∞。点击 ∞ 不覆盖普通档位；从 ∞ 拖回时先选档，再退出持续推理。
+- Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[模型开关](../src/client/persistent.ts)决定面板是否显示 ∞。状态键只含会话、渠道和模型，视频和持续推理标志只用于订阅。点按 ∞ 或越过最高档按住启用，不覆盖普通档位；从 ∞ 拖回时先选档，再退出持续推理。
 - 持续推理使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，确保 WS 增量、断线全量和 SSE 的顺序一致，不作为本地工具执行。
 - 会话在 `conversation.input.right` 读取 `modelDirectories` 的当前选择。只在该提供商开启 Codex 模式时显示标记，远程压缩进度订阅还要求启用远程压缩。WS 优先模式通过[状态流](../src/host/status.ts)显示实际传输方式，忽略标题等辅助请求。
 
 ## 视频输入
 
 - 模型的 `videoModels` 选择只写插件状态，不把 `video` 写入 DSH 的文本、图片枚举。`officialVideo` 根据实际接口动态派生。会话 `sendSession` 在提交前检查视频，返回原生失败结果，不消费草稿。桌面端将选中的视频转为浏览器 File，避免走通用文件的路径引用分支。
-- [视频上传](../src/features/video.ts)读取宿主验证过的 `readFileStream`，先发 `/files`，再将 `input_video_reference` 与 `video_read` 送入 Responses。缓存仅在内存中保留上游文件 ID 和到期时间，按渠道、凭据、会话和内容隔离。辅助请求、工具结果、普通路径引用不触发视频上传。
+- [视频类型](../src/shared/contracts.ts)按 Codex CLI `codex-rs/tui/src/sidebar_file.rs` 的视频扩展名识别文件。该表供侧栏打开文件使用；CLI 的 `InputModality` 只列文本、图片与音频。视频分析沿用 Responses 的托管读取协议。
+- [视频上传](../src/features/video.ts)读取宿主验证过的 `readFileStream`，先发与 Responses 同级的 `/files`，仅在 404/405 时增删最后的 `v1` 段并重开附件流。按渠道及凭据记忆成功的路由，按会话和内容隔离上游文件 ID 与到期时间。辅助请求、工具结果、普通路径引用不触发视频上传。
 - [视频回放](../src/host/video-playback.ts)只接受已提交的会话消息与视频序号，使用原生附件服务的路径，在认证路由上提供 Range。客户端复用输入栏与消息来源插槽，片段列表从会话回放状态读取，不持久化帧或音频。
 
 ## WS 优先状态机
@@ -58,6 +59,7 @@
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
 - 视频专项：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --video`，换成 `0.2.2-rc.5` 复测旧版。需要 WebKit 和本机 FFmpeg（仅生成测试视频）。使用独立工作目录、两种视口与本机模拟 Files、SSE 和 WS，不访问付费模型。
 - 只验证推理面板：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs 输出目录 --power`。最后可再传本机 `dsh-claude-style` 的包目录，在临时配置中逐帧检查独立弹窗和模型菜单选档时的按钮位置与焦点。在主题包目录后加 `--mobile` 可单独检查手机视口。
+- 视频与推理联动：在 `--power` 的主题包目录后加 `--video`，检查视频和 Persistent 同时打开时的桌面、手机选档和附件间距。模拟网关在 `/v1/responses` 接受对话、在 `/files` 接受上传。
 - 只复现 Claude 模型主菜单的跳动：在上述主题包目录后加 `--menu`（手机用 `--menu --mobile`）。使用本机回环目录展示 DeepSeek 的倍率徽标和多行说明，直接操作模型列表底部的滑块。主题在选档时会拆装底部行，并在倍率提示挂载前测量菜单。除逐帧检查外，测试在列表重建和徽标挂载时也比对模型行、菜单和滑轨的位置。
 - `tests/probe.mjs` 和[续接实测](../tests/continuation-live.mjs)会发送真实请求并可能计费，默认测试不执行。仅在配置专用 `CODEX_WS_TEST_BASE_URL`、`CODEX_WS_TEST_API_KEY` 后运行 `node tests/continuation-live.mjs gpt-6.3-astra --compact`。正常 V2 路径发 5 次合成请求：首次、预热后对话、手动压缩、新窗口首轮、再次续接。打印每段路径和计数，首次以外读数为零或缺失均报错。
 - 将 `--compact` 换成 `--reinstall`（同宿主交接）或 `--reconnect`（先断开连接）单独验证，正常情况下压缩阶段应分别是 `ws-delta` 和 `ws-restored`。探针只操作测试进程的连接，不重装用户实际插件。

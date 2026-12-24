@@ -47,7 +47,8 @@ li:has(option[value="openai-responses"]:not(:checked)) :is(.dsh-codex-model,[dat
 [aria-checked=true] > .dsh-codex-toggle { justify-content:flex-end; background:var(--dsw-alias-brand-primary, var(--dsw-alias-button-primary-fill)) }
 `
 
-export const modeQuery = (choice: Choice) => new URLSearchParams({ ...choice, persistent: '1' }).toString()
+// Subscription flags (video, persistent) are not part of a session’s model identity.
+export const modeKey = ({ sessionId, provider, model }: Choice) => new URLSearchParams({ sessionId, provider, model }).toString()
 
 export function createPersistentControls(React: typeof import('react'), chinese: () => boolean, portal: Portal) {
   const { createElement: h, useState, useSyncExternalStore } = React
@@ -91,7 +92,7 @@ export function createPersistentControls(React: typeof import('react'), chinese:
   }
 
   function Option(props: Omit<PowerProps, 'active'>) {
-    const active = useMode(modeQuery(props.choice))
+    const active = useMode(modeKey(props.choice))
     return h(Power, { ...props, active: props.allowPersistent ? active : false })
   }
 

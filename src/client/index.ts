@@ -1,5 +1,5 @@
 import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
-import { createPersistentControls, modelSeats, modeQuery, persistentStyles, type ModelSeat } from './persistent.ts'
+import { createPersistentControls, modelSeats, modeKey, persistentStyles, type ModelSeat } from './persistent.ts'
 import { registerProgress } from './progress.ts'
 import { allowsPersistent, allowsVideo, CACHE_TTLS, FAST_MODES, TRANSPORTS, isVideoRead, record, validId,
   type ActiveTransport, type PreferencePatch, type VideoRead } from '../shared/contracts.ts'
@@ -160,12 +160,13 @@ window.__ModuleLoader__?.load({
         error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 
-    function LiveStatus({ query, fixed, modes }: { query: string; fixed?: ActiveTransport; modes: boolean }) {
+    function LiveStatus({ query, fixed, modes, video }: { query: string; fixed?: ActiveTransport; modes: boolean; video: boolean }) {
       const [active, setActive] = useState<ActiveTransport>(fixed ?? 'websocket')
       const [read, setRead] = useState<VideoRead | null>(null)
       const persistent = controls.useMode(query)
       useEffect(() => {
-        const stream = new EventSource(STATE_ROUTE + '?' + query)
+        const stream = new EventSource(STATE_ROUTE + '?' + query + (modes ? '&persistent=1' : '') + (video ? '&video=1' : ''))
+        setRead(null)
         stream.addEventListener('video', event => {
           try {
             const value: unknown = JSON.parse(event.data)
@@ -181,7 +182,7 @@ window.__ModuleLoader__?.load({
           if (stream.readyState === EventSource.CLOSED) void store.refresh()
         }
         return () => { stream.close(); controls.update(query) }
-      }, [query, modes, fixed])
+      }, [query, modes, video, fixed])
       return h(React.Fragment, null, h(Badge, { active: fixed ?? active, auto: !fixed, persistent }),
         read && h('span', { role: 'status', className: 'cw-video-reads', title: read.name },
           (chinese() ? '正在查看视频 ' : 'Reading video ') + timeLabel(read.start) + ' – ' + timeLabel(read.end)),
@@ -221,11 +222,11 @@ window.__ModuleLoader__?.load({
       if (!choice) return null
       const fixed = row?.transport !== 'auto' ? row?.transport : undefined
       const video = allowsVideo(row, choice.model)
-      const query = (allowPersistent ? modeQuery(choice) : new URLSearchParams(choice).toString()) + (video ? '&video=1' : '')
+      const query = modeKey(choice)
       // The theme has a separate effort popup even for providers with no Codex route.
       return h(React.Fragment, null,
         row && (fixed && !allowPersistent && !video ? h(Badge, { active: fixed })
-          : h(LiveStatus, { key: query, query, modes: allowPersistent, fixed })),
+          : h(LiveStatus, { key: query, query, modes: allowPersistent, video, fixed })),
         h('style', null, videoBadgeStyle(providers)),
         h(controls.ThemeBridge, { key: 'panel:' + query, choice, snapshot, allowPersistent, selectEffort: props.selectEffort, locked: false }))
     }
