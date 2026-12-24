@@ -96,7 +96,24 @@ test('video upload is streamed to the chosen channel, bounded, abortable and sco
   assert.equal(count, 4)
 })
 
-test('video formats keep their extension and MIME; a relay 404 switches only the /v1 suffix and reopens the stream', async t => {
+test('Files preserves the provider prefix and never retries a 404 or 405 at another path', async t => {
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const upload = createVideoStore(async function* () { yield Buffer.from('abcd') })
+  for (const [prefix, status] of [['/tenant/v1', 404], ['/tenant', 405]]) {
+    const paths = []
+    globalThis.fetch = async (url, init) => {
+      paths.push(url.pathname)
+      await init.body.cancel()
+      return new Response(null, { status })
+    }
+    const cfg = { ...settings, sseUrl: `https://relay.invalid${prefix}/responses` }
+    await assert.rejects(upload(ref, cfg, provider, 's1'), new RegExp(`HTTP ${status}`))
+    assert.deepEqual(paths, [`${prefix}/files`])
+  }
+})
+
+test('video formats keep their extension and MIME at the configured Files endpoint', async t => {
   const original = globalThis.fetch
   t.after(() => { globalThis.fetch = original })
   const cfg = { ...settings, sseUrl: 'https://relay.invalid/tenant/responses' }
@@ -110,8 +127,6 @@ test('video formats keep their extension and MIME; a relay 404 switches only the
     const file = form.get('file')
     assert.equal(await file.text(), 'abcd')
     requests.push([url.pathname, file.name, file.type])
-    if (url.pathname === '/tenant/files') return new Response(null, { status: 404 })
-    assert.equal(url.pathname, '/tenant/v1/files')
     return Response.json({ id: 'file-' + requests.length })
   }
   for (const [ext, mime] of Object.entries({ mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm',
@@ -120,11 +135,10 @@ test('video formats keep their extension and MIME; a relay 404 switches only the
     assert.equal(videoType(name), mime)
     assert.deepEqual(videoPaths([{ source: 'reference', appearance: 'file', ref: '@' + name }]), [name])
     await upload({ ...ref, name }, cfg, provider, 's1')
-    assert.deepEqual(requests.at(-1), ['/tenant/v1/files', 'video.' + ext, mime])
+    assert.deepEqual(requests.at(-1), ['/tenant/files', 'video.' + ext, mime])
   }
   assert.equal(videoType('sample.mp4.zip'), undefined)
-  assert.equal(reads, 7, 'remember the working path after the first miss')
-  assert.deepEqual(requests[0], ['/tenant/files', 'video.mp4', 'video/mp4'])
+  assert.equal(reads, 6)
 })
 
 test('only direct user attachments are video inputs; mixed order and hosted tools survive both transports', async () => {

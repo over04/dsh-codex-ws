@@ -47,8 +47,7 @@ const reply = (method, body) => {
   return JSON.stringify({ type: 'response.completed', response: { id: 'res_' + requests.length, status: 'completed', output } })
 }
 const relay = createServer(async (req, res) => {
-  // This gateway exposes /v1/responses but only the unversioned Files mount.
-  if (video && req.method === 'POST' && req.url === '/files') {
+  if (video && req.method === 'POST' && req.url === '/v1/files') {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     uploads.push(Buffer.concat(chunks))

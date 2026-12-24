@@ -23,7 +23,7 @@
 
 视频设置按提供商和模型 ID 单独保存。OpenAI 官方端点上的 `gpt-6.3-astra` 默认勾选，其他渠道按实际能力手动开启。当前模型未启用视频时，发送才提示切换，草稿和附件原样保留。
 
-单个视频上限 512 MB。插件把原文件上传到当前渠道，模型通过 [Responses 视频理解](https://developers.openai.com/api/docs/guides/tools-video-understanding) 按需读取画面和声音。上传优先使用与 `/responses` 同级的 `/files`；遇到 HTTP 404 或 405 时，在同一网关和路径前缀下切换 `/files` 与 `/v1/files`，重试一次。渠道须支持 Files 上传、文件到期参数和托管 `video_read`。插件请求上游文件 24 小时后过期；本次运行中同会话在同一渠道追问时复用有效文件 ID。本地回放使用 DSH 的会话附件，可播放的编码取决于浏览器。
+单个视频上限 512 MB。插件把原文件上传到当前渠道，模型通过 [Responses 视频理解](https://developers.openai.com/api/docs/guides/tools-video-understanding) 按需读取画面和声音。上传只使用当前渠道基础地址下的 `/files`。例如基础地址以 `/v1` 结尾时，上传到 `/v1/files`，失败时直接返回错误。渠道须支持 Files 上传、文件到期参数和托管 `video_read`。插件请求上游文件 24 小时后过期；本次运行中同会话在同一渠道追问时复用有效文件 ID。本地回放使用 DSH 的会话附件，可播放的编码取决于浏览器。
 
 上游需要支持 [Responses API 的 Persistent 推理](https://developers.openai.com/api/docs/guides/persistent-reasoning)。启用后使用托管时钟和 24 小时推理时限，不同时发送固定推理等级。到期不会自动续期。
 
