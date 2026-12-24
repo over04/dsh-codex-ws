@@ -17,6 +17,8 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const spec = process.env.DSH_PLUGIN_SPEC ?? root
 const powerOnly = process.argv[3] === '--power'
 const videoOnly = process.argv[2] === '--video'
+const postOnly = process.argv[2] === '--post-turn'
+const compacted = Promise.withResolvers()
 const videoLayout = powerOnly && process.argv.includes('--video')
 const video = (videoOnly || videoLayout) && execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=160x90:r=5:d=4',
   '-codec:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1'])
@@ -39,12 +41,21 @@ let allowWS = false
 let handshakes = 0
 const reply = (method, body) => {
   requests.push({ method, body })
+  if (postOnly && body.input.at(-1)?.type === 'compaction_trigger') {
+    compacted.resolve(body)
+    return JSON.stringify({ type: 'response.completed', response: { id: 'post', status: 'completed',
+      output: [{ type: 'compaction', encrypted_content: 'post-turn-checkpoint' }] } })
+  }
+  if (postOnly && body.tools?.some(tool => tool.type === 'clock')) {
+    return JSON.stringify({ type: 'error', status: 400, error: { message: 'Unsupported tool type: clock' } })
+  }
   const output = [{ type: 'message', role: 'assistant', id: 'msg', content: [{ type: 'output_text', text: 'Local ' + method + ' reply' }] }]
   if (videoOnly && body.generate !== false) {
     output[0].content[0].text += ' at 00:01'
     output.unshift({ type: 'video_read_call', execution: 'server', start_seconds: 1, end_seconds: 3, id: 'vrc1', call_id: 'call1', status: 'completed' })
   }
-  return JSON.stringify({ type: 'response.completed', response: { id: 'res_' + requests.length, status: 'completed', output } })
+  const usage = postOnly && body.reasoning?.effort === 'disabled' ? { input_tokens: 90000, output_tokens: 12 } : undefined
+  return JSON.stringify({ type: 'response.completed', response: { id: 'res_' + requests.length, status: 'completed', output, usage } })
 }
 const relay = createServer(async (req, res) => {
   if (video && req.method === 'POST' && req.url === '/v1/files') {
@@ -126,7 +137,7 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  const viewports = skin && !videoLayout ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
+  const viewports = postOnly ? ['desktop'] : skin && !videoLayout ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
   for (const mode of viewports) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
@@ -177,7 +188,11 @@ try {
       await click(menuToggle)
       await switchFor(enabled).waitFor()
       assert.ok(await slider.isEnabled())
-      assert.ok(await menuToggle.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
+      // The hover tooltip and expanded touch target extend outside the switch by design.
+      assert.ok(await menuToggle.evaluate(node => {
+        const icon = node.querySelector('svg').getBoundingClientRect(), box = node.getBoundingClientRect()
+        return icon.width > 0 && icon.left >= box.left && icon.right <= box.right
+      }))
       if (enabled) await save(menuToggle.locator('xpath=ancestor::*[@role="menu"][1]'), 'persistent-menu')
       await click(modelTrigger)
       await menuToggle.waitFor({ state: 'hidden' })
@@ -227,7 +242,7 @@ try {
       await selected(name)
     }
     const save = async (target, name) => {
-      if (!process.argv[2]) return
+      if (!process.argv[2] || postOnly) return
       await target.evaluate(node => node.scrollIntoView({ block: 'center', behavior: 'instant' }))
       await target.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
     }
@@ -239,11 +254,46 @@ try {
       assert.ok(rect.x + rect.width <= (await model.boundingBox()).x + 1)
     }
     try {
-      if (await welcome.waitFor({ timeout: 4500 }).then(() => true, () => false)) {
-        await welcome.click()
-        await welcome.waitFor({ state: 'hidden' })
-      }
+      // The welcome dialog may arrive after the composer becomes visible.
+      await page.addLocatorHandler(welcome, () => welcome.click(), { times: 1 })
       await input.waitFor()
+      if (postOnly) {
+        await page.evaluate(async () => {
+          for (const patch of [{ enabled: true, transport: 'sse', remoteCompact: true, postTurnCompactPercent: 65 },
+            { model: 'custom-model', allowPersistent: true }]) {
+            const response = await fetch('codex-ws/state', { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ provider: 'demo-relay', ...patch }) })
+            if (!response.ok) throw Error('Post-turn fixture rejected')
+          }
+          window.dispatchEvent(new Event('focus'))
+        })
+        await status('SSE')
+        const messages = page.locator('p').filter({ hasText: /^Local SSE reply$/ })
+        await input.fill('Set up the previous turn.')
+        await click(button('发送消息'))
+        await messages.first().waitFor()
+        await choose(true)
+        await input.fill('Exercise the clock compatibility path.')
+        await click(button('发送消息'))
+        await messages.nth(1).waitFor()
+        const body = await Promise.race([compacted.promise, new Promise((_, reject) => {
+          setTimeout(() => reject(Error('no idle compaction')), 6000).unref()
+        })])
+        assert.equal(JSON.parse(body.client_metadata['x-codex-turn-metadata']).compaction.phase, 'post_turn')
+        assert.equal(body.reasoning.effort, 'disabled')
+        assert.equal(requests.filter(r => r.body.tools?.some(tool => tool.type === 'clock')).length, 1)
+        await page.getByRole('button', { name: /上下文已压缩/ }).waitFor()
+        await choose(false)
+        await input.fill('Verify the persisted window.')
+        await click(button('发送消息'))
+        await messages.nth(2).waitFor()
+        const next = requests.find(r => r.body.input.some(item => item.content?.some?.(p => p.text === 'Verify the persisted window.')))
+        assert.ok(next?.body.input.some(item => item.encrypted_content === 'post-turn-checkpoint'), 'missing idle checkpoint')
+        assert.doesNotMatch(JSON.stringify(next.body.input), /<persistent_mode>/)
+        assert.deepEqual(errors, [])
+        console.log('Real Web session: unsupported clock recovered, post-turn checkpoint reused')
+        continue
+      }
       if (videoOnly) {
         await openSettings()
         if (await toggle.getAttribute('aria-checked') !== 'true') await setMode(true)
@@ -409,9 +459,18 @@ try {
         }
         if (mode === 'desktop' && !mainMenu) {
           await click(trigger)
+          assert.equal(await picker.count(), 0, 'without Codex the native menu is untouched')
+          await click(input)
+          await page.evaluate(async () => {
+            await fetch('codex-ws/state', { method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ provider: 'demo-relay', enabled: true }) })
+            window.dispatchEvent(new Event('focus'))
+          })
+          await badge.waitFor()
+          await click(trigger)
           await ready()
           assert.equal(await infinity.count(), 0)
-          assert.equal(await badge.count(), 0)
+          assert.equal(await badge.count(), 1)
           const checkOrdinary = await watchTheme()
           await range.press('End')
           await picker.getByText('Max', { exact: true }).waitFor()
@@ -594,6 +653,10 @@ try {
       await selected('WS 优先')
       assert.equal(await panel.getByRole('button', { name: '禁用', exact: true, pressed: true }).count(), 2)
       await change('启用')
+      const post = panel.getByRole('group', { name: '轮末自动压缩' })
+      await post.getByRole('button', { name: mode === 'desktop' ? '禁用' : '65%', pressed: true }).waitFor()
+      await change('80%')
+      await change('65%')
       // The mobile viewport reopens the same provider edited by the desktop run.
       if (mode === 'mobile') { await selected('12 小时'); await change('默认') }
       else await selected('默认')
@@ -632,9 +695,14 @@ try {
       await selected('Fast')
       await selected('启用')
       await selected('12 小时')
+      await selected('65%')
       await setMode(false)
       await closeSettings()
       await badge.waitFor({ state: 'hidden' })
+      await click(modelTrigger)
+      await page.getByRole('menuitem', { name: /推理等级/ }).first().waitFor()
+      assert.equal(await page.locator('.cw-power').count(), 0)
+      await click(modelTrigger)
       await Promise.all([
         page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'GET' && r.ok()),
         page.reload({ waitUntil: 'domcontentloaded' }),

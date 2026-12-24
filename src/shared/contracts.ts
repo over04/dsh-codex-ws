@@ -36,6 +36,11 @@ export interface Preferences {
   transport: Transport
   fast: FastMode
   remoteCompact: boolean
+  postTurnCompactPercent?: 0 | 65 | 80
+}
+
+export function isPostTurnPercent(value: unknown): value is 0 | 65 | 80 {
+  return value === 0 || value === 65 || value === 80
 }
 
 export interface ProviderState extends Preferences {
@@ -49,7 +54,8 @@ export interface ProviderState extends Preferences {
   cacheDisabled?: true
 }
 
-export type PreferencePatch = Partial<Preferences> | { model: string; allowPersistent: boolean } | { model: string; allowVideo: boolean }
+export type PreferencePatch = Partial<Preferences> |
+  { model: string; allowPersistent: boolean } | { model: string; allowVideo: boolean }
 
 export function allowsVideo(row: ProviderState | undefined, model: string): boolean {
   if (!row?.enabled || !validId(model)) return false
@@ -91,6 +97,7 @@ export function allowsPersistent(row: ProviderState | undefined, model: string) 
 export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
     typeof value.enabled === 'boolean' &&
+    (value.postTurnCompactPercent === undefined || isPostTurnPercent(value.postTurnCompactPercent)) &&
     (value.cacheTtl === undefined || isCacheTtl(value.cacheTtl)) &&
     (value.officialVideo === undefined || value.officialVideo === true) &&
     (value.cacheDisabled === undefined || value.cacheDisabled === true) &&

@@ -7,6 +7,7 @@ import { eventUsage, hasResponseWork, nonempty, terminalType } from './wire.ts'
 import { ResponseStreamMapper, buildCreateBody, projectOptions, abortedFinish, errorFinish, type Projection } from './responses.ts'
 import { runTransport, TransportError, type RequestPath } from './transport.ts'
 import { turnKey } from './routing.ts'
+import { sampleClock, useLocalClock, type TurnClock } from './persistent.ts'
 
 // Some host services (notably credential resolution) have no signal parameter.
 export async function whileActive<T>(pending: Promise<T>, signal?: AbortSignal) {
@@ -52,7 +53,9 @@ export async function* interceptedStream(
       persistent: settings.persistent && !purpose }, secret)
     const projected = await whileActive(projectOptions(options, projection, settings), signal)
     signal?.throwIfAborted()
-    const { body, requestId, window, precedingResponseId } = buildCreateBody(settings, projected, { transport, profile: projection.profile })
+    const turn = sessionId && !purpose ? hostTurn ?? turnKey(options.messages) : undefined
+    let clock: TurnClock | undefined
+    let request = buildCreateBody(settings, projected, { transport, profile: projection.profile })
     // Only record time ranges, not the provider’s signed references, audio or frames.
     function recordRead(item: Fields) {
       if (!projected.videos || item.type !== 'video_read_call' || item.execution === 'client') return
@@ -68,12 +71,25 @@ export async function* interceptedStream(
     const content: ContentBlock[] = []
     let finish: StreamChunk | undefined
     let requestPath: RequestPath | undefined
-    for await (const event of runTransport(settings, transport, {
-      body, requestId, window, precedingResponseId, sessionId, provider, purpose, signal,
-      turnKey: sessionId && !purpose ? hostTurn ?? turnKey(options.messages) : undefined,
-      onRecovery: onTransport?.recovery,
-      onTransport(mode, path) { requestPath = path; onTransport?.(mode, path) },
-    })) {
+    const send = (config: Settings) => {
+      if (config.persistent && config.localClock && !purpose) {
+        clock = sampleClock(request.body, request.previousClock, turn)
+      }
+      return runTransport(config, runtime.transport, {
+        ...request, sessionId, provider, purpose, signal, turnKey: turn, onRecovery: onTransport?.recovery,
+        onTransport(mode, path) { requestPath = path; onTransport?.(mode, path) },
+      })
+    }
+    async function* events() {
+      try { yield* send(settings) }
+      catch (error) {
+        const local = useLocalClock(settings, error)
+        signal?.throwIfAborted()
+        request = buildCreateBody(local, projected, { transport: runtime.transport, profile: projection.profile })
+        yield* send(local)
+      }
+    }
+    for await (const event of events()) {
       signal?.throwIfAborted()
       workStarted ||= hasResponseWork(event)
       if (projected.videos) {
@@ -100,6 +116,8 @@ export async function* interceptedStream(
     if (!purpose && sessionId && finish?.type === 'finish' && finish.replayState) {
       const replay = finish.replayState
       const response: Fields = { ...record(replay.response), codexWsPath: requestPath }
+      if (clock) response.codexWsClock = clock
+      const { body } = request
       if (reads.size) response.codexWsVideoReads = [...reads.values()]
       const id = nonempty(response.responseId)
       if (body.prompt_cache_key && finish.reason.kind === 'stop' && id && content.length && replay.blocks?.length === content.length) {

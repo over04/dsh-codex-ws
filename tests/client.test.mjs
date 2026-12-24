@@ -30,7 +30,7 @@ test('installed client registers the provider card and a read-only status before
       addEventListener: listen, removeEventListener: name => listeners.delete(name),
     },
     document: { documentElement: { lang: 'zh-CN' } },
-    URLSearchParams, fetch: async () => ok([primary, second]),
+    URLSearchParams, fetch: async () => ok([primary, second, { ...primary, provider: 'disabled', enabled: false }]),
   })
   plugin.apply({
     slots: {
@@ -49,7 +49,7 @@ test('installed client registers the provider card and a read-only status before
   assert.equal(card.options.key, 'llm-pi-ai')
   const status = slots.get('conversation.input.right')
   const props = status.options.inject('active')
-  const transport = () => status.component(props).children[0] ?? null
+  const transport = () => status.component(props)?.children[0] ?? null
   const menu = () => option.component({ ...option.options.inject('active'), locked: true })
   assert.equal(transport(), null)
   await tick()
@@ -67,8 +67,10 @@ test('installed client registers the provider card and a read-only status before
   assert.equal(label(), 'SSE')
   selection = { provider: 'completions', model: 'a/b' }
   assert.equal(transport(), null)
-  assert.equal(menu().props.choice.provider, 'completions')
-  assert.equal(menu().props.allowPersistent, false)
+  assert.equal(menu(), null)
+  selection = { provider: 'disabled', model: 'a/b' }
+  assert.equal(status.component(props), null, 'disabled providers also keep the native theme button')
+  assert.equal(menu(), null)
   assert.equal(status.component(status.options.inject('closed')), null)
   const view = (provider, configured = true) => card.component({ provider: { provider }, configured })
   assert.equal(view('relay', false), null)
@@ -78,11 +80,14 @@ test('installed client registers the provider card and a read-only status before
   assert.equal(panel.children[1].props['aria-checked'], true)
   assert.equal(panel.children.slice(3).some(Boolean), false, 'no extra hint below the settings')
   const controls = panel.children[2]
-  assert.deepEqual(controls.children.map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
+  assert.deepEqual(controls.children.filter(Boolean).map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
     ['WS 优先', 'WebSocket', 'SSE'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'], ['默认', '30 分钟', '12 小时'],
   ])
   assert.equal(controls.children[2].children[1].children[0][0].props['aria-pressed'], true)
   assert.equal(view('other').children[0].children[2].children[2].children[1].children[0][1].props['aria-pressed'], true)
+  const postTurn = view('other').children[0].children[2].children[4]
+  assert.equal(postTurn.props['aria-label'], '轮末自动压缩')
+  assert.equal(postTurn.children[1].children[0][0].props['aria-pressed'], true)
   for (const unsub of off) unsub()
   dispose()
   assert.equal(listeners.size, 0)
@@ -131,7 +136,7 @@ test('only a matching remote compaction changes the native running label', () =>
     assert.equal(stream, undefined, 'native compaction stays native')
     selected = second
     assert.equal(render(props).props.t, props.t)
-    assert.equal(stream.url, 'codex-ws/state?sessionId=thread&compaction=job')
+    assert.equal(stream.url, 'codex-ws/state?sessionId=thread&provider=other&compaction=job')
     stream.onmessage({ data: 'true' })
     const row = render(props)
     assert.equal(row.type, entry.component)

@@ -58,7 +58,7 @@ export function captureMetadata(turn: TurnRoute | undefined, headers: unknown) {
 }
 
 // Project routing from a single logical turn onto handshake/HTTP headers and WS frames.
-export type CompactionKind = 'standalone_turn' | 'pre_turn' | 'mid_turn' | 'model_downshift'
+export type CompactionKind = 'standalone_turn' | 'pre_turn' | 'mid_turn' | 'post_turn' | 'model_downshift'
 export function turnMetadata(body: CreateBody, turn: TurnRoute, thread: string, window: number, phase?: CompactionKind) {
   const warm = body.generate === false
   const ids = { session_id: thread, thread_id: thread, turn_id: turn.id, ...(warm ? {} : { root_turn_id: turn.id }) }

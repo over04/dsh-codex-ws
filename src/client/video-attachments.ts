@@ -35,12 +35,12 @@ function same(a: CardTarget[], b: CardTarget[]) {
 }
 
 export function registerVideoAttachments(ctx: WebContext, React: typeof import('react'), portal: Portal,
-  chinese: () => boolean, useEnabled: (id?: string) => boolean, drafts: WeakSet<object>) {
+  chinese: () => boolean, useEnabled: (id?: string) => boolean) {
   const { slots } = ctx
   if (typeof slots?.entriesOfSlot !== 'function') return
   const { createElement: h, useState, useEffect, useRef, useLayoutEffect } = React
   const { Card, Player } = createVideoCard(React, chinese)
-  registerVideoTimeline(ctx, React, chinese, portal, Player)
+  registerVideoTimeline(ctx, React, chinese, portal, Player, useEnabled)
   const display = (cards: CardTarget[]) => cards.map(({ host, id, ...props }) => portal(h(Card, props), host, id))
 
   function Reference({ path, sessionId, add, disabled }: { path: string; sessionId: string; add: Rail['onAddFiles']; disabled: boolean }) {
@@ -71,11 +71,10 @@ export function registerVideoAttachments(ctx: WebContext, React: typeof import('
 
   function DraftRail({ original, ...props }: Rail & { original: ComponentType<Rail> }) {
     const { attachments, uploads, canAcceptDrop, onAddFiles, sessionId } = props
-    const enabled = useEnabled(sessionId)
     const references = props.useInput(s => s.occurrences) ?? []
     const anchor = useRef<HTMLSpanElement>(null)
     const [cards, setCards] = useState<CardTarget[]>([])
-    const desktop = enabled && Reflect.has(globalThis, '__DSH_HOST_PATHS__')
+    const desktop = Reflect.has(globalThis, '__DSH_HOST_PATHS__')
     const intake = React.useCallback<Rail['onAddFiles']>((files, directories) => {
       onAddFiles(desktop ? files.map(f => directories?.has(f) ? f : videoFile(f)) : files, directories)
     }, [desktop, onAddFiles])
@@ -110,26 +109,27 @@ export function registerVideoAttachments(ctx: WebContext, React: typeof import('
         for (const { file, id, kind } of attachments) {
           if (kind !== 'file' || !videoType(file.name)) continue
           const host = hosts.shift()
-          if (enabled) drafts.add(file)
-          if (!drafts.has(file)) continue
           if (!host || host.title !== file.name || uploads[id]?.status !== 'ready') continue
           next.push({ host, id, name: file.name, source: file, size: sizeOf(host) })
         }
       }
       setCards(prev => same(prev, next) ? prev : next)
-    }, [attachments, uploads, enabled])
-    const compact = attachments.every(a => a.kind === 'file') &&
-      attachments.some(a => (enabled || drafts.has(a.file)) && videoType(a.file.name))
+    }, [attachments, uploads])
+    const compact = attachments.every(a => a.kind === 'file') && attachments.some(a => videoType(a.file.name))
     return h(React.Fragment, null,
       h('span', { hidden: true, ref: anchor, className: compact ? 'cw-video-files' : undefined }), h('style', null, videoStyles),
       h(original, { ...props, onAddFiles: intake }), display(cards),
-      enabled && sessionId && videoPaths(references).map(path => {
+      sessionId && videoPaths(references).map(path => {
         if (attachments.some(a => a.file.name === path.split(/[\\/]/).at(-1))) return null
         return h(Reference, { key: sessionId + path, path, sessionId, add: intake, disabled: !canAcceptDrop })
       }))
   }
 
   function History({ sessionId, messageId }: { sessionId: string; messageId: string }) {
+    return useEnabled(sessionId) ? h(HistoryCards, { sessionId, messageId }) : null
+  }
+
+  function HistoryCards({ sessionId, messageId }: { sessionId: string; messageId: string }) {
     const anchor = useRef<HTMLSpanElement>(null)
     const [cards, setCards] = useState<CardTarget[]>([])
     useLayoutEffect(() => {
@@ -153,7 +153,7 @@ export function registerVideoAttachments(ctx: WebContext, React: typeof import('
       if (!base || dispose) return
       unsubscribe?.()
       dispose = slots.register<Rail>({ name: rail, priority: -1, locale: base.locale, inject: base.inject },
-        props => h(DraftRail, { ...props, original: base.component }))
+        props => useEnabled(props.sessionId) ? h(DraftRail, { ...props, original: base.component }) : h(base.component, props))
     }
     let unsubscribe: (() => void) | undefined
     install()

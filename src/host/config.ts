@@ -132,7 +132,10 @@ export const Config = {
 // ---------------------------------------------------------------------------------------------
 
 export const TARGET_PROVIDER = 'openai'
-export type Settings = ReturnType<typeof resolveSettings> & { fast: FastMode; persistent?: boolean; cacheTtl?: CacheTtl; socketPool?: SocketPool }
+export type Settings = ReturnType<typeof resolveSettings> & {
+  fast: FastMode; persistent?: boolean; cacheTtl?: CacheTtl; socketPool?: SocketPool
+  localClock?: boolean; rememberLocalClock?(): void
+}
 export interface ProviderSettings { baseURL?: string; apiKey?: string }
 
 function text(value: unknown) {

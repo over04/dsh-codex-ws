@@ -2,13 +2,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { FileAttachmentRef, ImageAttachmentRef, ImageRequestTarget, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { GenerateOptions, Message, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type LlmRuntime from '@deepseek-ai/dsh-llm'
-import type { CompactionServices } from './compaction.ts'
+import type { CompactionServices, Session } from './compaction.ts'
 
 type ModelChoice = Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort'>
 export interface PresetAgent {
   ctx: unknown
-  session?: { id?: GenerateOptions['sessionId']; seq: number; snapshotEvents(offset: number): readonly unknown[]; requestHeader?(): unknown }
+  session?: Session & { snapshotEvents(offset: number): readonly unknown[] }
   status?: 'idle' | 'running'
+  whenIdle?(): Promise<void>
   model?: { current(): ModelChoice | undefined }
   options?: { maxTokens?: number }
   inbox?: { nextTurn: readonly unknown[]; nextStep: readonly unknown[] }
@@ -65,7 +66,8 @@ export interface HostContext {
   }
   get<K extends keyof OptionalServices>(key: K): OptionalServices[K] | undefined
   inject?(services: (keyof OptionalServices)[], setup: (scope: HostContext) => void): void
-  on(name: 'agent/pre-step', listener: (event: { agent: PresetAgent; step: number; messages: Message[] },
+  on(name: 'session/event', listener: (session: Session, event: { type: string; seq: number; data: unknown }) => void): void
+  on(name: 'agent/pre-step', listener: (event: { agent: PresetAgent; step: number; messages: Message[]; modelSelection?: ModelChoice },
     next: () => Promise<unknown>) => Promise<unknown>, options: { prepend: true }): void
   on(name: 'agent/created' | 'agent/disposed', listener: (event: { agent: PresetAgent; source?: string; signal?: AbortSignal }) => void): void
   on(name: 'agent-preset/selected', listener: (sessionId: string) => void): void

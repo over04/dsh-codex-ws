@@ -15,6 +15,24 @@ function watch(status, selection = scope, transport = 'auto', enabled = true) {
   return res
 }
 
+test('remote progress requires the exact opted-in provider even for identical session and command IDs', () => {
+  const status = createTransportStatus()
+  const connect = provider => {
+    const res = Object.assign(new EventEmitter(), { data: [], setHeader() {}, write(data) { this.data.push(data.trim()) }, end() {} })
+    const query = new URLSearchParams({ provider, sessionId: 's', compaction: 'c' })
+    status.watch({ url: '/codex-ws/state?' + query }, res, ['a', 'b', 'c'].map(id => ({
+      provider: id, enabled: id !== 'c', remoteCompact: true, transport: 'sse', fast: 'disabled' })))
+    return res
+  }
+  const a = connect('a'), b = connect('b')
+  assert.equal(connect('c').statusCode, 204)
+  const finish = status.compacting('s', 'a', 'c')
+  finish()
+  assert.deepEqual(a.data, ['data: false', 'data: true', 'data: false'])
+  assert.deepEqual(b.data, ['data: false'])
+  status.dispose()
+})
+
 test('auto mode reports the current conversation and ignores auxiliary calls and late results', () => {
   const status = createTransportStatus()
   const first = watch(status)

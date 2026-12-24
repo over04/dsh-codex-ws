@@ -165,27 +165,29 @@ test('only direct user attachments are video inputs; mixed order and hosted tool
 test('the native sink keeps an unsupported video draft across a model switch without affecting other providers', async t => {
   const original = globalThis.fetch, current = { provider: 'other', model }
   const media = { name: ref.name, size: 4 }
-  const drafts = new WeakSet()
+  let reads = 0
   const sent = []
   const sendSession = async (...args) => { sent.push(args); return { kind: 'success' } }
   const controller = { sendSession, resolveDraftAttachments: () => [{ kind: 'file', file: media }] }
   const row = { provider, enabled: true, fast: 'disabled', transport: 'auto', remoteCompact: false, videoModels: { [model]: true } }
-  globalThis.fetch = async () => Response.json({ providers: [row] })
+  globalThis.fetch = async () => { reads++; return Response.json({ providers: [row] }) }
   t.after(() => { globalThis.fetch = original })
   let restore
   registerVideoSubmit({ get: () => controller, effect(setup) { restore = setup() },
     modelDirectories: { directoryFor: () => ({ store: { getSnapshot: () => ({ current }) } }) },
-  }, () => true, drafts)
+  }, () => true, () => [row])
   const submit = () => controller.sendSession({ sessionId: 's' }, 'task', ['d'], 'queue', new AbortController().signal)
   assert.equal((await submit()).kind, 'success')
-  drafts.add(media)
-  assert.deepEqual(await submit(), { kind: 'error', text: '当前模型不支持视频，请切换支持视频的模型' })
+  assert.equal(reads, 0, 'other providers bypass the video validation endpoint')
   current.provider = provider
   current.model = 'unsupported'
   assert.equal((await submit()).kind, 'error')
   current.model = model
   assert.equal((await submit()).kind, 'success')
   assert.equal(sent.length, 2)
+  current.provider = 'other'
+  assert.equal((await submit()).kind, 'success', 'same draft follows the native channel after a switch')
+  assert.equal(reads, 2)
   restore()
   assert.equal(controller.sendSession, sendSession)
 })

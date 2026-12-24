@@ -9,6 +9,7 @@ import type { Route } from './providers.ts'
 import type { createRuntime } from './runtime.ts'
 import type { registerStateRoute } from './state.ts'
 import { decorate } from '../shared/decorate.ts'
+import { registerPostTurn } from './post-turn.ts'
 
 export interface Session {
   id: GenerateOptions['sessionId']
@@ -22,11 +23,12 @@ export interface Session {
   deriveEventMessage?(event: NonNullable<ReturnType<Session['eventAt']>>): Message | null
 }
 interface SummaryInput { messages: readonly Message[]; tools?: readonly ToolSchema[] }
-interface Owner { session: Session; options: { provider?: string; model?: string } }
+interface Owner { session: Session; options: { provider?: string; model?: string }; model?: PresetAgent['model'] }
 type Header = NonNullable<ReturnType<Session['requestHeader']>>
 export interface CompactionServices {
   compaction: {
     summarize(input: SummaryInput, owner: Owner, signal?: AbortSignal): Promise<unknown>
+    compactNow?(agent: PresetAgent, signal: AbortSignal): Promise<unknown>
     compactIfNeeded?(owner: Owner, trigger: 'pressure' | 'context-overflow', signal: AbortSignal): Promise<unknown>
     compactRegion?(start: number, end: number, owner: Owner, signal?: AbortSignal): Promise<unknown>
     compactPressure?(owner: Owner, header: Header, signal: AbortSignal, switching: boolean): Promise<unknown>
@@ -107,15 +109,21 @@ function bindPresetServices(scope: HostContext, attach: (engine: Engine, pruner?
 
 export function registerCompaction(
   ctx: HostContext,
-  { routes, preferences, persistent, compacting }: ReturnType<typeof registerStateRoute>,
+  state: ReturnType<typeof registerStateRoute>,
   runtime: ReturnType<typeof createRuntime>['runtime'],
   projection: (route: Route, model: string, signal: AbortSignal) => Projection,
   clientFor: (sessionId?: string, abort?: AbortSignal) => { signal: AbortSignal; turnKey?: string },
 ) {
-  function selected(provider?: string) {
+  const { routes, preferences, persistent, compacting } = state
+  function selected(provider: string | undefined, session: Session, owner?: Owner) {
     if (!provider) return
     const prefs = preferences(provider)
     if (!prefs.enabled || !prefs.remoteCompact) return
+    // The last request header can still name the previous provider after a switch.
+    const step = pending.getStore()
+    const current = (step?.id === session.id ? step?.provider : undefined) ?? owner?.model?.current()?.provider ??
+      (session.id ? ctx.get('agents')?.get(session.id)?.model?.current()?.provider : undefined) ?? owner?.options?.provider
+    if (current && current !== provider) return
     return routes().find(candidate => candidate.provider === provider)
   }
 
@@ -123,18 +131,36 @@ export function registerCompaction(
   // but never append it to the old window. Preset engines are shared between agents.
   const pending = new AsyncLocalStorage<StepInput>()
   const plans = new AsyncLocalStorage<{ id: string; plan: CompactionPlan }>()
-  ctx.on('agent/pre-step', ({ agent, step, messages }, next) =>
-    pending.run({ id: agent.session?.id, step, messages }, next), { prepend: true })
+  ctx.on('agent/pre-step', ({ agent, step, messages, modelSelection }, next) => {
+    const prior = agent.session?.requestHeader?.()?.config.provider
+    if (!prior) return next()
+    const prefs = preferences(prior)
+    if (!prefs.enabled || !prefs.remoteCompact) return next()
+    const provider = modelSelection?.provider ?? agent.model?.current()?.provider
+    return pending.run({ id: agent.session?.id, provider, step, messages }, next)
+  }, { prepend: true })
   ctx.effect(() => () => { pending.disable(); plans.disable() }, 'codex-ws: release compaction scopes')
 
+  const mounted = new WeakSet<Engine>()
+  registerPostTurn(ctx, state, (agent, id, signal) => {
+    const service = ctx.get('agentPresets')?.serviceFor(agent, 'compaction') ?? ctx.get('compaction')
+    const engine = instance(service)
+    const compactNow = service?.compactNow
+    if (engine && compactNow && mounted.has(engine)) {
+      return plans.run({ id, plan: { phase: 'post_turn' } }, () => compactNow.call(service, agent, signal))
+    }
+  })
+
   function wrapEngine(service: Engine) {
-    const restoreSummary = wrapSummary(service)
+    const restore = wrapSummary(service)
+    mounted.add(service)
+    const restoreSummary = () => { mounted.delete(service); restore() }
     const { compactIfNeeded, compactRegion, compactPressure } = service
     if (typeof compactIfNeeded !== 'function' || typeof compactRegion !== 'function') return restoreSummary
     const restoreTrigger = decorate(service, 'compactIfNeeded', function (this: Engine, owner, trigger, signal) {
       const { session } = owner
       const native = () => compactIfNeeded.call(this, owner, trigger, signal)
-      if (!session.id || !selected(session.requestHeader()?.config.provider)) return native()
+      if (!session.id || !selected(session.requestHeader()?.config.provider, session, owner)) return native()
       signal.throwIfAborted()
       const meter = ctx.get('tokenMeter')
       const capacity = meter?.contextPressure?.(session).contextWindow
@@ -155,7 +181,7 @@ export function registerCompaction(
         const { session } = owner
         const previous = session.requestHeader()?.config
         const { provider, model } = header.config
-        if (!switching || !session.id || !previous || provider !== previous.provider || !selected(provider)) return native()
+        if (!switching || !session.id || !previous || provider !== previous.provider || !selected(provider, session, owner)) return native()
         const meter = ctx.get('tokenMeter')
         const capacity = meter?.contextPressure?.(session).contextWindow
         if (!meter || !capacity) return native()
@@ -185,7 +211,10 @@ export function registerCompaction(
       const { session } = owner
       const config = session.requestHeader()?.config
       const { provider, model } = config ?? owner.options
-      const route = selected(provider)
+      const route = selected(provider, session, owner)
+      const scope = plans.getStore()
+      const postTurn = scope?.id === session.id && scope?.plan.phase === 'post_turn'
+      if (postTurn && (!route || !preferences(route.provider).postTurnCompactPercent)) throw Error('轮末自动压缩已取消')
       if (!route) return native.call(this, input, owner, abort)
       if (!model) throw Error('Codex 远程压缩缺少模型配置')
       const { signal, turnKey } = clientFor(session.id, abort)
@@ -196,17 +225,16 @@ export function registerCompaction(
       const id = start?.type === 'compaction/start' ? start.data.sourceCommandId ?? start.data.compactionId : undefined
       const manual = start?.type === 'compaction/start' && start.data.turn === null
       const answer = manual ? retainedAnswer(session, input) : undefined
-      const finish = session.id && id ? compacting(session.id, id) : undefined
+      const finish = session.id && id ? compacting(session.id, route.provider, id) : undefined
       try {
-        const { settings } = await whileActive(runtime(route, preferences(route.provider), persistent(route, session.id, model)), signal)
+        const { settings } = await whileActive(runtime(route, preferences(route.provider), persistent(route, session.id, model), model), signal)
         signal.throwIfAborted()
         const options: GenerateOptions = {
           provider: route.provider, model, sessionId: session.id, signal, purpose: 'compaction',
           messages: [...input.messages], tools: input.tools && [...input.tools], reasoningEffort: config?.reasoningEffort,
           maxTokens: config?.maxTokens, temperature: config?.temperature,
         }
-        const scope = plans.getStore()
-        const plan: CompactionPlan = manual ? { phase: 'standalone_turn',
+        const plan: CompactionPlan = manual ? { phase: postTurn ? 'post_turn' : 'standalone_turn',
           selectionTokens: manualSelectionTokens(session, input.messages, ctx.get('tokenMeter')?.measure(session)),
         } : scope && scope.id === session.id ? scope.plan : { phase: 'pre_turn' }
         return await whileActive(remoteSummary(settings, options, projection(route, model, signal), answer,
@@ -220,7 +248,7 @@ export function registerCompaction(
   function wrapPruner(pruner: Pruner) {
     const native = pruner.pruneSession
     return decorate(pruner, 'pruneSession', function (this: Pruner, session) {
-      if (selected(session.requestHeader()?.config.provider)) return { pruned: [], charsRemoved: 0 }
+      if (selected(session.requestHeader()?.config.provider, session)) return { pruned: [], charsRemoved: 0 }
       return native.call(this, session)
     })
   }

@@ -27,7 +27,7 @@ export function apply(ctx: HostContext, config: unknown) {
     sockets.dispose()
   }, 'codex-ws: abort streams and release conversation sockets')
   const { eligibleRoutes, runtime } = createRuntime(ctx, config, sockets.pool)
-  registerVideoPlayback(ctx, lifetime.signal)
+  registerVideoPlayback(ctx, lifetime.signal, provider => preferences(provider).enabled && routes().some(r => r.provider === provider))
   const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
   const { routes, preferences, observe } = state
   const clientFor = bindClients(ctx, sockets.pool, lifetime.signal, state.resetSession,
@@ -83,7 +83,7 @@ export function apply(ctx: HostContext, config: unknown) {
     const options = auxiliary ? { ...original, purpose: 'codex-auxiliary' as const } : original
     const { signal, turnKey } = clientFor(options.sessionId, options.signal)
     const persistent = !options.purpose && state.persistent(route, options.sessionId, model)
-    return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent),
+    return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent, model),
       projection(route, model, signal), settings.transport !== 'websocket' ? observe(options) : undefined,
       !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined, turnKey)
   })

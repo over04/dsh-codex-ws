@@ -84,7 +84,8 @@ export function errorFinish(error: unknown, { aborted = false, secret = '' } = {
     return { type: 'finish', reason: { kind: 'error', failure: { ...failure, code: 'CODEX_RETRY_EXHAUSTED' } } }
   }
   const localCode = nonempty(fields.code)
-  if (localCode && ['STREAM_CLOSED', 'MALFORMED_RESPONSE', 'INVALID_REQUEST', 'UNSUPPORTED_OPTION', 'UNSUPPORTED_REASONING_EFFORT'].includes(localCode)) {
+  if (localCode && ['STREAM_CLOSED', 'MALFORMED_RESPONSE', 'INVALID_REQUEST', 'UNSUPPORTED_OPTION',
+    'UNSUPPORTED_REASONING_EFFORT', 'REASONING_DEADLINE_EXCEEDED'].includes(localCode)) {
     return { type: 'finish', reason: { kind: 'error', failure: { message, code: localCode } } }
   }
   return { type: 'finish', reason: { kind: 'error', failure } }

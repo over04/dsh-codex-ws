@@ -6,7 +6,7 @@ import type { HostContext } from './context.ts'
 import type { Route } from './providers.ts'
 import { configuredTransport, hasOverride } from './config.ts'
 import { closeIdleSockets, type SocketPool } from '../features/transport.ts'
-import { allowsPersistent, isCacheTtl, isFastMode, isProviderState, isRecord, isTransport, record, validId, type ProviderState } from '../shared/contracts.ts'
+import { allowsPersistent, isCacheTtl, isFastMode, isPostTurnPercent, isProviderState, isRecord, isTransport, record, validId, type ProviderState } from '../shared/contracts.ts'
 import { createTransportStatus } from './status.ts'
 
 // A draft may not yet belong to the saved catalog. Inherited catalogs have no explicit list.
@@ -63,8 +63,14 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     enabled: false, remoteCompact: false, ...record(value),
   })).filter(isProviderState) : []
   let saved = new Map<string, ProviderState>()
-  for (const { provider, enabled, transport, fast, cacheTtl, remoteCompact, persistentModels, videoModels } of rows) {
+  const changes = new Set<(provider: string) => void>()
+  function onChange(listener: (provider: string) => void) {
+    changes.add(listener)
+    return () => changes.delete(listener)
+  }
+  for (const { provider, enabled, transport, fast, cacheTtl, remoteCompact, postTurnCompactPercent, persistentModels, videoModels } of rows) {
     saved.set(provider, { provider, enabled, transport, fast, remoteCompact,
+      ...(postTurnCompactPercent ? { postTurnCompactPercent } : {}),
       ...(cacheTtl && cacheTtl !== 'default' ? { cacheTtl } : {}),
       ...(videoModels ? { videoModels } : {}),
       ...(persistentModels?.length ? { persistentModels: [...new Set(persistentModels)] } : {}) })
@@ -182,13 +188,14 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           else allowed.delete(model)
           if (allowed.size) next.persistentModels = [...allowed]
           else delete next.persistentModels
-        } else if (!('enabled' in body || 'transport' in body || 'fast' in body || 'cacheTtl' in body || 'remoteCompact' in body) ||
+        } else if (Object.keys(body).length < 2 ||
+            ('postTurnCompactPercent' in body && !isPostTurnPercent(body.postTurnCompactPercent)) ||
             ('enabled' in body && typeof body.enabled !== 'boolean') ||
             ('remoteCompact' in body && typeof body.remoteCompact !== 'boolean') ||
             ('transport' in body && !isTransport(body.transport)) ||
             ('cacheTtl' in body && !isCacheTtl(body.cacheTtl)) ||
             ('fast' in body && !isFastMode(body.fast)) ||
-            Object.keys(body).some(key => !['provider', 'enabled', 'transport', 'fast', 'cacheTtl', 'remoteCompact'].includes(key))) {
+            Object.keys(body).some(key => !['provider', 'enabled', 'transport', 'fast', 'cacheTtl', 'remoteCompact', 'postTurnCompactPercent'].includes(key))) {
           sendJson(res, 400, { error: 'Expected a provider and valid Codex preferences' })
           return
         }
@@ -202,23 +209,32 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         if (body.cacheTtl === 'default') delete next.cacheTtl
         else if (isCacheTtl(body.cacheTtl)) next.cacheTtl = body.cacheTtl
         if (typeof body.remoteCompact === 'boolean') next.remoteCompact = body.remoteCompact
+        if (isPostTurnPercent(body.postTurnCompactPercent)) {
+          if (body.postTurnCompactPercent && (!next.enabled || !next.remoteCompact)) {
+            sendJson(res, 409, { error: 'Enable Codex mode and remote compaction first' })
+            return
+          }
+          if (body.postTurnCompactPercent) next.postTurnCompactPercent = body.postTurnCompactPercent
+          else delete next.postTurnCompactPercent
+        }
         const updated = new Map(saved).set(provider, next)
         try { writeState(dir, updated) } catch {
           sendJson(res, 500, { error: 'Could not save provider settings' })
           return
         }
         saved = updated
+        for (const listener of changes) listener(provider)
         if (!next.enabled) status.revoke(provider)
         else if (body.allowPersistent === false && validId(model)) status.revoke(provider, model)
         if (previous.enabled !== next.enabled || previous.transport !== next.transport) {
           status.reset(provider, next.enabled && next.transport !== 'auto' ? next.transport : undefined)
           closeIdleSockets(provider, socketPool)
-        }
+        } else if (previous.remoteCompact && !next.remoteCompact) status.closeProgress(provider)
         sendJson(res, 200, publicState(available))
       },
     })
     return () => { status.dispose(); unregister() }
   }, 'codex-ws: /codex-ws/state')
 
-  return { routes, preferences, capabilities, persistent, observe: status.observe, resetSession: status.resetSession, compacting: status.compacting, video: status.video }
+  return { routes, preferences, capabilities, persistent, onChange, observe: status.observe, resetSession: status.resetSession, compacting: status.compacting, video: status.video }
 }

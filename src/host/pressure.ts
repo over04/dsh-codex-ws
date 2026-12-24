@@ -10,7 +10,7 @@ export interface Price {
   nodes?: readonly { seq: number; tokens: number }[]
 }
 
-export interface StepInput { id?: string; step: number; messages: readonly Message[] }
+export interface StepInput { id?: string; provider?: string; step: number; messages: readonly Message[] }
 
 function pendingTokens(messages: readonly Message[]) {
   let tokens = 0
@@ -30,7 +30,7 @@ function checkpointCost(message: Message | null | undefined) {
 // undefined delegates to an unfamiliar host; null is an intentional no-op. The host still
 // owns locking, tool-pair validation, atomic replacement, cancellation and durable replay.
 export function pressureRange(session: Session, price: Price, capacity: number, overflow: boolean,
-  step?: StepInput, targetCapacity = capacity) {
+  step?: StepInput, targetCapacity = capacity, thresholdPercent = 90) {
   const nodes = session.surface?.nodes, prices = price.nodes
   if (!nodes || !prices || prices.length !== nodes.length || !Number.isSafeInteger(capacity) || capacity <= 0) return
   if (!nodes.length) return null
@@ -67,7 +67,7 @@ export function pressureRange(session: Session, price: Price, capacity: number, 
   if (end < first || open.size) return null
   const current = price.totalTokens + (price.baseline?.kind === 'usage' ? unanchored : hidden)
   const pending = step?.step === 1 ? pendingTokens(step.messages) : 0
-  if (!overflow && current + pending < Math.floor(targetCapacity * 9 / 10)) return null
+  if (!overflow && current + pending < Math.floor(targetCapacity * thresholdPercent / 100)) return null
   // Claimed input is not part of the old window. Only a completed tool suffix is trimmable.
   const omitted = running + hidden - selected
   const toolTail = session.eventAt(nodes[end])?.type === 'tool/result'

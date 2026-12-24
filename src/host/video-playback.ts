@@ -50,7 +50,7 @@ export function byteRange(header: string | undefined, size: number) {
   if (Number.isSafeInteger(start) && start <= end) return { start, end }
 }
 
-export function registerVideoPlayback(ctx: HostContext, signal: AbortSignal) {
+export function registerVideoPlayback(ctx: HostContext, signal: AbortSignal, enabled: (provider: string) => boolean) {
   const cache = new WeakMap<Session, Index>()
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact', auth: 'required', path: '/codex-ws/video',
@@ -63,8 +63,9 @@ export function registerVideoPlayback(ctx: HostContext, signal: AbortSignal) {
       const id = query.get('sessionId'), message = query.get('message'), index = Number(query.get('index'))
       if (!validId(id) || !validId(message) || !Number.isSafeInteger(index) || index < 0) return reject(400)
       try {
-        const session = ctx.get('agents')?.get(id)?.session
-        if (!session) return reject(404)
+        const agent = ctx.get('agents')?.get(id)
+        const session = agent?.session, current = agent?.model?.current()
+        if (!session || !current || !enabled(current.provider)) return reject(404)
         const ref = indexFor(cache, session).messages.get(message)?.[index]
         if (!ref) return reject(404)
         const path = ctx.get('attachments')?.fileHostPath?.(ref)

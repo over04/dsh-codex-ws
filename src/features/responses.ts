@@ -11,6 +11,7 @@ import type { createVideoStore, VideoPart } from './video.ts'
 import type { CreateBody } from './wire.ts'
 import { replayCheckpoint } from './checkpoint.ts'
 import { fingerprint } from './continuation.ts'
+import { clockMessage, codexClockBody, readClock, type TurnClock } from './persistent.ts'
 
 export { ResponseStreamMapper } from './mapper.ts'
 export { classifyFailure, errorFinish, abortedFinish } from './failure.ts'
@@ -82,7 +83,7 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
  * Keeping this full body available permits safe reconstruction after connection loss.
  */
 export function buildCreateBody(
-  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent' | 'cacheTtl'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
+  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent' | 'localClock' | 'cacheTtl'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
   options: ProjectedOptions,
   { transport, profile = {}, userItems }: { transport: Transport; profile?: Fields; userItems?: Fields[] },
 ) {
@@ -91,6 +92,8 @@ export function buildCreateBody(
   }
   const messages = Array.isArray(options.messages) ? options.messages : []
   const persistent = settings.persistent === true && !options.purpose
+  const local = persistent && settings.localClock
+  let previousClock: TurnClock | undefined
   const instructions = []
   let index = 0
   for (; index < messages.length; index += 1) {
@@ -122,6 +125,7 @@ export function buildCreateBody(
           provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
         }, userItems)
         if (window) {
+          if (local) previousClock = window.clock
           windowNumber = Math.max(windowNumber, window.windowNumber)
           precedingResponseId = undefined
           for (const entry of window.output) {
@@ -164,7 +168,13 @@ export function buildCreateBody(
         const replay = options.purpose ? [] : replayBlocks(message.source, {
           provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source,
         }, blocks)
-        const id = record(record(record(message.source).replayState).response).responseId
+        const response = record(record(record(message.source).replayState).response)
+        const id = response.responseId
+        if (local && replay.length) {
+          const clock = readClock(response.codexWsClock)
+          if (clock) items.push(clockMessage(clock))
+          previousClock = response.stopReason === 'toolUse' ? clock : undefined
+        }
         precedingResponseId = replay.length && validId(id) ? id : undefined
         for (const [i, block] of blocks.entries()) {
           if (persistent) items.push(...replayTiming(replay[i]?.codexWsBefore))
@@ -242,7 +252,7 @@ export function buildCreateBody(
     ...(reasoning ? { reasoning } : {}),
   }
   if (transport === 'sse') body.stream = true
-  return { body, requestId: thread ?? randomUUID(), window: windowNumber, precedingResponseId }
+  return { body: local ? codexClockBody(body) : body, requestId: thread ?? randomUUID(), window: windowNumber, precedingResponseId, previousClock }
 }
 
 function messageItem(role: 'developer' | 'user', text: string) {

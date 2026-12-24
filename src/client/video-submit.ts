@@ -1,4 +1,4 @@
-import { allowsVideo, record, validId, videoType, VIDEO_MAX_BYTES } from '../shared/contracts.ts'
+import { allowsVideo, record, validId, videoType, VIDEO_MAX_BYTES, type ProviderState } from '../shared/contracts.ts'
 import { decorate } from '../shared/decorate.ts'
 import { request, sessionDirectory, type WebContext } from './adapter.ts'
 
@@ -13,13 +13,17 @@ function hasSink(value: unknown): value is Sink {
 }
 
 /** The shared sink covers Enter, the send button, queue and steer. No separate error UI. */
-export function registerVideoSubmit(ctx: WebContext, chinese: () => boolean, drafts: WeakSet<object>) {
+export function registerVideoSubmit(ctx: WebContext, chinese: () => boolean, providers: () => ProviderState[]) {
   const controller = ctx.get?.('conversation')
   if (!hasSink(controller)) return
   const send = controller.sendSession
   ctx.effect(() => decorate(controller, 'sendSession', async function (this: Sink, ...args) {
     const [session, , ids, , signal] = args
     if (!ids.length) return send.apply(this, args)
+    const { directory } = sessionDirectory(ctx, session.sessionId)
+    const selected = () => record(record(directory?.getSnapshot()).current)
+    const { provider } = selected()
+    if (!providers().some(row => row.enabled && row.provider === provider)) return send.apply(this, args)
     const videos = this.resolveDraftAttachments(ids).flatMap(value => {
       const entry = record(value)
       const file = record(entry.file)
@@ -29,11 +33,10 @@ export function registerVideoSubmit(ctx: WebContext, chinese: () => boolean, dra
     // Re-read for a permission changed in another window; use the selection at submission, not at pick time.
     const rows = await request({ signal })
     signal.throwIfAborted()
-    const { directory } = sessionDirectory(ctx, session.sessionId)
-    const { provider, model } = record(record(directory?.getSnapshot()).current)
+    const current = selected()
+    const { model } = current
     const row = rows.find(row => row.provider === provider)
-    // A generic file on another provider stays generic. An existing video does not silently downgrade on switch.
-    if (!row?.enabled && !videos.some(file => drafts.has(file))) return send.apply(this, args)
+    if (!row?.enabled || current.provider !== provider) return send.apply(this, args)
     if (!validId(model) || !allowsVideo(row, model)) {
       return { kind: 'error', text: chinese() ? '当前模型不支持视频，请切换支持视频的模型'
         : 'The current model does not support videos; switch to a model that does' }

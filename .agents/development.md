@@ -9,9 +9,10 @@
 - [传输](../src/features/transport.ts)在 WS 优先模式使用会话级恢复，显式 WebSocket 和 SSE 固定协议。连接按渠道、端点、凭据、会话、用途及实际握手身份隔离。完成后到达的连接级限额通知可以忽略，其他意外帧淘汰连接。
 - [Web 适配](../src/client/adapter.ts)在 `settings.models.provider-card` 插槽内取得当前行。两个版本没有独立的高级设置插槽，[界面](../src/client/index.ts)用宿主 React Portal 挂载到该行的原生折叠区（新版 FoldSection，旧版 details），跟随编辑器挂载、折叠和草稿协议；卸载断开行内观察器。
 - [状态路由](../src/host/state.ts)按提供商 ID 保存 `enabled`、协议、加速、缓存时长与远程压缩偏好。旧记录缺失 `enabled` 时按关闭处理，改变选项不会隐式开启。关闭或切换协议时按渠道清理连接和传输状态，已提交请求沿用发起时的配置。
-- [推理面板](../src/client/power.ts)通过 `conversation.input.model.options` 为所有当前模型展示，普通档位直接使用会话模型目录的 `select`，不依赖 Codex 渠道。[滑块](../src/client/slider.ts)连续更新位置，跨档时更新预览，松手或滚轮停下后提交一次。[主题适配](../src/client/theme-bridge.ts)只在当前输入框有独立推理入口时挂载，不修改主题文件。
+- [推理面板](../src/client/power.ts)通过 `conversation.input.model.options` 仅为已开启 Codex 模式的当前提供商展示。普通档位使用会话模型目录的 `select`。[滑块](../src/client/slider.ts)连续更新位置，跨档时更新预览，松手或滚轮停下后提交一次。[主题适配](../src/client/theme-bridge.ts)遵循同一条件，不修改主题文件。
 - Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[模型开关](../src/client/persistent.ts)决定面板是否显示 ∞。状态键只含会话、渠道和模型，视频和持续推理标志只用于订阅。点按 ∞ 或越过最高档按住启用，不覆盖普通档位；从 ∞ 拖回时先选档，再退出持续推理。
-- 持续推理使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，确保 WS 增量、断线全量和 SSE 的顺序一致，不作为本地工具执行。
+- 持续推理优先使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，不作为本地工具执行。
+- [时钟兼容](../src/features/persistent.ts)：仅明确拒绝托管时钟、无输出与计量时，按 [Codex 0.180.0](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/time_reminder.rs) 的 `disabled` 档和时间提示重建一次请求。只复用投影，不重新上传附件。运行时按来源、端点、凭据、提供商和模型记忆，独立压缩接口的拒绝不改变正文。`codexWsClock` 记录毫秒值和轮次，重放时重建固定文本，轮内压缩携带截止时间。
 - 会话在 `conversation.input.right` 读取 `modelDirectories` 的当前选择。只在该提供商开启 Codex 模式时显示标记，远程压缩进度订阅还要求启用远程压缩。WS 优先模式通过[状态流](../src/host/status.ts)显示实际传输方式，忽略标题等辅助请求。
 
 ## 视频输入
@@ -35,6 +36,8 @@
 
 ## 远程压缩与缓存
 
+[轮末自动压缩](../src/host/post-turn.ts)对应 [Codex post_turn](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/turn.rs)，`postTurnCompactPercent` 按提供商保存，缺省关闭。仅新完成的正文轮次、最近回答归属及当前渠道/模型均匹配、队列为空且达到阈值时调用 `compactNow`。该宿主接口负责空闲锁、选区与落盘，上游元数据仍用 `auto/post_turn`。新输入、换模、设置变更与卸载取消等待和在途压缩。前台压缩、裁剪和进度订阅均须匹配当前渠道。
+
 `session-id`、`thread-id`、`x-client-request-id` 按版本命名空间、渠道、会话和用途生成稳定的 `cws_` 身份，隔离原生 DSH 的原始会话键，不依赖是否发送 `prompt_cache_key`。`cacheRetention: none` 或模型优先的 `compat.promptCacheKeyMode: disabled` 禁用提示缓存时省略缓存键和选项；启用且指定 `cacheTtl` 时主请求与 V2 传入 `prompt_cache_options.ttl`（`30m` 或 `12h`）。不向标题和单独的 `/compact` 传时长。默认不覆盖上游计费选择。
 
 1. 启用提示缓存且有会话标识时，V2 和 `/responses/compact` 与对话使用同一 `prompt_cache_key`、`session-id`、`thread-id`、工具和开发者前缀。DSH 原生文本摘要与标题仍按用途隔离。独立接口只发送支持的字段，返回窗口按序保留；原样回显的受保护系统头由 DSH 重放一次。
@@ -56,6 +59,7 @@
 - `npm test` 只跑离线测试，包括路由、提供商配置、状态显示、消息投影、续接和打包入口。
 - [协议差分](../tests/codex.compat.mjs)：`npm exec --yes --ignore-scripts --package=@openai/codex@0.180.0 -- dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/codex.compat.mjs --reference`。CLI 使用临时目录和回环上游。按 [Codex 启动预热](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/startup_prewarm.rs) 的两种时序，分别断言就绪首帧及预热首帧的固定预期，再与 CLI 实际轨迹逐帧比较。`compact` 场景检查压缩元数据、同轮路由、检查点全量和随后续接。去掉 `--reference` 后只验证固定预期，无需安装 CLI。
 - [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖已完成工具步骤的压力压缩、短选区保护、重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
+- 轮末压缩与时钟兼容：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --post-turn`。在隔离的 Web 会话中重现 `Unsupported tool type: clock`，检查最终回答、轮末压缩和下一轮检查点。最低版本换成 `0.2.2-rc.5`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
 - 视频专项：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --video`，换成 `0.2.2-rc.5` 复测旧版。需要 WebKit 和本机 FFmpeg（仅生成测试视频）。使用独立工作目录、两种视口与本机模拟 Files、SSE 和 WS，不访问付费模型。

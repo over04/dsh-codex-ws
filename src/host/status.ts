@@ -14,7 +14,7 @@ export function createTransportStatus() {
   // Per-session choices stay in the host, never in the provider defaults or a browser profile.
   const selected = new Map<string, Selection>()
   const remote = new Set<string>()
-  const progress = new Map<ServerResponse, string>()
+  const progress = new Map<ServerResponse, { provider: string; key: string }>()
 
   function persistent(sessionId: string | undefined, provider: string, model: string) {
     const choice = sessionId ? selected.get(sessionId) : undefined
@@ -39,13 +39,13 @@ export function createTransportStatus() {
     }
   }
 
-  function compacting(sessionId: string, id: string) {
-    const key = JSON.stringify([sessionId, id])
+  function compacting(sessionId: string, provider: string, id: string) {
+    const key = JSON.stringify([sessionId, provider, id])
     const publish = (active: boolean) => {
       if (active) remote.add(key)
       else remote.delete(key)
       for (const [res, target] of progress) {
-        if (target === key) res.write('data: ' + active + '\n\n')
+        if (target.key === key) res.write('data: ' + active + '\n\n')
       }
     }
     publish(true)
@@ -69,16 +69,16 @@ export function createTransportStatus() {
     const query = new URLSearchParams(req.url?.split('?')[1])
     const sessionId = query.get('sessionId')
     const compaction = query.get('compaction')
-    if (sessionId && compaction && providers.some(row => row.enabled && row.remoteCompact)) {
-      const key = JSON.stringify([sessionId, compaction])
+    const provider = query.get('provider')
+    const row = providers.find(candidate => candidate.enabled && candidate.provider === provider)
+    if (sessionId && provider && compaction && row?.remoteCompact) {
+      const key = JSON.stringify([sessionId, provider, compaction])
       openStream(res, remote.has(key))
-      progress.set(res, key)
+      progress.set(res, { provider, key })
       res.once('close', () => progress.delete(res))
       return
     }
-    const provider = query.get('provider')
     const model = query.get('model')
-    const row = providers.find(candidate => candidate.enabled && candidate.provider === provider)
     const modes = !!model && query.get('persistent') === '1' && allowsPersistent(row, model)
     const video = !!model && query.get('video') === '1' && allowsVideo(row, model)
     const recovery = row?.transport === 'sse' && query.get('recovery') === '1'
@@ -138,7 +138,12 @@ export function createTransportStatus() {
     }
   }
 
+  function closeProgress(provider: string) {
+    for (const [res, target] of progress) if (target.provider === provider) res.end()
+  }
+
   function reset(provider: string, mode?: ActiveTransport) {
+    closeProgress(provider)
     for (const [key, value] of recent) {
       if (value.provider === provider) recent.delete(key)
     }
@@ -149,7 +154,7 @@ export function createTransportStatus() {
   }
 
   return {
-    observe, reset, resetSession, watch, compacting, persistent, select, revoke, video,
+    observe, reset, resetSession, watch, compacting, closeProgress, persistent, select, revoke, video,
     dispose() {
       selected.clear()
       for (const res of progress.keys()) res.end()

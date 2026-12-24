@@ -9,6 +9,8 @@ import { registerStateRoute } from '../src/host/state.ts'
 import { buildCreateBody, ResponseStreamMapper } from '../src/features/responses.ts'
 import { commitContinuation, continuationBody } from '../src/features/continuation.ts'
 import { remoteSummary } from '../src/features/compact.ts'
+import { interceptedStream } from '../src/features/stream.ts'
+import { createRuntime } from '../src/host/runtime.ts'
 
 const provider = 'custom', model = 'company/demo', sessionId = 'session'
 const route = { provider, model, baseURL: 'https://test.invalid/v1', source: 'dsh', persistent: true, verbosity: '' }
@@ -81,7 +83,16 @@ test('model permissions require opt-in, survive reload, and do not grant session
   assert.equal(state.persistent(routes[0], sessionId, model), false)
   await save(activate)
   await save({ enabled: false })
+  await save({ postTurnCompactPercent: 65 }, 409)
+  await save({ postTurnCompactPercent: '65' }, 400)
   await save({ enabled: true })
+  await save({ postTurnCompactPercent: 65 }, 409)
+  await save({ remoteCompact: true, postTurnCompactPercent: 80 })
+  state = mount()
+  assert.equal(state.preferences(provider).postTurnCompactPercent, 80)
+  assert.equal(state.preferences('other').postTurnCompactPercent, undefined)
+  await save({ postTurnCompactPercent: 0 })
+  assert.equal(state.preferences(provider).postTurnCompactPercent, undefined)
   assert.equal(state.persistent(routes[0], sessionId, model), false)
 })
 
@@ -155,4 +166,85 @@ test('deadline expiry is terminal and never retries or dispatches an unfinished 
   } })
   assert.equal(chunks.at(-1).reason.failure.code, 'REASONING_DEADLINE_EXCEEDED')
   assert.ok(!chunks.some(chunk => chunk.type === 'block-end' && chunk.block.type === 'tool-call'))
+})
+
+test('clock HTTP rejection negotiates once per provider, model and endpoint, without dropping the turn deadline', async t => {
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const requests = []
+  const cfg = { baseURL: route.baseURL, apiKey: 'fixture' }
+  const { runtime } = createRuntime({}, cfg)
+  const resolve = (id = provider, name = model) => runtime({ provider: id }, { transport: 'sse', fast: 'disabled' }, true, name)
+  const projection = { profile, imageLimits: () => ({}) }
+  const send = async (messages, turn = 'one') => {
+    const assembler = new BlockAssembler()
+    for await (const chunk of interceptedStream({ ...scope, messages }, resolve, projection, undefined, undefined, turn)) assembler.push(chunk)
+    return assembler
+  }
+  const checkpoint = { type: 'compaction', encrypted_content: 'cipher' }
+  globalThis.fetch = async (_, init) => {
+    const payload = JSON.parse(init.body)
+    requests.push(payload)
+    if (payload.tools?.some(t => t.type === 'clock')) return Response.json({ error: { message: 'Unsupported tool type: clock' } }, { status: 400 })
+    const output = payload.input.at(-1).type === 'compaction_trigger' ? [checkpoint] : [call]
+    return new Response('data: ' + JSON.stringify(completed(output)) + '\n\n')
+  }
+  const first = await send([task])
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].tool_choice, undefined)
+  assert.equal(requests[1].tools, undefined)
+  const clock = first.replayState.response.codexWsClock
+  assert.equal(clock.deadline - clock.now, 86_400_000)
+  assert.equal((await resolve('other')).settings.localClock, false)
+  assert.equal((await resolve(provider, 'other')).settings.localClock, false)
+  const history = [task, first.message({ provider, model, replayState: first.replayState }), result]
+  const next = await send(history)
+  assert.equal(requests.length, 3)
+  assert.deepEqual(requests[2].input[1], requests[1].input[1])
+  assert.equal(next.replayState.response.codexWsClock.deadline, clock.deadline)
+  const { summary } = await remoteSummary((await resolve()).settings, { ...scope, messages: history }, projection, undefined, 'one')
+  assert.equal(requests.at(-1).reasoning.effort, 'disabled')
+  const restored = await send([{ role: 'user', source: { kind: 'compact-checkpoint' }, content: summary }])
+  assert.equal(restored.replayState.response.codexWsClock.deadline, clock.deadline)
+  cfg.baseURL = 'https://elsewhere.invalid/v1'
+  assert.equal((await resolve()).settings.localClock, false)
+})
+
+test('a rejected hosted clock is negotiated for V2 or standalone without replaying a rejected trigger', async t => {
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const settings = { ...route, transport: 'sse', sseUrl: route.baseURL + '/responses', apiKey: 'fixture', streamIdleTimeoutMs: 3000 }
+  const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
+  for (const standalone of [true, false]) {
+    const requests = []
+    globalThis.fetch = async (url, init) => {
+      const body = JSON.parse(init.body)
+      requests.push({ url, body })
+      if (standalone && !url.endsWith('/compact')) return Response.json({ error: { message: 'unsupported compaction_trigger' } }, { status: 400 })
+      if (body.tools?.some(t => t.type === 'clock')) return Response.json({ error: { message: 'Unsupported tool type: clock' } }, { status: 422 })
+      return standalone ? Response.json({ output: [checkpoint] }) : new Response('data: ' + JSON.stringify(completed([checkpoint])) + '\n\n')
+    }
+    const { summary } = await remoteSummary(settings, { ...scope, messages: [task], tools: [{ name: 'add' }] }, { profile })
+    assert.equal(summary[0].codexWs.output.at(-1).encrypted_content, 'opaque')
+    assert.equal(requests.length, standalone ? 3 : 2)
+    assert.equal(requests.at(-1).url.endsWith('/compact'), standalone)
+    assert.deepEqual(requests.at(-1).body.tools.map(t => t.type), ['function'])
+    assert.equal(requests.at(-1).body.reasoning.effort, 'disabled')
+  }
+})
+
+test('unrelated, ambiguous and metered failures never negotiate a clock retry', async t => {
+  const original = globalThis.fetch
+  t.after(() => { globalThis.fetch = original })
+  const rejection = { error: { message: 'Unsupported tool type: clock' } }
+  const settings = { ...route, transport: 'sse', sseUrl: route.baseURL + '/responses', apiKey: 'test', streamIdleTimeoutMs: 3000 }
+  for (const [status, data] of [[400, { ...rejection, usage: { input_tokens: 1 } }], [403, rejection],
+    [400, { error: { message: 'Unsupported tool type: video_read' } }], [400, { ...rejection, output: [call] }]]) {
+    let calls = 0
+    globalThis.fetch = async () => { calls++; return Response.json(data, { status }) }
+    const chunks = await Array.fromAsync(interceptedStream({ ...scope, messages: [task] }, async () => ({ settings, transport: 'sse' }), {}))
+    assert.equal(chunks.at(-1).reason.kind, 'error')
+    assert.equal(calls, 1)
+  }
 })

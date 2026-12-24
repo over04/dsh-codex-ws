@@ -137,8 +137,8 @@ function finishTool(session, pending = false) {
   session.surface.nodes.push(assistant.seq, result.seq)
   session.append('step/end', step)
 }
-async function enable(remoteCompact, transport = 'sse', enabled = true) {
-  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact })
+async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent) {
+  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact, postTurnCompactPercent })
   const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
   await handler({ method: 'POST', on(name, fn) {
     if (name === 'data') fn(Buffer.from(data))
@@ -147,10 +147,11 @@ async function enable(remoteCompact, transport = 'sse', enabled = true) {
   assert.equal(res.statusCode, 200, JSON.stringify(res.body))
   assert.equal(res.body.providers.find(p => p.provider === 'relay').remoteCompact, remoteCompact)
   assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, false)
+  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').postTurnCompactPercent, undefined)
 }
 function watchProgress(sessionId, compaction) {
   const data = []
-  const url = '/codex-ws/state?' + new URLSearchParams({ sessionId, compaction })
+  const url = '/codex-ws/state?' + new URLSearchParams({ sessionId, provider: 'relay', compaction })
   const res = { setHeader() {}, once() {}, end() {}, write(chunk) { data.push(chunk.trim().slice(6)) } }
   return handler({ method: 'GET', headers: { accept: 'text/event-stream' }, url }, res).then(() => data)
 }
@@ -277,6 +278,56 @@ try {
     }
     assert.equal(scoped.session.surface.nodes.length, kind === 'explicit' ? 4 : 2)
   }
+  // Finish a real preset-backed idle transaction. Never wake an Agent for compaction.
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const fire = async (tokens, provider = 'relay', kind = 'completed', queued = false) => {
+    const { session, runMaintenance } = owner()
+    const source = { ...config, replayState: { response: { codexWsPath: 'sse' } } }
+    Object.assign(session.eventAt(3), { type: 'assistant/message', data: { turn: 1, message: { ...text('assistant', 'done'), source } } })
+    session.tokens = tokens
+    Object.assign(second.agent, { session, runMaintenance, status: 'idle', model: { current: () => ({ ...config, provider }) },
+      inbox: { nextTurn: queued ? [{}] : [], nextStep: [] } })
+    ctx.emit('session/event', session, session.append('turn/end', { turn: 1, reason: { kind } }))
+    await tick()
+    return session
+  }
+  const idleBefore = requests.length
+  await fire(116000)
+  await enable(true, 'sse', true, 65)
+  await fire(83199)
+  await fire(110000, 'relay', 'aborted')
+  await fire(110000, 'relay', 'completed', true)
+  const switched = await fire(110000, 'other-relay')
+  await engine.summarize({}, second.agent)
+  pruner.pruneSession(switched)
+  assert.deepEqual([native, pruned, requests.length], [5, 5, idleBefore], 'stale header does not route a switched Agent')
+  replies.push(stream(completed([checkpoint])))
+  const post = await fire(83200)
+  await tick()
+  assert.equal(requests.length, idleBefore + 1)
+  assert.equal(post.surface.replaceGeneration, 1)
+  assert.equal(post.eventAt(post.seq - 1).type, 'compaction/end')
+  assert.equal(post.eventAt(3).data.message.content[0].text, 'done')
+  const meta = JSON.parse(requests.at(-1).body.client_metadata['x-codex-turn-metadata'])
+  assert.equal(meta.compaction.phase, 'post_turn')
+  assert.equal(meta.compaction.trigger, 'auto')
+  for (const reason of ['inbox', 'switch', 'setting']) {
+    const delayed = Promise.withResolvers()
+    replies.push(delayed.promise)
+    const interrupted = await fire(90000)
+    assert.equal(interrupted.eventAt(interrupted.seq - 1).type, 'compaction/start')
+    if (reason === 'setting') await enable(false)
+    else ctx.emit('session/event', interrupted, interrupted.append(reason === 'switch' ? 'model/selection' : 'agent/inbox/spliced', {}))
+    await tick()
+    assert.equal(interrupted.eventAt(interrupted.seq - 1).type, 'compaction/end')
+    delayed.resolve(stream(completed([checkpoint])))
+    await tick()
+    assert.equal(interrupted.surface.replaceGeneration, 0)
+  }
+  await enable(true, 'sse', true, 0)
+  delete second.agent.model
+  delete second.agent.session
+  assert.equal(replies.length, 0)
   // Real /compact excludes the final answer even with retainTokens=0. The WS
   // continuation may use it as context, but the durable span must not grow.
   await enable(true, 'websocket')

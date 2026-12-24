@@ -1,5 +1,6 @@
 import type { HostContext } from './context.ts'
 import type { SocketPool } from '../features/transport.ts'
+import { poolKey } from '../features/continuation.ts'
 import { resolveSettings, hasOverride } from './config.ts'
 import { eligibleProviderRoutes, type Route } from './providers.ts'
 import { record, type Preferences } from '../shared/contracts.ts'
@@ -47,10 +48,18 @@ export function createRuntime(ctx: HostContext, config: unknown, socketPool?: So
   }
 
   // Only the selected route resolves a credential, and only when making a request.
-  const runtime = async (route: Route, { transport, fast, cacheTtl }: Preferences, persistent = false) => {
+  const localClocks = new Set<string>()
+  const runtime = async (route: Route, { transport, fast, cacheTtl }: Preferences, persistent = false, model?: string) => {
     const provider = hasOverride(config) ? {} : await inheritedProvider(route)
     const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, cacheTtl, persistent, socketPool }
-    return { settings, transport }
+    if (!persistent || !model) return { settings, transport }
+    // Credential, endpoint, provider and model are all part of the capability key.
+    const key = poolKey(settings, undefined, route.provider, undefined, model)
+    const rememberLocalClock = () => {
+      if (localClocks.size >= 256) localClocks.delete(localClocks.values().next().value ?? '')
+      localClocks.add(key)
+    }
+    return { transport, settings: { ...settings, localClock: localClocks.has(key), rememberLocalClock } }
   }
 
   return { eligibleRoutes, runtime }

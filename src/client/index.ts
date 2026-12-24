@@ -138,6 +138,7 @@ window.__ModuleLoader__?.load({
               onClick: () => { if (selected !== value) change(value) },
             }, names[value]))))
       const name = zh ? 'Codex 模式' : 'Codex mode'
+      const thresholds = { off: 0, '65': 65, '80': 80 } as const
       return h(AdvancedMount, { renderModel: row.enabled ? renderModel : undefined }, h('div', { className: 'dsh-codex-ws', 'aria-busy': pending },
         h('style', null, styles),
         h('button', { className: 'mode', type: 'button', role: 'switch', 'aria-label': name,
@@ -156,7 +157,14 @@ window.__ModuleLoader__?.load({
           }, row.remoteCompact ? 'on' : 'off', value => save({ remoteCompact: value === 'on' })),
           group(zh ? '提示缓存时长' : 'Prompt cache duration', CACHE_TTLS, {
             default: zh ? '默认' : 'Default', '30m': zh ? '30 分钟' : '30 min', '12h': zh ? '12 小时' : '12 hr',
-          }, row.cacheTtl ?? 'default', cacheTtl => save({ cacheTtl }), row.cacheDisabled)),
+          }, row.cacheTtl ?? 'default', cacheTtl => save({ cacheTtl }), row.cacheDisabled),
+          row.remoteCompact && group(zh ? '轮末自动压缩' : 'Post-turn compaction', ['off', '65', '80'] as const, {
+            off: zh ? '禁用' : 'Off', '65': '65%', '80': '80%',
+          }, row.postTurnCompactPercent === 65 ? '65' : row.postTurnCompactPercent === 80 ? '80' : 'off',
+          value => save({ postTurnCompactPercent: thresholds[value] })),
+          row.remoteCompact && h('div', { style: { alignSelf: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
+            zh ? '回复结束且会话空闲时，若上下文占用达到所选比例，自动发起远程压缩。'
+              : 'When a reply finishes and the session is idle, compact remotely if context usage reaches this threshold.')),
         error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 
@@ -214,40 +222,39 @@ window.__ModuleLoader__?.load({
       const choice = sessionId && validId(provider) && validId(model) ? { sessionId, provider, model } : undefined
       const row = providers.find(item => item.provider === provider && item.enabled)
       const allowPersistent = !!choice && allowsPersistent(row, choice.model)
-      return { row, choice, snapshot, allowPersistent, providers }
+      return { row, choice, snapshot, allowPersistent }
     }
 
     function TransportStatus(props: StatusProps) {
-      const { row, choice, snapshot, allowPersistent, providers } = useSelected(props)
-      if (!choice) return null
-      const fixed = row?.transport !== 'auto' ? row?.transport : undefined
+      const { row, choice, snapshot, allowPersistent } = useSelected(props)
+      if (!choice || !row) return null
+      const fixed = row.transport !== 'auto' ? row.transport : undefined
       const video = allowsVideo(row, choice.model)
       const query = modeKey(choice)
-      // The theme has a separate effort popup even for providers with no Codex route.
       return h(React.Fragment, null,
-        row && (fixed && !allowPersistent && !video ? h(Badge, { active: fixed })
-          : h(LiveStatus, { key: query, query, modes: allowPersistent, video, fixed })),
-        h('style', null, videoBadgeStyle(providers)),
+        fixed && !allowPersistent && !video ? h(Badge, { active: fixed })
+          : h(LiveStatus, { key: query, query, modes: allowPersistent, video, fixed }),
+        h('style', null, videoBadgeStyle([row])),
         h(controls.ThemeBridge, { key: 'panel:' + query, choice, snapshot, allowPersistent, selectEffort: props.selectEffort, locked: false }))
     }
 
     function ModelOption(props: MenuProps) {
       const { locked, reportFailure, selectEffort } = props
-      const { choice, snapshot, allowPersistent } = useSelected(props)
-      if (!choice) return null
+      const { row, choice, snapshot, allowPersistent } = useSelected(props)
+      if (!choice || !row) return null
       return h(controls.Option, { key: JSON.stringify(choice), choice, locked, reportFailure, snapshot, selectEffort, allowPersistent })
     }
 
     return {
       inject: ['slots', 'remote', 'remote.workspaceFiles', 'modelDirectories', 'conversation', 'sessions'],
       apply(ctx) {
-        const drafts = new WeakSet<object>()
-        registerVideoSubmit(ctx, chinese, drafts)
+        registerVideoSubmit(ctx, chinese, store.getSnapshot)
         registerVideoAttachments(ctx, React, (node, target, key) => require('react-dom').createPortal(node, target, key),
-          chinese, sessionId => !!useSelected(sessionDirectory(ctx, sessionId)).row, drafts)
+          chinese, sessionId => !!useSelected(sessionDirectory(ctx, sessionId)).row)
         registerViews(ctx, ProviderCard, TransportStatus, ModelOption, store.refresh)
         registerProgress(ctx.slots, React, chinese, function useRemoteEnabled(sessionId) {
-          return useSelected(sessionDirectory(ctx, sessionId)).row?.remoteCompact === true
+          const { row } = useSelected(sessionDirectory(ctx, sessionId))
+          return row?.remoteCompact ? row.provider : undefined
         })
       },
     }

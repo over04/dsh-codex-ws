@@ -4,6 +4,7 @@ import { eventError, eventUsage, failureStatus, hasResponseWork, isLifecycle, is
   terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
 import { isRecord, record, type ActiveTransport, type Fields, type RecoveryListener, type Transport } from '../shared/contracts.ts'
 import type { Settings } from '../host/config.ts'
+import { ClockRejected, clockRejected } from './persistent.ts'
 import { providerHeaders } from '../host/attribution.ts'
 import { handshake, networkCode } from './handshake.ts'
 import { RetryBudget, TransportError, checkAbort, httpFailure, requestRetryDelay, resetError, transientEvent, waitForRetry } from './recovery.ts'
@@ -797,6 +798,10 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
           work = hasResponseWork(event)
           if (work || terminal) attempt.onRecovery?.(null)
         }
+        if (!work && terminal === 'failed' && settings.persistent &&
+            clockRejected(body, eventError(event).message ?? event.message, failureStatus(event))) {
+          throw new ClockRejected()
+        }
         if (auto && !work && terminal === 'failed') {
           const error = transientEvent(event)
           if (error) throw error
@@ -809,6 +814,9 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
     } catch (error) {
       checkAbort(signal)
       if (!(error instanceof TransportError) || work || error.workStarted || ended) throw error
+      if (settings.persistent && error.phase === 'request' && clockRejected(body, error.message, error.status)) {
+        throw new ClockRejected()
+      }
       if (transport === 'websocket') {
         // Explicit WS preserves the original opt-in contract: only a refused
         // continuation gets one full reconstruction; DSH owns other retries.

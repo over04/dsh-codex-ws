@@ -51,7 +51,7 @@ function timestamps(row: HTMLElement): Seek[] {
 }
 
 export function registerVideoTimeline(ctx: WebContext, React: typeof import('react'), chinese: () => boolean, portal: Portal,
-  Player: ComponentType<{ name: string; src: string; start: number; close: () => void }>) {
+  Player: ComponentType<{ name: string; src: string; start: number; close: () => void }>, useEnabled: (id?: string) => boolean) {
   const { createElement: h, useLayoutEffect, useRef, useMemo, useState } = React
   function Timeline(props: Tail) {
     const { sessionId, seq, turn } = props
@@ -86,5 +86,6 @@ export function registerVideoTimeline(ctx: WebContext, React: typeof import('rea
         src: 'codex-ws/video?' + new URLSearchParams({ sessionId, message: player.message, index: String(player.index) }) }))
   }
   const name = 'conversation.chat.turnTail'
-  ctx.slots.inject(name, () => ctx.slots.register({ name, id: 'codex-ws-video-reads', order: 90 }, Timeline))
+  ctx.slots.inject(name, () => ctx.slots.register<Tail>({ name, id: 'codex-ws-video-reads', order: 90 },
+    props => useEnabled(props.sessionId) ? h(Timeline, props) : null))
 }

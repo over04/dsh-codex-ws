@@ -7,6 +7,7 @@ import { answerBinding, fingerprint } from './continuation.ts'
 import type { CompactionKind } from './routing.ts'
 import { providerFailure, safeMessage, usageOf } from './failure.ts'
 import { replayBlocks, timingItem } from './replay.ts'
+import { clockRejected, codexClockBody, readClock, useLocalClock } from './persistent.ts'
 import { buildCreateBody, projectOptions, systemText, type Projection } from './responses.ts'
 import { requestHeaders, runTransport, TransportError, type RequestPath } from './transport.ts'
 import { eventError, eventUsage, hasResponseWork, nonempty, terminalType, type CreateBody } from './wire.ts'
@@ -43,8 +44,11 @@ function continuationTail(settings: Settings, { provider, model }: GenerateOptio
   if (!responseId || response.stopReason !== 'stop') return
   const { body } = buildCreateBody(settings, { provider, model, messages: [answer] }, { transport: settings.transport })
   if (!body.input.some(item => item.role === 'assistant')) return
+  // The local time reminder belonged to the sampled input, not the response.
+  const original = settings.localClock && readClock(response.codexWsClock)
+    ? { ...prefix, input: [...prefix.input, body.input[0]] } : prefix
   const bound = typeof response.codexWsBinding === 'string' &&
-    response.codexWsBinding === answerBinding(settings, provider, prefix, responseId, answer.content, blocks)
+    response.codexWsBinding === answerBinding(settings, provider, original, responseId, answer.content, blocks)
   return { responseId, items: body.input, bound }
 }
 
@@ -129,7 +133,13 @@ async function standalone(settings: Settings, body: CreateBody, head: string | u
     body: JSON.stringify({ model, input, tools, reasoning, service_tier, prompt_cache_key }),
   })
   if (!response.ok) {
-    await response.body?.cancel()
+    if (settings.persistent && !settings.localClock && [400, 422].includes(response.status)) {
+      const failure = record(await response.json().catch(() => null))
+      if (!hasResponseWork({ ...failure, type: 'error' }) && clockRejected(body, record(failure.error).message, response.status)) {
+        // A standalone endpoint can reject this tool even if the chat endpoint accepts it.
+        return standalone({ ...settings, localClock: true }, codexClockBody(body), head, signal, requestId, provider, sessionId)
+      }
+    } else await response.body?.cancel()
     throw Error(`Codex /responses/compact: HTTP ${response.status}`)
   }
   const result = record(await response.json().catch(() => null))
@@ -143,10 +153,17 @@ async function standalone(settings: Settings, body: CreateBody, head: string | u
 export async function remoteSummary(settings: Settings, options: GenerateOptions, projection: Projection,
   answer?: Message, turnKey?: string, plan: CompactionPlan = {}) {
   if (settings.configurationError) throw Error(settings.configurationError)
-  const { provider, model } = options
   // Both remote paths belong to the conversation. Only clear the auxiliary
   // purpose on this copy: native DSH summaries still have a separate cache key.
   const projected = await projectOptions({ ...options, purpose: undefined }, projection, settings)
+  const summarize = (config: Settings) => compactProjected(config, options, projected, projection, answer, turnKey, plan)
+  try { return await summarize(settings) }
+  catch (error) { return summarize(useLocalClock(settings, error)) }
+}
+
+async function compactProjected(settings: Settings, options: GenerateOptions, projected: Awaited<ReturnType<typeof projectOptions>>,
+  projection: Projection, answer: Message | undefined, turnKey: string | undefined, plan: CompactionPlan) {
+  const { provider, model } = options
   const userItems: Fields[] = []
   const request = buildCreateBody(settings, projected, { transport: settings.transport, profile: projection.profile, userItems })
   const { body, requestId, window } = request
@@ -179,7 +196,7 @@ export async function remoteSummary(settings: Settings, options: GenerateOptions
   }
   const route = { provider, model, baseURL: settings.baseURL, source: settings.source }
   const usage = usageOf(result.usage)
-  const summary = [checkpointBlock(route, result.output, result.requestPath, window + 1, result.coveredAnswer)]
+  const summary = [checkpointBlock(route, result.output, result.requestPath, window + 1, result.coveredAnswer, request.previousClock)]
   if (plan.selectionTokens !== undefined && hiddenTokens(result.output) + textTokens(summary[0].text) >= plan.selectionTokens) {
     throw Error('Codex 加密检查点已达到原选区大小，保留原历史')
   }
