@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os'
 import { join, dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { resolveSettings } from '../src/host/config.ts'
-import { mountSocketPool, runTransport } from '../src/features/transport.ts'
+import { mountSocketPool, prewarmSession, runTransport } from '../src/features/transport.ts'
+import { buildCreateBody } from '../src/features/responses.ts'
 import { remoteSummary } from '../src/features/compact.ts'
 import { interceptedStream } from '../src/features/stream.ts'
 import { promptCacheKey } from '../src/features/routing.ts'
@@ -188,6 +189,8 @@ async function compactPlugin(settings) {
   const base = { sessionId: 'local', provider: 'test', model: 'gpt-6.3-astra', signal: AbortSignal.timeout(15000) }
   const text = text => [{ type: 'text', text }]
   const system = { role: 'system', content: text('Stable prefix') }
+  const initial = buildCreateBody(settings, { ...base, messages: [system] }, { transport: 'auto' })
+  await prewarmSession(settings, { ...base, ...initial })
   const messages = [system, { role: 'user', id: 'u', source: { kind: 'user' }, content: text(prompt) }]
   const step = async i => {
     const response = await Array.fromAsync(interceptedStream({ ...base, messages },
@@ -208,10 +211,13 @@ async function plugin(prewarm = false) {
   try {
     const settings = { ...resolveSettings({ baseURL, apiKey: 'local-fixture', prewarm, streamMaxRetries: 2, requestMaxRetries: requestRetries() }), socketPool: sockets.pool }
     if (scenario === 'compact') return await compactPlugin({ ...settings, transport: 'auto' })
-    const response = await Array.fromAsync(runTransport(settings, 'auto', { sessionId: 'local', provider: 'test',
+    const startup = { sessionId: 'local', provider: 'test', requestId: 'offline', signal: AbortSignal.timeout(15000),
+      body: { model: 'gpt-5.4', prompt_cache_key: promptCacheKey('local', undefined, 'test'),
+        input: [{ role: 'developer', content: 'Local test' }] } }
+    await prewarmSession(settings, startup)
+    const response = await Array.fromAsync(runTransport(settings, 'auto', { ...startup,
       onRecovery: status => { if (status?.kind === 'network') restore() },
-      requestId: 'offline', signal: AbortSignal.timeout(15000), body: { model: 'gpt-5.4', prompt_cache_key: promptCacheKey('local', undefined, 'test'),
-        input: [{ role: 'developer', content: 'Local test' }, { role: 'user', content: prompt }] } }))
+      body: { ...startup.body, input: [...startup.body.input, { role: 'user', content: prompt }] } }))
     assert.equal(response.at(-1)?.response.id, 'resp_test')
   } finally { sockets.dispose() }
 }

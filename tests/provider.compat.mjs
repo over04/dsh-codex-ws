@@ -54,12 +54,18 @@ try {
   disposers.push(llm.registerConfigurableProviders([{
     provider, settingsNs: 'llm-pi-ai', settingsPath: ['providers', provider], displayName: 'Demo relay',
   }]))
+  const system = { ...user('Startup prefix'), role: 'system' }
+  const prompt = { assemble: async () => ({ tools, contexts: [{ text: 'not sent' }],
+    ...(host('@deepseek-ai/dsh-llm/package.json').version.startsWith('0.2.')
+      ? { sections: [{ text: 'Startup {{word}}' }], variables: { word: 'prefix' } }
+      : { systemUpdates: () => [{ message: system }] }) }) }
   apply({
     llm, on: (name, listener) => disposers.push(ctx.on(name, listener)),
     effect: (setup, label) => disposers.push(ctx.effect(setup, label)),
     webServer: { register(route) { handler = route.handler; return () => {} } },
     settings: { describe: () => [{ ns: 'llm-pi-ai', value: { providers: { [provider]: profile } } }] },
-    get: name => name === 'credentials' ? { resolve: async ref => ref === 'RELAY_KEY' ? { value: key } : undefined } : undefined,
+    get: name => name === 'systemPrompt' ? prompt
+      : name === 'credentials' ? { resolve: async ref => ref === 'RELAY_KEY' ? { value: key } : undefined } : undefined,
   }, { transport: 'websocket' })
 
   const configure = async patch => {
@@ -234,9 +240,32 @@ try {
   assert.equal(requests.at(-1).body.reasoning.effort, 'high')
   assert.deepEqual(requests.at(-1).body.tools.map(t => t.type), ['function'])
   assert.equal(requests.at(-1).body.input.some(item => item.type === 'reasoning_deadline'), false)
+  // Exercise the actual plugin registration, prepared call and idle WS handoff on loopback.
+  await configure({ transport: 'auto', fast: 'disabled' })
+  const sessionId = 'startup-test'
+  const agent = { session: { id: sessionId }, status: 'idle', model: { current: () => ({ provider, model }) },
+    inbox: { nextTurn: [], nextStep: [] } }
+  const warmed = Promise.withResolvers()
+  actions.push(socket => { send(completed('warm-ready', []))(socket); warmed.resolve() },
+    send(completed('real-turn', [message('answer')])))
+  await ctx.serial('agent/created', { agent, source: 'startup' })
+  const timeout = setTimeout(() => warmed.reject(new Error('missing startup WS frame')), 4000)
+  try { await warmed.promise } finally { clearTimeout(timeout) }
+  const before = requests.at(-1)
+  assert.equal(before.body.generate, false)
+  assert.deepEqual(before.body.input, [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Startup prefix' }] }])
+  agent.status = 'running'
+  const firstTurn = await run([system, user('actual user prompt')], { sessionId })
+  assert.equal(firstTurn.finish.kind, 'stop')
+  assert.equal(requests.at(-1).socket, before.socket)
+  assert.equal(requests.at(-1).body.previous_response_id, 'warm-ready')
+  assert.equal(requests.at(-1).body.prompt_cache_key, before.body.prompt_cache_key)
+  assert.equal(requests.at(-1).body.input.length, 1)
+  assert.equal(requests.at(-1).body.input[0].role, 'user')
+  await ctx.serial('agent/disposed', { agent })
   await mode(false)
   assert.equal(await bypass(), 'native')
-  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'llm/stream, tool/metadata recovery, key rotation, speed tiers, metered retry guard and Persistent passed')
+  console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'startup prewarm, llm/stream, tool/metadata recovery, key rotation, speed tiers, metered retry guard and Persistent passed')
 } finally {
   for (const dispose of disposers.reverse()) await dispose()
   for (const socket of connections) socket.terminate()

@@ -3,7 +3,8 @@ import { closeSession, type SocketPool } from '../features/transport.ts'
 
 // A saved thread can be unloaded and opened again with the same id. Keep its
 // cache identity, but never inherit a disposed model client's fallback or socket.
-export function bindClients(ctx: HostContext, pool: SocketPool, lifetime: AbortSignal, reset: (id: string) => void) {
+export function bindClients(ctx: HostContext, pool: SocketPool, lifetime: AbortSignal, reset: (id: string) => void,
+  startup?: (agent: PresetAgent, signal: AbortSignal) => Promise<void>) {
   const clients = new Map<string, { agent: PresetAgent; controller: AbortController }>()
   function release(id: string) {
     clients.get(id)?.controller.abort()
@@ -18,7 +19,19 @@ export function bindClients(ctx: HostContext, pool: SocketPool, lifetime: AbortS
     clients.set(id, { agent, controller: new AbortController() })
     pool.owners.set(id, new WeakRef(agent))
   }
-  ctx.on('agent/created', ({ agent }) => bind(agent))
+  ctx.on('agent/created', ({ agent, source, signal }) => {
+    bind(agent)
+    const client = agent.session?.id && clients.get(agent.session.id)
+    if (!startup || !client || (source !== 'startup' && source !== 'clear')) return
+    const active = AbortSignal.any([lifetime, client.controller.signal, ...(signal ? [signal] : [])])
+    // Never block agent creation. Give already queued input priority over speculation.
+    const start = setImmediate(() => {
+      active.removeEventListener('abort', cancel)
+      if (!active.aborted) void startup(agent, active).catch(() => {})
+    })
+    const cancel = () => clearImmediate(start)
+    active.addEventListener('abort', cancel, { once: true })
+  })
   ctx.on('agent/disposed', ({ agent }) => {
     const id = agent.session?.id
     if (id && clients.get(id)?.agent === agent) release(id)

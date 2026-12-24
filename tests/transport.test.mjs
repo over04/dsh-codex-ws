@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test, afterEach } from 'node:test'
-import { closeIdleSockets, closeSession, mountSocketPool, runTransport, sseEvents } from '../src/features/transport.ts'
+import { closeIdleSockets, closeSession, mountSocketPool, prewarmSession, runTransport, sseEvents } from '../src/features/transport.ts'
 import { remoteSummary } from '../src/features/compact.ts'
 import { buildCreateBody, promptCacheKey } from '../src/features/responses.ts'
 import { interceptedStream } from '../src/features/stream.ts'
 import { resolveSettings } from '../src/host/config.ts'
+import { prepareStartup } from '../src/host/prewarm.ts'
 
 const settings = { ...resolveSettings({ baseURL: 'https://relay.invalid/v1', apiKey: 'test-only' }),
   fast: 'disabled', connectTimeoutMs: 80, streamIdleTimeoutMs: 100 }
@@ -810,6 +811,123 @@ test('switching a provider to SSE leaves other providers and their continuations
   assert.deepEqual(seen, ['websocket'])
 })
 
+const startupOnly = { ...req, body: { model: 'test', prompt_cache_key: thread, input: [{ role: 'developer', content: 'rules' }] } }
+const ready = { ...req, body: { ...startupOnly.body, input: [...startupOnly.body.input, ...req.body.input] } }
+const warmDone = { type: 'response.completed', response: { id: 'warmed', output: [] } }
+
+test('ready input wins an opening startup handshake and does not wait for a speculative frame', async () => {
+  install(deliver(snapshot('r1', 'ok')))
+  const starting = prewarmSession(settings, startupOnly)
+  await Promise.all([starting, run(ready)])
+  assert.equal(connections.length, 1)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].body.generate, undefined)
+  assert.deepEqual(sent[0].body.input, ready.body.input)
+  await prewarmSession(settings, startupOnly)
+  assert.equal(connections.length, 1)
+})
+
+test('once prewarm has committed, the consumer waits for the same socket and never warms a reconnect', async () => {
+  const sentWarm = Promise.withResolvers()
+  install(s => sentWarm.resolve(s), deliver(snapshot('r1', 'ok')), deliver(snapshot('r2', 'again')))
+  const starting = prewarmSession(settings, startupOnly)
+  const socket = await sentWarm.promise
+  const pending = run(ready)
+  await new Promise(setImmediate)
+  assert.equal(sent.length, 1)
+  assert.equal(connections.length, 1)
+  socket.message(warmDone)
+  await Promise.all([starting, pending])
+  assert.equal(sent[1].body.previous_response_id, 'warmed')
+  assert.deepEqual(sent[1].body.input, req.body.input)
+  socket.close()
+  await prewarmSession(settings, startupOnly)
+  await run(ready)
+  assert.equal(sent.length, 3)
+  assert.equal(sent[2].body.generate, undefined)
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  assert.deepEqual(sent[2].body.input, ready.body.input)
+})
+
+test('an edited developer prefix cannot reuse the prewarm ID or turn state', async () => {
+  install(deliver({ type: 'response.metadata', headers: { 'x-codex-turn-state': 'warm-only' } }, warmDone),
+    deliver(snapshot('r1', 'ok')))
+  await prewarmSession(settings, startupOnly)
+  const input = [{ role: 'developer', content: 'changed' }, ...req.body.input]
+  await run({ ...ready, body: { ...ready.body, input } })
+  assert.equal(sent[1].body.previous_response_id, undefined)
+  assert.equal(sent[1].body.client_metadata['x-codex-turn-state'], undefined)
+  assert.deepEqual(sent[1].body.input, input)
+})
+
+test('speculation is limited to idle, cache-enabled, WS-first startup prefixes', async () => {
+  install()
+  for (const extra of [{ prewarm: false }, { transport: 'sse' }, { transport: 'websocket' }, { persistent: true }]) {
+    await prewarmSession({ ...settings, ...extra }, startupOnly)
+  }
+  for (const item of [ready, { ...startupOnly, window: 1 }, { ...startupOnly, purpose: 'title' },
+    { ...startupOnly, body: { input: startupOnly.body.input } }]) await prewarmSession(settings, item)
+  await prewarmSession(settings, startupOnly, () => false)
+  assert.equal(connections.length, 0)
+})
+
+test('disposal aborts a pending prewarm and cannot seed a reopened session', async () => {
+  const sentWarm = Promise.withResolvers()
+  install(s => sentWarm.resolve(s), deliver(snapshot('r1', 'ok')))
+  const { pool, dispose } = mountSocketPool()
+  const cfg = { ...settings, socketPool: pool }
+  const starting = prewarmSession(cfg, startupOnly)
+  const socket = await sentWarm.promise
+  closeSession(pool, req.sessionId)
+  await starting
+  assert.equal(socket.readyState, 3)
+  assert.equal(pool.idle.size, 0)
+  await Array.fromAsync(runTransport(cfg, 'auto', ready))
+  assert.equal(sent[1].body.previous_response_id, undefined)
+  dispose()
+})
+
+test('the host warms scoped system instructions only, reuses the matching ID and preserves TTL options', async () => {
+  const selection = { provider: 'a', model: 'custom', reasoningEffort: 'max' }
+  const agent = { model: { current: () => selection }, session: { id: 'same' }, status: 'idle',
+    inbox: { nextTurn: [], nextStep: [] } }
+  const prefs = { enabled: true, transport: 'auto', cacheTtl: '30m' }
+  const route = { provider: 'a', profile: {} }
+  const state = { preferences: () => prefs, routes: () => [route], persistent: () => false }
+  const tools = [{ name: 'tool', parameters: { type: 'object' } }]
+  const cfg = { ...settings, cacheTtl: prefs.cacheTtl }
+  const config = { ...selection, maxTokens: 512 }
+  const services = { systemPrompt: { assemble: async ({ scope, toolSet }) => {
+    assert.equal(scope, agent)
+    assert.ok(toolSet)
+    return { tools, contexts: [{ text: 'not-for-prewarm' }], systemUpdates: () => [
+      { message: { role: 'system', content: [{ type: 'text', text: 'rules' }] } },
+    ] }
+  } }, tools: { resolve: async () => ({ dispose() { released++ } }) } }
+  let released = 0
+  const host = { get: key => services[key], llm: { prepareCall: async () => ({ config }) } }
+  const start = (raw = {}) => prepareStartup(host, raw, state, async () => ({ settings: cfg, transport: 'auto' }),
+    agent, new AbortController().signal)
+  install(deliver(warmDone), deliver(snapshot('done', 'ok')))
+  await start({ prewarm: false })
+  agent.inbox.nextTurn.push('queued')
+  await start()
+  agent.inbox.nextTurn.pop()
+  assert.equal(connections.length, 0)
+  await start()
+  assert.equal(released, 1)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].body.generate, false)
+  assert.deepEqual(sent[0].body.input, [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'rules' }] }])
+  const built = buildCreateBody(cfg, { ...options, ...config, tools, system: 'rules' }, { transport: 'auto' })
+  await Array.fromAsync(runTransport(cfg, 'auto', { ...req, ...built }))
+  assert.equal(sent[1].body.previous_response_id, 'warmed')
+  for (const { body } of sent) {
+    assert.equal(body.prompt_cache_key, thread)
+    assert.deepEqual(body.prompt_cache_options, { ttl: '30m' })
+  }
+})
+
 test('WS first: prewarm contains only the prefix; routing is scoped to the tool round, never the next user', async () => {
   const developer = { role: 'developer', content: 'stable' }
   const first = { ...req, body: { prompt_cache_key: 'same', input: [developer, ...req.body.input] } }
@@ -820,7 +938,8 @@ test('WS first: prewarm contains only the prefix; routing is scoped to the tool 
   const answer = snapshot('answer', 'ok')
   install(deliver(meta('route-A'), done('warm', [])), deliver(meta('ignored'), done('r1', [call])),
     deliver(answer), deliver(snapshot('next', 'fine')))
-  assert.deepEqual(await Array.fromAsync(runTransport({ ...settings, prewarm: true }, 'auto', first)), [meta('ignored'), done('r1', [call])])
+  await prewarmSession(settings, { ...first, body: { ...first.body, input: [developer] } })
+  assert.deepEqual(await run(first), [meta('ignored'), done('r1', [call])])
   const follow = { ...first.body, input: [...first.body.input, call, result] }
   await run({ ...first, body: follow })
   await run({ ...first, body: { ...follow, input: [...follow.input, ...answer.response.output, ...req.body.input] } })
@@ -835,7 +954,8 @@ test('WS first: prewarm contains only the prefix; routing is scoped to the tool 
 test('a refused warmup is discarded; a new socket receives the whole logical input exactly once', async () => {
   const body = { prompt_cache_key: 'same', input: [{ role: 'developer', content: 'rules' }, ...req.body.input] }
   install(deliver({ type: 'error', status: 400, error: { message: 'unsupported generate' } }), deliver(snapshot('ok', 'done')))
-  assert.deepEqual(await Array.fromAsync(runTransport({ ...settings, prewarm: true }, 'auto', { ...req, body })), [snapshot('ok', 'done')])
+  await prewarmSession(settings, { ...req, body: { ...body, input: body.input.slice(0, 1) } })
+  assert.deepEqual(await run({ ...req, body }), [snapshot('ok', 'done')])
   assert.equal(connections.length, 2)
   assert.equal(sent[0].body.generate, false)
   assert.equal(sent[1].body.previous_response_id, undefined)

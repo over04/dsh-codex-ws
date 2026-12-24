@@ -8,7 +8,8 @@ import { RetryBudget, TransportError } from '../src/features/recovery.ts'
 test('WS defaults and limits follow the stream policy, not the outer DSH retry budget', () => {
   const cfg = resolveSettings({})
   assert.equal(cfg.streamMaxRetries, 5)
-  assert.equal(cfg.prewarm, false)
+  assert.equal(cfg.prewarm, true)
+  assert.equal(resolveSettings({ prewarm: false }).prewarm, false)
   assert.equal(resolveSettings({ prewarm: true }).prewarm, true)
   assert.equal(cfg.streamIdleTimeoutMs, 300000)
   assert.equal(cfg.connectTimeoutMs, 15000)

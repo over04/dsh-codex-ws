@@ -13,6 +13,28 @@ const cfg = resolveSettings({ baseURL: 'https://test.invalid/v1', apiKey: 'offli
 const request = { provider: 'test', sessionId: 'thread', requestId: 'ignored', body: { model: 'test', input: [] } }
 const next = () => new Promise(setImmediate)
 const failed = code => new TypeError('fetch failed', { cause: Object.assign(Error('offline'), { code }) })
+
+test('only a new idle agent schedules startup; reattachment and immediate disposal do not', async () => {
+  const { pool, dispose } = mountSocketPool()
+  const ctx = new EventEmitter()
+  const lifetime = new AbortController()
+  const calls = []
+  bindClients(ctx, pool, lifetime.signal, () => {}, async (agent, signal) => { calls.push({ agent, signal }) })
+  const agent = { session: { id: 'new' } }
+  const closed = { session: { id: 'closed' } }
+  ctx.emit('agent/created', { agent, source: 'startup' })
+  ctx.emit('agent/created', { agent: { session: { id: 'saved' } }, source: 'resume' })
+  ctx.emit('agent/created', { agent: closed, source: 'startup' })
+  ctx.emit('agent/disposed', { agent: closed })
+  assert.equal(calls.length, 0)
+  await next()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].agent, agent)
+  ctx.emit('agent/disposed', { agent })
+  assert.equal(calls[0].signal.aborted, true)
+  lifetime.abort()
+  dispose()
+})
 const success = () => new Response('data: {"type":"response.completed","response":{"id":"done","output":[]}}\n\n')
 const original = { fetch: globalThis.fetch, WebSocket: globalThis.WebSocket }
 afterEach(() => Object.assign(globalThis, original))

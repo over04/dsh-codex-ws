@@ -1,14 +1,35 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { FileAttachmentRef, ImageAttachmentRef, ImageRequestTarget, RequestImageAttachment } from '@deepseek-ai/dsh-attachment'
-import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, Message, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { CompactionServices } from './compaction.ts'
 
-export interface PresetAgent { ctx: unknown; session?: { id?: string; seq: number; snapshotEvents(offset: number): readonly unknown[] } }
+type ModelChoice = Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort'>
+export interface PresetAgent {
+  ctx: unknown
+  session?: { id?: GenerateOptions['sessionId']; seq: number; snapshotEvents(offset: number): readonly unknown[]; requestHeader?(): unknown }
+  status?: 'idle' | 'running'
+  model?: { current(): ModelChoice | undefined }
+  options?: { maxTokens?: number }
+  inbox?: { nextTurn: readonly unknown[]; nextStep: readonly unknown[] }
+}
+export interface StartupAssembly {
+  tools: ToolSchema[]
+  systemUpdates?(retry: boolean): readonly { message: Message }[]
+  sections: readonly { text: string; interpolate?: boolean }[]
+  variables: Record<string, string | undefined>
+}
 
 // Only these services are available on every supported DSH composition.
 // Optional services must be retrieved via get() on the Cordis context proxy.
 interface OptionalServices extends CompactionServices {
+  tools: {
+    resolve?(context: { agent: PresetAgent; modelSelection: ModelChoice; signal: AbortSignal }): Promise<{ dispose(): void }>
+  }
+  systemPrompt: {
+    assemble(context: { agent: PresetAgent; session: NonNullable<PresetAgent['session']>; scope: PresetAgent;
+      signal: AbortSignal; modelSelection: ModelChoice; toolSet?: unknown }): Promise<StartupAssembly>
+  }
   agents: {
     list(): PresetAgent[]
     get(sessionId: string): PresetAgent | undefined
@@ -28,7 +49,7 @@ interface OptionalServices extends CompactionServices {
 
 type Stream = AsyncIterable<StreamChunk>
 export interface HostContext {
-  llm: Pick<LlmRuntime, 'listProviders' | 'listConfigurableProviders' | 'resolveModelInfo' | 'imageRequestTarget'> & {
+  llm: Pick<LlmRuntime, 'listProviders' | 'listConfigurableProviders' | 'prepareCall' | 'resolveModelInfo' | 'imageRequestTarget'> & {
     // Optional in DSH, unlike the public attachment API.
     fileReadPath?(file: FileAttachmentRef): unknown
   }
@@ -46,7 +67,7 @@ export interface HostContext {
   inject?(services: (keyof OptionalServices)[], setup: (scope: HostContext) => void): void
   on(name: 'agent/pre-step', listener: (event: { agent: PresetAgent; step: number; messages: Message[] },
     next: () => Promise<unknown>) => Promise<unknown>, options: { prepend: true }): void
-  on(name: 'agent/created' | 'agent/disposed', listener: (event: { agent: PresetAgent }) => void): void
+  on(name: 'agent/created' | 'agent/disposed', listener: (event: { agent: PresetAgent; source?: string; signal?: AbortSignal }) => void): void
   on(name: 'agent-preset/selected', listener: (sessionId: string) => void): void
   on(name: 'llm/stream', listener: (options: GenerateOptions, next: () => Stream) => Stream): void
   effect(setup: () => () => void, label: string): void

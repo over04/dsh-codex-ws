@@ -11,6 +11,7 @@ import type { Projection } from './features/responses.ts'
 import { createVideoStore } from './features/video.ts'
 import { allowsVideo } from './shared/contracts.ts'
 import { registerVideoPlayback } from './host/video-playback.ts'
+import { prepareStartup } from './host/prewarm.ts'
 
 export const name = 'codex-ws'
 export const inject = ['llm', 'webServer', 'connection', 'settings']
@@ -29,7 +30,8 @@ export function apply(ctx: HostContext, config: unknown) {
   registerVideoPlayback(ctx, lifetime.signal)
   const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
   const { routes, preferences, observe } = state
-  const clientFor = bindClients(ctx, sockets.pool, lifetime.signal, state.resetSession)
+  const clientFor = bindClients(ctx, sockets.pool, lifetime.signal, state.resetSession,
+    (agent, signal) => prepareStartup(ctx, config, state, runtime, agent, signal))
 
   /** Execution-world read path for a file attachment, when one is resolvable. */
   const fileReadPath = (attachment: FileAttachmentRef) => {
