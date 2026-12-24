@@ -6,6 +6,7 @@ import { isRecord, record, type ActiveTransport, type Fields, type RecoveryListe
 import type { Settings } from '../host/config.ts'
 import { ClockRejected, clockRejected } from './persistent.ts'
 import { providerHeaders } from '../host/attribution.ts'
+import { isBoundary, steeringExchange, withPending, type QueuedSteer, type Steering } from './steer.ts'
 import { handshake, networkCode } from './handshake.ts'
 import { RetryBudget, TransportError, checkAbort, httpFailure, requestRetryDelay, resetError, transientEvent, waitForRetry } from './recovery.ts'
 import { captureMetadata, promptCacheKey, rememberRoute, routeFor, turnMetadata, turnStateHeader, wsPayload,
@@ -16,7 +17,10 @@ export { TransportError } from './recovery.ts'
 declare const WebSocket: typeof import('undici-types').WebSocket
 type Socket = InstanceType<typeof WebSocket>
 export type RequestPath = 'ws-new' | 'ws-reused' | 'ws-delta' | 'ws-restored' | 'ws-retry' | 'sse'
+export type Ready = (transport: ActiveTransport, turn: TurnRoute) => void
 interface Request {
+  onReady?: Ready
+  steering?: Steering
   body: CreateBody
   requestId: string
   sessionId?: string
@@ -44,6 +48,7 @@ interface Lease {
   provider?: string
   generation: symbol
   continuation: ReturnType<typeof commitContinuation>
+  pendingSteer?: QueuedSteer
   turn?: TurnRoute
   warmState?: string
   window?: number
@@ -205,11 +210,15 @@ function remove(entry: Lease, close = false) {
 }
 // Codex can publish connection-level quota updates after response.completed.
 // Never let late model output, malformed data or a closed socket enter another turn.
-function idleNotice(data: unknown) {
+function idleNotice(data: unknown, pending?: QueuedSteer) {
   try {
     const text = decodeText(data)
     if (text.length > MAX_PENDING_BYTES) return false
     const event = parseEvent(text)
+    if (pending && event.type === 'response.steer.pending') {
+      const steer = record(event.steer)
+      return steer.id === pending.steerId && steer.previous_response_id === pending.responseId
+    }
     return isRateLimit(event.type) && !hasResponseWork(event) && event.response == null && event.response_id == null && event.stream_id == null
   } catch { return false }
 }
@@ -222,7 +231,7 @@ function release(entry: Lease, keep: boolean, idleUntil?: number) {
   }
   idle.add(entry)
   entry.retire = event => {
-    if (event.type === 'message' && 'data' in event && idleNotice(event.data)) return
+    if (event.type === 'message' && 'data' in event && idleNotice(event.data, entry.pendingSteer)) return
     remove(entry, true)
   }
   for (const type of ['error', 'close', 'message']) entry.socket.addEventListener(type, entry.retire)
@@ -248,6 +257,17 @@ async function acquire(settings: Settings, request: Request, fresh: boolean): Pr
     for (const entry of [...pool.idle].reverse()) {
       if (!reusable(entry) || Date.now() >= entry.idleUntil) { remove(entry, true); continue }
       if (entry.key !== key) continue
+      if (entry.pendingSteer) {
+        // A queued steer is socket-local. A branch, disabled feature or edited
+        // input must take a clean connection and carry the complete history.
+        const delta = entry.window === request.window && !request.compactionPhase &&
+          (!request.precedingResponseId || request.precedingResponseId === entry.pendingSteer.responseId)
+          ? withPending(continuationBody(body, entry.continuation, sessionId), entry.pendingSteer, request.steering) : undefined
+        remove(entry, !delta)
+        entry.pendingSteer = undefined
+        if (delta) return { entry, body: delta, path: 'ws-delta' }
+        continue
+      }
       available.push(entry)
       // Two concurrent requests may finish in either order. Prefer the matching branch.
       const state = entry.continuation
@@ -346,8 +366,14 @@ function decodeText(data: unknown) {
 }
 
 /** A single attempt. Only the outer transaction decides whether it can be retried. */
-async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fresh: boolean, signal?: AbortSignal) {
+async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fresh: boolean, signal?: AbortSignal,
+  source?: Steering) {
   const socket = entry.socket
+  const steering = source && steeringExchange(source, frame => {
+    if (signal?.aborted || socket.readyState !== 1 || terminalReceived || failure ||
+        Buffer.byteLength(frame) > (entry.maxMessageBytes ?? MAX_PENDING_BYTES)) return false
+    try { socket.send(frame); return true } catch { return false }
+  })
   const queue: { event: ResponseEvent; bytes: number }[] = []
   let pending = 0
   let failure: TransportError | undefined, wake: (() => void) | null, timer: NodeJS.Timeout | undefined
@@ -357,6 +383,9 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
   const fail = (message: string, code = 'STREAM_CLOSED') => {
     if (failure || terminalReceived) return
     failure = new TransportError(message, { code })
+    // An accepted steer may already have completed a billable response before
+    // its successor opens. Never automatically replay that exchange on loss.
+    if (steering?.inFlight) { failure.workStarted = true; failure.usage = steering.heldUsage }
     clearTimeout(timer)
     closeSocket(socket)
     notify()
@@ -368,7 +397,7 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
   const onMessage = (event: { data: unknown }) => {
     if (failure) return
     if (terminalReceived) {
-      if (!idleNotice(event.data)) closeSocket(socket)
+      if (!idleNotice(event.data, entry.pendingSteer)) closeSocket(socket)
       return
     }
     try {
@@ -383,15 +412,22 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
         fail('Unexpected Responses stream id', 'MALFORMED_RESPONSE')
         return
       }
-      const id = nonempty(record(data.response).id) ?? nonempty(data.response_id)
-      if (id && responseId && id !== responseId) {
-        fail('Responses id changed during streaming', 'MALFORMED_RESPONSE')
-        return
+      const frames = steering?.handle(data) ?? [data]
+      if (steering?.pending) entry.pendingSteer = steering.pending
+      if (steering?.retire) closeSocket(socket)
+      for (const frame of frames) {
+        const id = nonempty(record(frame.response).id) ?? nonempty(frame.response_id)
+        if (id && responseId && id !== responseId) {
+          fail('Responses id changed during streaming', 'MALFORMED_RESPONSE')
+          return
+        }
+        responseId = isBoundary(frame) ? undefined : responseId ?? id
+        terminalReceived = terminalType(frame) !== undefined
+        const size = frame === data ? bytes : Buffer.byteLength(JSON.stringify(frame))
+        if (pending + size > MAX_PENDING_BYTES) { fail('WebSocket response queue limit exceeded'); return }
+        pending += size
+        queue.push({ event: frame, bytes: size })
       }
-      responseId ??= id
-      terminalReceived = terminalType(data) !== undefined
-      pending += bytes
-      queue.push({ event: data, bytes })
       if (terminalReceived) clearTimeout(timer)
       else resetTimer()
       notify()
@@ -430,6 +466,7 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
       }
     }
   } finally {
+    steering?.close()
     clearTimeout(timer)
     socket.removeEventListener('message', onMessage)
     socket.removeEventListener('error', onError)
@@ -532,14 +569,20 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
   const finishedIds = new Set<string>()
   let observed = 0
   let consistent = true
+  let continued = false
   try {
     const frame = body
     request.onTransport?.('websocket', frame.previous_response_id ? 'ws-delta' : path)
     // Fixed WS also carries the host's turn; keep unscoped raw WS calls unchanged.
     const routed = auto || !!request.turnKey || !!request.compactionPhase
     const payload = routed ? wsPayload(frame, request.turn, request.thread, request.window, request.compactionPhase) : frame
-    for await (const event of exchange(entry, settings, payload, fresh, request.signal)) {
+    for await (const event of exchange(entry, settings, payload, fresh, request.signal, request.steering)) {
+      continued ||= isBoundary(event)
       if (routed && isResponseMetadata(event.type)) captureMetadata(request.turn, event.headers)
+      if (request.onReady && (event.type === 'response.created' || event.type === 'response.in_progress' || event.type === 'response.output_item.added')) {
+        request.onReady('websocket', request.turn)
+        request.onReady = undefined
+      }
       const terminal = terminalType(event)
       workStarted ||= hasResponseWork(event)
       if (!workStarted && terminal === 'failed') {
@@ -588,7 +631,8 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
             consistent && finished.length && observed === finishedIds.size && (!announced.length || announced.length === finishedIds.size)) {
           response = { ...response, output: finished }
         }
-        if (Array.isArray(response.output) && response.output.length >= observed) {
+        // A steered reply spans multiple response IDs; never bind it as a single delta baseline.
+        if (!continued && Array.isArray(response.output) && response.output.length >= observed) {
           entry.continuation = commitContinuation(full, response, request.sessionId)
         }
         if (entry.continuation && Array.isArray(response.output) && response.output.some(item => record(item).type === 'function_call')) {
@@ -794,6 +838,10 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
     try {
       for await (const event of events) {
         const terminal = terminalType(event)
+        if (http && attempt.onReady && !terminal && (isLifecycle(event.type) || hasResponseWork(event))) {
+          attempt.onReady('sse', attempt.turn)
+          attempt.onReady = undefined
+        }
         if (!work) {
           work = hasResponseWork(event)
           if (work || terminal) attempt.onRecovery?.(null)

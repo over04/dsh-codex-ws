@@ -20,6 +20,7 @@ declare module '@deepseek-ai/dsh-llm/types' {
 interface WindowResult { output: Fields[]; usage?: unknown; requestPath: RequestPath | 'compact'; coveredAnswer?: string }
 export interface CompactionPlan {
   phase?: CompactionKind
+  speculative?: boolean
   excessTokens?: number
   selectionTokens?: number
 }
@@ -178,6 +179,7 @@ async function compactProjected(settings: Settings, options: GenerateOptions, pr
   if (result) {
     result.output = [...retainedUsers(userItems), ...result.output]
   } else {
+    if (plan.speculative) throw Error('此渠道不支持 V2 预压缩')
     signal.throwIfAborted()
     const head = projected.messages[0]
     const instructions = head?.role === 'system'

@@ -34,7 +34,15 @@
 - SSE 内层对发起请求时的传输失败和 5xx 独立使用 `requestMaxRetries`（默认 4）。主对话及活跃轮次内 V2 的 HTTP 建连失败进入 `unboundedConnectionRetries`（默认开启），等待 5、10、20、40、60 秒，封顶后持续等待，不消耗普通流预算。流开始后断线、辅助用途、轮外压缩不进入无限等待。
 - 显式 SSE 使用相同的 HTTP 恢复策略，显式 WebSocket 仍由宿主负责常规重试。`recovery` 状态流仅传阶段和次数，切换请求、终止或取消时清除。任何有计量或输出的失败均不自动重放。
 
+## 实时追加指令
+
+[宿主接入](../src/host/steer.ts)只在启用 `steering` 的会话正文 WS 上读取原生下一步队列的纯文本用户消息。按 [Responses 官方时序](https://developers.openai.com/api/docs/guides/steering)，[传输层](../src/features/steer.ts)在 `response.created` 后向同一连接发 `response.steer`。`accepted` 只表示排队，待自动续答真正建立再将原消息写入会话、移出待发送队列。多段输出保持一个终态，计费求和，压缩压力只取最后窗口。
+
+若出现客户端工具调用，原生队列正常消费，只有原连接、原响应、消息 ID 和文本摘要均匹配时才去掉增量帧里的重复指令。断线或换连接的完整请求仍包含该输入。失败或未确认时不主动移除排队消息。
+
 ## 远程压缩与缓存
+
+[异步预压缩](../src/host/async-compact.ts)参照 [Codex 后台候选](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/async_compaction.rs)。`asyncCompact` 和 `steering` 按提供商保存，默认均关闭。已启用远程压缩且占用达到 65% 时，正文流开始后在独立连接池并行发起 V2 请求，沿用缓存键与轮次路由。每会话保留一个候选，最长 10 分钟，失败不探测独立压缩接口。仅 DSH 的压缩事务可采纳，检查渠道、模型、凭据、工具、历史前缀与选区。自动压力可只替换匹配的前缀，手动与轮末选区保持原样。复用的检查点标记 `codexWs.prepared`，新窗口在收到自身首个样本前不会按旧计量再次预压缩。
 
 [轮末自动压缩](../src/host/post-turn.ts)对应 [Codex post_turn](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/turn.rs)，`postTurnCompactPercent` 按提供商保存，缺省关闭。仅新完成的正文轮次、最近回答归属及当前渠道/模型均匹配、队列为空且达到阈值时调用 `compactNow`。该宿主接口负责空闲锁、选区与落盘，上游元数据仍用 `auto/post_turn`。新输入、换模、设置变更与卸载取消等待和在途压缩。前台压缩、裁剪和进度订阅均须匹配当前渠道。
 
@@ -61,6 +69,7 @@
 - [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖已完成工具步骤的压力压缩、短选区保护、重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - 轮末压缩与时钟兼容：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --post-turn`。在隔离的 Web 会话中重现 `Unsupported tool type: clock`，检查最终回答、轮末压缩和下一轮检查点。最低版本换成 `0.2.2-rc.5`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
+- 运行 `dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --live`，以及 `0.2.2-rc.5` 对应命令。用独立的 Web 会话和本机 WS 对照并发预压缩、轮末采纳、插话发送、自动续答及下一轮单次回放。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
 - 视频专项：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --video`，换成 `0.2.2-rc.5` 复测旧版。需要 WebKit 和本机 FFmpeg（仅生成测试视频）。使用独立工作目录、两种视口与本机模拟 Files、SSE 和 WS，不访问付费模型。
 - 只验证推理面板：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs 输出目录 --power`。最后可再传本机 `dsh-claude-style` 的包目录，在临时配置中逐帧检查独立弹窗和模型菜单选档时的按钮位置与焦点。在主题包目录后加 `--mobile` 可单独检查手机视口。

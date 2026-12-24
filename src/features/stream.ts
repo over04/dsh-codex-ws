@@ -5,9 +5,21 @@ import { answerBinding } from './continuation.ts'
 import { guardReplay, usageOf } from './failure.ts'
 import { eventUsage, hasResponseWork, nonempty, terminalType } from './wire.ts'
 import { ResponseStreamMapper, buildCreateBody, projectOptions, abortedFinish, errorFinish, type Projection } from './responses.ts'
-import { runTransport, TransportError, type RequestPath } from './transport.ts'
+import { runTransport, TransportError, type RequestPath, type Ready } from './transport.ts'
 import { turnKey } from './routing.ts'
 import { sampleClock, useLocalClock, type TurnClock } from './persistent.ts'
+import { isBoundary, type Steering } from './steer.ts'
+
+// A steer can complete several billable Responses inside one DSH stream.
+function combined(a?: TokenUsage, b?: TokenUsage): TokenUsage | undefined {
+  if (!a || !b) return a ?? b
+  return { inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens,
+    ...(a.totalTokens != null && b.totalTokens != null ? { totalTokens: a.totalTokens + b.totalTokens } : {}),
+    ...(a.cacheReadTokens != null || b.cacheReadTokens != null ? { cacheReadTokens: (a.cacheReadTokens ?? 0) + (b.cacheReadTokens ?? 0) } : {}),
+    ...(a.cacheWriteTokens || b.cacheWriteTokens ? { cacheWriteTokens: (a.cacheWriteTokens ?? 0) + (b.cacheWriteTokens ?? 0) } : {}),
+    ...(a.reasoningTokens || b.reasoningTokens ? { reasoningTokens: (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0) } : {}),
+  }
+}
 
 // Some host services (notably credential resolution) have no signal parameter.
 export async function whileActive<T>(pending: Promise<T>, signal?: AbortSignal) {
@@ -29,11 +41,15 @@ export async function* interceptedStream(
   onTransport?: ((transport: ActiveTransport, path: RequestPath) => void) & { recovery?: RecoveryListener },
   onRead?: (read: VideoRead | null) => void,
   hostTurn?: string,
+  prepare?: (settings: Settings, ...args: Parameters<Ready>) => void,
+  steering?: Steering,
 ): AsyncGenerator<StreamChunk> {
   let secret: string | undefined
   let transport: Transport | undefined
   let workStarted = false
   let pendingUsage: TokenUsage | undefined
+  let previousUsage: TokenUsage | undefined, continued = false
+  let priorTokens: number | undefined, billed: number | undefined
   const reads = new Map<string, VideoRead>()
   try {
     const { signal, sessionId, provider, purpose, model } = options
@@ -76,7 +92,11 @@ export async function* interceptedStream(
         clock = sampleClock(request.body, request.previousClock, turn)
       }
       return runTransport(config, runtime.transport, {
+        steering,
         ...request, sessionId, provider, purpose, signal, turnKey: turn, onRecovery: onTransport?.recovery,
+        onReady: prepare && ((mode, pin) => {
+          try { prepare(config, mode, pin) } catch { /* Speculation must not terminate a foreground reply. */ }
+        }),
         onTransport(mode, path) { requestPath = path; onTransport?.(mode, path) },
       })
     }
@@ -98,14 +118,23 @@ export async function* interceptedStream(
         if (Array.isArray(finalOutput)) for (const value of finalOutput) recordRead(record(value))
       }
       // Some relays report cumulative usage before the terminal snapshot. Emit it at most once.
-      if (!terminalType(event)) pendingUsage = usageOf(eventUsage(event)) ?? pendingUsage
+      if (isBoundary(event)) {
+        continued = true
+        previousUsage = combined(previousUsage, usageOf(eventUsage(event)) ?? pendingUsage)
+        priorTokens = previousUsage?.totalTokens
+        pendingUsage = undefined
+      } else if (!terminalType(event)) pendingUsage = usageOf(eventUsage(event)) ?? pendingUsage
       for (const chunk of mapper.handleEvent(event)) {
         signal?.throwIfAborted()
         if (chunk.type === 'finish') finish = chunk
         else {
           if (chunk.type === 'block-end') content[chunk.index] = chunk.block
-          if (chunk.type === 'usage') pendingUsage = undefined
-          yield chunk
+          if (chunk.type === 'usage') {
+            const usage = combined(previousUsage, chunk.usage)!
+            billed = usage.totalTokens
+            previousUsage = pendingUsage = undefined
+            yield { ...chunk, usage }
+          } else yield chunk
         }
       }
       // Close a rejected lease before it can commit a misleading "completed" snapshot.
@@ -120,12 +149,18 @@ export async function* interceptedStream(
       const { body } = request
       if (reads.size) response.codexWsVideoReads = [...reads.values()]
       const id = nonempty(response.responseId)
-      if (body.prompt_cache_key && finish.reason.kind === 'stop' && id && content.length && replay.blocks?.length === content.length) {
+      if (continued) {
+        response.codexWsSteered = true
+        const total = billed ?? combined(previousUsage, pendingUsage)?.totalTokens
+        if (total && priorTokens && priorTokens < total) response.codexWsSteerUsage = { total, priorTokens }
+      }
+      if (!continued && body.prompt_cache_key && finish.reason.kind === 'stop' && id && content.length && replay.blocks?.length === content.length) {
         response.codexWsBinding = answerBinding(settings, provider, body, id, content, replay.blocks)
       }
       finish = { ...finish, replayState: { ...replay, response } }
     }
-    if (pendingUsage) yield { type: 'usage', usage: pendingUsage }
+    const usage = combined(previousUsage, pendingUsage)
+    if (usage) yield { type: 'usage', usage }
     finish ??= errorFinish(new TransportError('Stream ended without a terminal response event', { code: 'STREAM_CLOSED' }))
     yield guardReplay(finish, workStarted)
   } catch (error) {
@@ -146,7 +181,8 @@ export async function* interceptedStream(
       workStarted ||= error.workStarted
       pendingUsage = usageOf(error.usage) ?? pendingUsage
     }
-    if (pendingUsage) yield { type: 'usage', usage: pendingUsage }
+    const usage = combined(previousUsage, pendingUsage)
+    if (usage) yield { type: 'usage', usage }
     yield guardReplay(errorFinish(error, { secret }), workStarted)
   } finally {
     if (reads.size) onRead?.(null)

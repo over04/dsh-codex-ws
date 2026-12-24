@@ -18,6 +18,7 @@ const spec = process.env.DSH_PLUGIN_SPEC ?? root
 const powerOnly = process.argv[3] === '--power'
 const videoOnly = process.argv[2] === '--video'
 const postOnly = process.argv[2] === '--post-turn'
+const liveOnly = process.argv[2] === '--live'
 const compacted = Promise.withResolvers()
 const videoLayout = powerOnly && process.argv.includes('--video')
 const video = (videoOnly || videoLayout) && execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=160x90:r=5:d=4',
@@ -37,8 +38,43 @@ for (const plugin of [spec, skin].filter(Boolean)) {
 const { WebSocketServer } = createRequire(cli)('ws')
 const sockets = new WebSocketServer({ noServer: true })
 const requests = []
-let allowWS = false
+let allowWS = liveOnly
 let handshakes = 0
+function liveReply(ws, body) {
+  const send = (...events) => events.forEach(e => ws.send(JSON.stringify(e)))
+  const output = text => [{ type: 'message', role: 'assistant', id: 'msg', content: [{ type: 'output_text', text }] }]
+  const answer = (id, text, tokens) => ({ type: 'response.completed', response: { id, status: 'completed',
+    output: output(text), usage: { input_tokens: tokens, output_tokens: 8 } } })
+  const name = Array.isArray(body.input) && body.input.flatMap(item => Array.isArray(item.content) ? item.content : [])
+    .findLast(part => part.text?.startsWith('Live fixture:'))?.text
+  if (body.type === 'response.steer') {
+    const steer = { id: 'steer-ui', previous_response_id: 'orig-ui' }
+    requests.push({ method: 'steer', body, ws })
+    send({ type: 'response.steer.accepted', steer },
+      { type: 'response.incomplete', response: { id: 'orig-ui', status: 'incomplete', output: output('First segment'),
+        incomplete_details: { reason: 'steered' } } }, { type: 'response.created', response: { id: 'next-ui' } },
+      answer('next-ui', 'Updated segment', 12000))
+  } else if (body.input.at(-1)?.type === 'compaction_trigger') {
+    requests.push({ method: 'prepare', body, ws })
+    send({ type: 'response.completed', response: { id: 'candidate', status: 'completed',
+      output: [{ type: 'compaction', encrypted_content: 'live-checkpoint' }] } })
+    compacted.resolve()
+  } else if (name === 'Live fixture: seed') {
+    send(answer('seed', 'Seed received', 89000))
+  } else if (name === 'Live fixture: prepare') {
+    requests.push({ method: 'foreground', body, ws })
+    send({ type: 'response.created', response: { id: 'fg' } })
+    // The foreground can complete only if the checkpoint ran in parallel.
+    compacted.promise.then(() => send(answer('fg', 'Parallel reply', 109000)))
+  } else if (name === 'Live fixture: steer') {
+    requests.push({ method: 'open', body, ws })
+    send({ type: 'response.created', response: { id: 'orig-ui' } },
+      { type: 'response.output_text.delta', content_index: 0, output_index: 0, item_id: 'msg', delta: 'First segment' })
+  } else if (name === 'Live fixture: replay') {
+    requests.push({ method: 'replay', body, ws })
+    send(answer('replay', 'Replay complete', 12500))
+  } else ws.send(reply('WS', body))
+}
 const reply = (method, body) => {
   requests.push({ method, body })
   if (postOnly && body.input.at(-1)?.type === 'compaction_trigger') {
@@ -73,7 +109,11 @@ const relay = createServer(async (req, res) => {
 relay.on('upgrade', (req, socket, head) => {
   handshakes++
   if (!allowWS) return socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n')
-  sockets.handleUpgrade(req, socket, head, ws => ws.on('message', frame => ws.send(reply('WS', JSON.parse(frame)))))
+  sockets.handleUpgrade(req, socket, head, ws => ws.on('message', frame => {
+    const body = JSON.parse(frame)
+    if (liveOnly) liveReply(ws, body)
+    else ws.send(reply('WS', body))
+  }))
 })
 relay.listen(0, '127.0.0.1')
 await once(relay, 'listening')
@@ -137,7 +177,7 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  const viewports = postOnly ? ['desktop'] : skin && !videoLayout ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
+  const viewports = postOnly || liveOnly ? ['desktop'] : skin && !videoLayout ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
   for (const mode of viewports) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
@@ -236,9 +276,11 @@ try {
         await sidebar.waitFor({ state: 'hidden' })
       }
     }
-    const selected = name => panel.getByRole('button', { name, exact: true, pressed: true }).waitFor()
+    const section = name => panel.getByRole('group', { name, exact: true })
+    const scope = name => ['启用', '禁用'].includes(name) ? section('远程压缩') : panel
+    const selected = name => scope(name).getByRole('button', { name, exact: true, pressed: true }).waitFor()
     const change = async name => {
-      await click(panel.getByRole('button', { name, exact: true }))
+      await click(scope(name).getByRole('button', { name, exact: true }))
       await selected(name)
     }
     const save = async (target, name) => {
@@ -255,8 +297,50 @@ try {
     }
     try {
       // The welcome dialog may arrive after the composer becomes visible.
-      await page.addLocatorHandler(welcome, () => welcome.click(), { times: 1 })
       await input.waitFor()
+      // Accept it before navigation: acceptance can reset the settings dialog.
+      if (await welcome.waitFor({ timeout: 2500 }).then(() => true, () => false)) {
+        await welcome.click()
+        await welcome.waitFor({ state: 'hidden' })
+      } else await page.addLocatorHandler(welcome, () => welcome.click(), { times: 1 })
+      if (liveOnly) {
+        await page.evaluate(async () => {
+          const result = await fetch('codex-ws/state', { method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ provider: 'demo-relay', enabled: true, transport: 'websocket', remoteCompact: true,
+              asyncCompact: true, postTurnCompactPercent: 80, steering: true }) })
+          if (!result.ok) throw Error('Live fixture rejected')
+          window.dispatchEvent(new Event('focus'))
+        })
+        await status('WS')
+        const ask = async (task, result) => {
+          await input.fill('Live fixture: ' + task)
+          await click(button('发送消息'))
+          await page.locator('p').filter({ hasText: result }).first().waitFor()
+        }
+        await ask('seed', 'Seed received')
+        await ask('prepare', 'Parallel reply')
+        await page.getByRole('button', { name: /上下文已压缩/ }).waitFor()
+        const frame = method => requests.find(r => r.method === method)
+        assert.equal(requests.filter(r => r.method === 'prepare').length, 1)
+        assert.notEqual(frame('foreground').ws, frame('prepare').ws)
+        assert.equal(frame('foreground').body.prompt_cache_key, frame('prepare').body.prompt_cache_key)
+        await ask('steer', 'First segment')
+        assert.ok(frame('open').body.input.some(item => item.encrypted_content === 'live-checkpoint'))
+        await input.fill('Apply this now')
+        await input.press('Enter')
+        // The native default enqueues. Only the explicit steer action may send it now.
+        await click(button('插话发送'))
+        await page.locator('p').filter({ hasText: 'Updated segment' }).first().waitFor()
+        assert.equal(frame('steer').ws, frame('open').ws)
+        assert.deepEqual(frame('steer').body, { type: 'response.steer', input: 'Apply this now', previous_response_id: 'orig-ui' })
+        await ask('replay', 'Replay complete')
+        assert.equal(JSON.stringify(frame('replay').body.input).split('Apply this now').length, 2)
+        assert.equal(requests.filter(r => r.method === 'steer').length, 1)
+        assert.equal(requests.filter(r => r.method === 'prepare').length, 1, 'old usage must not trigger another speculative request')
+        assert.deepEqual(errors, [])
+        console.log('Web session: parallel WS checkpoint, post-turn adoption, steer and single replay passed')
+        continue
+      }
       if (postOnly) {
         await page.evaluate(async () => {
           for (const patch of [{ enabled: true, transport: 'sse', remoteCompact: true, postTurnCompactPercent: 65 },
@@ -643,7 +727,8 @@ try {
       await save(permitted.first().locator('xpath=ancestor::*[@data-row-key][1]'), 'persistent-setting')
       await click(modelOption(1))
       assert.deepEqual(await panel.locator('.choices .label,.choices button').allTextContents(), [
-        '传输方式', 'WS 优先', 'WebSocket', 'SSE', '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
+        '传输方式', 'WS 优先', 'WebSocket', 'SSE', '实时追加指令', '禁用', '启用',
+        '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
         '提示缓存时长', '默认', '30 分钟', '12 小时',
       ])
       await click(advanced)
@@ -651,8 +736,15 @@ try {
       await click(advanced)
       await panel.waitFor()
       await selected('WS 优先')
-      assert.equal(await panel.getByRole('button', { name: '禁用', exact: true, pressed: true }).count(), 2)
+      const feature = async (label, enabled) => {
+        const button = section(label).getByRole('button', { name: enabled ? '启用' : '禁用', exact: true })
+        if (await button.getAttribute('aria-pressed') !== 'true') await click(button)
+        await section(label).getByRole('button', { name: enabled ? '启用' : '禁用', pressed: true, disabled: false }).waitFor()
+      }
+      await feature('实时追加指令', true)
+      assert.equal(await section('异步预压缩').count(), 0)
       await change('启用')
+      await feature('异步预压缩', true)
       const post = panel.getByRole('group', { name: '轮末自动压缩' })
       await post.getByRole('button', { name: mode === 'desktop' ? '禁用' : '65%', pressed: true }).waitFor()
       await change('80%')
@@ -696,6 +788,8 @@ try {
       await selected('启用')
       await selected('12 小时')
       await selected('65%')
+      assert.equal(await section('实时追加指令').count(), 0)
+      await section('异步预压缩').getByRole('button', { name: '启用', pressed: true }).waitFor()
       await setMode(false)
       await closeSettings()
       await badge.waitFor({ state: 'hidden' })
@@ -717,7 +811,9 @@ try {
       await selected('启用')
       await click(panel.getByRole('group', { name: '远程压缩' }).getByRole('button', { name: '禁用' }))
       await selected('禁用')
+      assert.equal(await section('异步预压缩').count(), 0)
       await change('WS 优先')
+      await section('实时追加指令').getByRole('button', { name: '启用', pressed: true }).waitFor()
       await change('Ultrafast')
       await panel.getByRole('switch', { checked: true, disabled: false }).waitFor()
       await save(panel, 'fast')

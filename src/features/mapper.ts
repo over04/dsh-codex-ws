@@ -4,6 +4,7 @@ import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { abortedFinish, providerFailure, usageOf } from './failure.ts'
 import { isTimingItem, messagePhase, reasoningItem, replayEnvelope, timingItem, validArguments, type ReplayRoute } from './replay.ts'
 import { eventUsage, nonempty, terminalType } from './wire.ts'
+import { isBoundary } from './steer.ts'
 
 type Kind = 'message' | 'function_call' | 'reasoning'
 interface Block {
@@ -302,6 +303,15 @@ export class ResponseStreamMapper {
     }
     const reason = record(response.incomplete_details).reason
     const usage = usageOf(eventUsage(event))
+    if (isBoundary(event) && !this.failure && !calls.length) {
+      // Keep replay/block indices contiguous for DSH. The new Responses stream
+      // starts output indices and item IDs over from zero.
+      this.attachTimings()
+      this.ids.clear(); this.positions.clear(); this.timings.clear(); this.items.clear()
+      this.hasText = false
+      this.completed = false
+      return
+    }
     if (terminal === 'completed' && !this.failure) chunks.push(...calls)
     if (usage) chunks.push({ type: 'usage', usage })
     if (terminal === 'cancelled' || (terminal === 'incomplete' && reason === 'interrupted')) {
@@ -333,7 +343,7 @@ export class ResponseStreamMapper {
   handleEvent(event: unknown): StreamChunk[] {
     if (this.completed || !isRecord(event)) return []
     const chunks: StreamChunk[] = []
-    const terminal = terminalType(event)
+    const terminal = isBoundary(event) ? 'completed' : terminalType(event)
     if (terminal) {
       this.finish(event, terminal, chunks)
       return chunks

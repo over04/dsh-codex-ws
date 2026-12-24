@@ -139,6 +139,7 @@ window.__ModuleLoader__?.load({
             }, names[value]))))
       const name = zh ? 'Codex 模式' : 'Codex mode'
       const thresholds = { off: 0, '65': 65, '80': 80 } as const
+      const hint = (text: string) => h('div', { style: { alignSelf: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, text)
       return h(AdvancedMount, { renderModel: row.enabled ? renderModel : undefined }, h('div', { className: 'dsh-codex-ws', 'aria-busy': pending },
         h('style', null, styles),
         h('button', { className: 'mode', type: 'button', role: 'switch', 'aria-label': name,
@@ -149,6 +150,12 @@ window.__ModuleLoader__?.load({
           group(zh ? '传输方式' : 'Transport', TRANSPORTS, {
             auto: zh ? 'WS 优先' : 'WS first', websocket: 'WebSocket', sse: 'SSE',
           }, row.transport, transport => save({ transport })),
+          row.transport !== 'sse' && group(zh ? '实时追加指令' : 'Mid-turn steering', ['off', 'on'] as const, {
+            off: zh ? '禁用' : 'Off', on: zh ? '启用' : 'On',
+          }, row.steering ? 'on' : 'off', value => save({ steering: value === 'on' })),
+          row.transport !== 'sse' && row.steering && hint(zh
+            ? '通过 WebSocket 将追加的纯文本直接发给正在生成的模型。排队消息仍在下一轮发送。'
+            : 'Send text guidance to the active WebSocket response. Queued messages still wait for the next turn.'),
           group(zh ? '加速模式' : 'Speed', FAST_MODES, {
             disabled: zh ? '禁用' : 'Off', fast: 'Fast', ultrafast: 'Ultrafast',
           }, row.fast, fast => save({ fast })),
@@ -162,9 +169,14 @@ window.__ModuleLoader__?.load({
             off: zh ? '禁用' : 'Off', '65': '65%', '80': '80%',
           }, row.postTurnCompactPercent === 65 ? '65' : row.postTurnCompactPercent === 80 ? '80' : 'off',
           value => save({ postTurnCompactPercent: thresholds[value] })),
-          row.remoteCompact && h('div', { style: { alignSelf: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
+          row.remoteCompact && hint(
             zh ? '回复结束且会话空闲时，若上下文占用达到所选比例，自动发起远程压缩。'
-              : 'When a reply finishes and the session is idle, compact remotely if context usage reaches this threshold.')),
+              : 'When a reply finishes and the session is idle, compact remotely if context usage reaches this threshold.'),
+          row.remoteCompact && group(zh ? '异步预压缩' : 'Async compaction', ['off', 'on'] as const, {
+            off: zh ? '禁用' : 'Off', on: zh ? '启用' : 'On',
+          }, row.asyncCompact ? 'on' : 'off', value => save({ asyncCompact: value === 'on' })),
+          row.remoteCompact && hint(zh ? '上下文达到 65% 时，在生成期间预先压缩。未采用的结果也可能计费。'
+            : 'Prepare a checkpoint during generation at 65% context usage. Unused results may still be billed.')),
         error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 

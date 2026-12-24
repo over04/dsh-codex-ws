@@ -1,12 +1,13 @@
 import type { Message } from '@deepseek-ai/dsh-llm'
 import { checkpointData } from '../features/checkpoint.ts'
 import { hiddenTokens, textTokens } from '../features/retention.ts'
-import { isRecord } from '../shared/contracts.ts'
+import { isRecord, record } from '../shared/contracts.ts'
 import type { Session } from './compaction.ts'
 
 export interface Price {
   totalTokens: number
-  baseline?: { kind: string }
+  surfaceTokens?: number
+  baseline?: { kind: string; tokens?: number }
   nodes?: readonly { seq: number; tokens: number }[]
 }
 
@@ -36,6 +37,7 @@ export function pressureRange(session: Session, price: Price, capacity: number, 
   if (!nodes.length) return null
   const first = session.eventAt(nodes[0])?.type === 'system/message' ? 1 : 0
   let end = -1, selected = 0, running = 0, hidden = 0, unanchored = 0
+  let lastAssistant: Message | undefined
   const open = new Set<string>()
   for (let i = first; i < nodes.length; i++) {
     const event = session.eventAt(nodes[i])
@@ -50,6 +52,7 @@ export function pressureRange(session: Session, price: Price, capacity: number, 
     const message = event.data.message
     if (event.type === 'assistant/message') {
       if (message?.role !== 'assistant' || open.size) return null
+      lastAssistant = message
       unanchored = 0
       for (const block of message.content) {
         if (block.type !== 'tool-call') continue
@@ -65,7 +68,19 @@ export function pressureRange(session: Session, price: Price, capacity: number, 
     }
   }
   if (end < first || open.size) return null
-  const current = price.totalTokens + (price.baseline?.kind === 'usage' ? unanchored : hidden)
+  const anchored = price.baseline?.kind === 'usage'
+  let measured = price.totalTokens
+  // Billing sums every steered response. Only the last response sizes the live window.
+  if (anchored && lastAssistant?.role === 'assistant') {
+    const source = record(lastAssistant.source), response = record(record(source.replayState).response)
+    const { total, priorTokens } = record(response.codexWsSteerUsage)
+    if (response.codexWsSteered === true && total === price.baseline?.tokens && typeof total === 'number' &&
+        typeof priorTokens === 'number' && Number.isSafeInteger(priorTokens) && priorTokens > 0 && priorTokens < total &&
+        source.provider === session.requestHeader()?.config.provider) {
+      measured = Math.max(price.surfaceTokens ?? 0, measured - priorTokens)
+    }
+  }
+  const current = measured + (anchored ? unanchored : hidden)
   const pending = step?.step === 1 ? pendingTokens(step.messages) : 0
   if (!overflow && current + pending < Math.floor(targetCapacity * thresholdPercent / 100)) return null
   // Claimed input is not part of the old window. Only a completed tool suffix is trimmable.

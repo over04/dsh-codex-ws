@@ -111,3 +111,17 @@ test('Codex counts ciphertext before the next billed response but does not doubl
   assert.equal(pressureRange(session, { ...price, baseline: { kind: 'usage' } }, 100000, false), null)
   assert.equal(pressureRange(session, { ...price, totalTokens: 79999 }, 100000, false), null)
 })
+
+test('steering bills both responses but only the matched final window drives compaction', () => {
+  const response = { codexWsSteered: true, codexWsSteerUsage: { total: 149000, priorTokens: 72000 } }
+  const message = { role: 'assistant', content: [], source: { provider: 'demo', replayState: { response } } }
+  const session = { surface: { nodes: [2] }, eventAt: () => ({ type: 'assistant/message', data: { message } }),
+    requestHeader: () => ({ config: { provider: 'demo' } }) }
+  const price = { totalTokens: 150000, baseline: { kind: 'usage', tokens: 149000 }, nodes: [{ seq: 2, tokens: 5000 }] }
+  assert.equal(pressureRange(session, price, 100000, false), null)
+  assert.ok(pressureRange(session, { ...price, totalTokens: 162000 }, 100000, false))
+  assert.ok(pressureRange(session, { ...price, baseline: { kind: 'estimated' } }, 100000, false))
+  assert.ok(pressureRange(session, { ...price, surfaceTokens: 91000 }, 100000, false))
+  session.requestHeader = () => ({ config: { provider: 'other' } })
+  assert.ok(pressureRange(session, price, 100000, false))
+})

@@ -10,15 +10,17 @@ import type { createRuntime } from './runtime.ts'
 import type { registerStateRoute } from './state.ts'
 import { decorate } from '../shared/decorate.ts'
 import { registerPostTurn } from './post-turn.ts'
+import { registerAsyncCompaction } from './async-compact.ts'
 
 export interface Session {
   id: GenerateOptions['sessionId']
   seq: number
+  append?(type: 'user/message', message: Message, meta: { surfaceOp: 'append' }): unknown
   surface?: { nodes: readonly number[] }
   eventAt(seq: number): { type: string; data: {
     compactionId?: string; sourceCommandId?: string; turn?: number | null; step?: number; message?: Message
   } } | undefined
-  requestHeader(): { config: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'maxTokens' | 'temperature'> } | undefined
+  requestHeader(): { config: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'maxTokens' | 'temperature'>; tools?: readonly ToolSchema[] } | undefined
   deriveMessages?(): readonly Message[]
   deriveEventMessage?(event: NonNullable<ReturnType<Session['eventAt']>>): Message | null
 }
@@ -115,6 +117,7 @@ export function registerCompaction(
   clientFor: (sessionId?: string, abort?: AbortSignal) => { signal: AbortSignal; turnKey?: string },
 ) {
   const { routes, preferences, persistent, compacting } = state
+  const prepared = registerAsyncCompaction(ctx, state, projection, clientFor)
   function selected(provider: string | undefined, session: Session, owner?: Owner) {
     if (!provider) return
     const prefs = preferences(provider)
@@ -170,8 +173,9 @@ export function registerCompaction(
         step?.id === session.id ? step : undefined)
       if (range === undefined) return native()
       if (range === null) return Promise.resolve(null)
+      const end = prepared.prefixEnd(session, range.start, range.end)
       return plans.run({ id: session.id, plan: range.plan }, () =>
-        compactRegion.call(this, range.start, range.end, owner, signal))
+        compactRegion.call(this, range.start, end, owner, signal))
     })
     // DSH dispatches a model switch directly to compactPressure, bypassing compactIfNeeded.
     // Price the threshold against the destination, but send the source model's original prefix.
@@ -229,6 +233,9 @@ export function registerCompaction(
       try {
         const { settings } = await whileActive(runtime(route, preferences(route.provider), persistent(route, session.id, model), model), signal)
         signal.throwIfAborted()
+        const candidate = await prepared.take(session, route, model, settings, input, signal)
+        if (candidate) return candidate
+        signal.throwIfAborted()
         const options: GenerateOptions = {
           provider: route.provider, model, sessionId: session.id, signal, purpose: 'compaction',
           messages: [...input.messages], tools: input.tools && [...input.tools], reasoningEffort: config?.reasoningEffort,
@@ -273,4 +280,5 @@ export function registerCompaction(
       return () => { restorePruner?.(); restore() }
     })
   })
+  return prepared.start
 }

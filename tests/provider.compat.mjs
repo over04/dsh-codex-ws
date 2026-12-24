@@ -40,6 +40,8 @@ const message = text => ({ type: 'message', id: 'msg_1', role: 'assistant', cont
 const completed = (id, output) => ({ type: 'response.completed', response: { id, status: 'completed', output } })
 const tools = [{ name: 'add', description: 'example', parameters: { type: 'object', properties: {} } }]
 const disposers = []
+const agents = new Map()
+let onDelta
 const profile = { baseURL, apiKeyEnv: 'RELAY_KEY', api: 'openai-responses' }
 let key = 'offline-test-key'
 let handler
@@ -65,6 +67,7 @@ try {
     webServer: { register(route) { handler = route.handler; return () => {} } },
     settings: { describe: () => [{ ns: 'llm-pi-ai', value: { providers: { [provider]: profile } } }] },
     get: name => name === 'systemPrompt' ? prompt
+      : name === 'agents' ? { list: () => [...agents.values()], get: id => agents.get(id) }
       : name === 'credentials' ? { resolve: async ref => ref === 'RELAY_KEY' ? { value: key } : undefined } : undefined,
   }, { transport: 'websocket' })
 
@@ -95,6 +98,7 @@ try {
     }))
     for await (const chunk of stream) {
       assembler.push(log.push({ time: Date.now(), chunk }).chunk)
+      if (onDelta && chunk.type === 'text-delta') { const callback = onDelta; onDelta = undefined; callback() }
       if (chunk.type === 'finish') break
     }
     assert.ok(log.snapshot().length)
@@ -291,6 +295,88 @@ try {
   assert.equal(requests.at(-1).body.input.length, 1)
   assert.equal(requests.at(-1).body.input[0].role, 'user')
   await ctx.serial('agent/disposed', { agent })
+  // Feed an actual inbox event after the first delivered delta. WS and DSH's
+  // accumulator are both real; the isolated Agent supplies only queue and log APIs.
+  const thread = 'steering-thread', baseInput = [user('original')]
+  const steerOptions = { sessionId: thread }
+  const queued = [], history = []
+  const session = { id: thread, append(type, m, op) {
+    assert.equal(type, 'user/message'); assert.equal(op.surfaceOp, 'append'); history.push(m)
+  } }
+  const steerer = { session, status: 'running', model: { current: () => ({ provider, model }) },
+    inbox: { nextTurn: [], nextStep: queued, remove(id) { assert.equal(queued[0].id, id); queued.shift(); return true } } }
+  agents.set(thread, steerer)
+  const update = { ...user('focus on tests'), source: { kind: 'user' }, id: 'followup-id' }
+  const addSteer = () => {
+    queued.push(update)
+    ctx.emit('session/event', session, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [update] } })
+  }
+  const created = id => ({ type: 'response.created', response: { id } })
+  const steer = { id: 'steer_1', previous_response_id: 'origin' }
+  const accepted = { type: 'response.steer.accepted', steer }
+  const steerUsage = (event, input_tokens) => ({ ...event, response: { ...event.response, usage: { input_tokens, output_tokens: 4,
+    input_tokens_details: { cached_tokens: 10 } } } })
+  const earlier = steerUsage({ type: 'response.incomplete', response: { id: 'origin', status: 'incomplete',
+    incomplete_details: { reason: 'steered' }, output: [message('before')] } }, 100)
+  await configure({ transport: 'websocket', steering: true })
+  for (const final of [earlier, steerUsage(completed('origin', [message('before')]), 100)]) {
+    const count = requests.length
+    onDelta = addSteer
+    actions.push(send(created('origin'), { type: 'response.output_text.delta', output_index: 0, content_index: 0,
+      item_id: 'msg_1', delta: 'before' }), send(accepted, final, created('successor'), steerUsage(completed('successor', [message('after')]), 125)))
+    const guided = await run(baseInput, steerOptions)
+    assert.equal(guided.finish.kind, 'stop', JSON.stringify(guided.finish))
+    assert.equal(requests.length - count, 2, 'no extra create for an implicit continuation')
+    assert.equal(requests.at(-2).socket, requests.at(-1).socket)
+    assert.deepEqual(requests.at(-1).body, { type: 'response.steer', previous_response_id: 'origin', input: 'focus on tests' })
+    assert.deepEqual(guided.blocks().map(b => b.text), ['before', 'after'])
+    assert.equal(guided.replayState.response.responseId, 'successor')
+    assert.equal(guided.replayState.response.codexWsSteered, true)
+    assert.deepEqual(guided.replayState.response.codexWsSteerUsage, { total: 233, priorTokens: 104 })
+    assert.equal(guided.replayState.response.codexWsBinding, undefined)
+    assert.equal(guided.usage.totalTokens, 233)
+    assert.equal(guided.usage.cacheReadTokens, 20)
+    assert.deepEqual(queued, [])
+    assert.deepEqual(history.splice(0), [update])
+  }
+  queued.push(update)
+  actions.push(send(created('origin')), send(accepted, { type: 'response.steer.failed', steer, error: { code: 'steering_not_supported' } },
+    completed('origin', [message('unmodified')])))
+  assert.equal((await run(baseInput, steerOptions)).finish.kind, 'stop')
+  assert.deepEqual(queued, [update]); assert.deepEqual(history, [])
+  await configure({ transport: 'auto' })
+  const lostAt = requests.length
+  actions.push(send(created('origin')), socket => { send(accepted, earlier)(socket); socket.close() })
+  const lost = await run(baseInput, steerOptions)
+  assert.equal(lost.finish.failure.code, 'STREAM_CLOSED')
+  assert.ok(!policy.retryableCodes.includes(lost.finish.failure.code))
+  assert.equal(lost.usage.totalTokens, 104)
+  assert.equal(requests.length, lostAt + 2)
+  assert.deepEqual(queued, [update]); assert.deepEqual(history, [])
+  actions.push(send(created('origin')), send(accepted, completed('origin', [call]), { type: 'response.steer.pending', steer }))
+  const waiting = await run(baseInput, steerOptions)
+  assert.equal(waiting.finish.kind, 'tool-calls')
+  const continued = [...baseInput, waiting.message({ provider, model, replayState: waiting.replayState }),
+    createToolResultMessage({ callId: 'call_1', content: user('5').content, isError: false }), queued.shift()]
+  actions.push(send(completed('tools-finished', [message('ok')])))
+  assert.equal((await run(continued, steerOptions)).finish.kind, 'stop')
+  assert.equal(requests.at(-1).socket, requests.at(-2).socket)
+  assert.equal(requests.at(-1).body.previous_response_id, 'origin')
+  assert.deepEqual(requests.at(-1).body.input, [{ type: 'function_call_output', call_id: 'call_1', output: '5' }])
+  const count = requests.length
+  for (const item of [{ ...update, source: { kind: 'tool-jobs' } }, { ...update, content: [...update.content, { type: 'image' }] }]) {
+    queued.push(item)
+    actions.push(send(created('plain'), completed('plain', [message('normal')])))
+    assert.equal((await run(baseInput, steerOptions)).finish.kind, 'stop')
+    assert.equal(queued.shift(), item)
+  }
+  await configure({ steering: false })
+  queued.push(update)
+  actions.push(send(created('plain'), completed('plain', [message('normal')])))
+  await run(baseInput, steerOptions)
+  assert.equal(requests.length, count + 3)
+  assert.deepEqual(queued, [update])
+  console.log('WS steer: inline, completion race, acknowledged failure, pending tool result and disabled routes passed')
   await mode(false)
   assert.equal(await bypass(), 'native')
   console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'startup prewarm, llm/stream, tool/metadata recovery, key rotation, speed tiers, metered retry guard and Persistent passed')

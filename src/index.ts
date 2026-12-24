@@ -12,6 +12,7 @@ import { createVideoStore } from './features/video.ts'
 import { allowsVideo } from './shared/contracts.ts'
 import { registerVideoPlayback } from './host/video-playback.ts'
 import { prepareStartup } from './host/prewarm.ts'
+import { registerSteering } from './host/steer.ts'
 
 export const name = 'codex-ws'
 export const inject = ['llm', 'webServer', 'connection', 'settings']
@@ -62,7 +63,8 @@ export function apply(ctx: HostContext, config: unknown) {
       return store.readImageRequest(ref, ctx.llm.imageRequestTarget(route.provider, model, ref), signal)
     },
   })
-  registerCompaction(ctx, state, runtime, projection, clientFor)
+  const prepare = registerCompaction(ctx, state, runtime, projection, clientFor)
+  const steering = registerSteering(ctx, state)
 
   /**
    * Use the channel configuration for every model on an eligible route.
@@ -85,6 +87,9 @@ export function apply(ctx: HostContext, config: unknown) {
     const persistent = !options.purpose && state.persistent(route, options.sessionId, model)
     return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent, model),
       projection(route, model, signal), settings.transport !== 'websocket' ? observe(options) : undefined,
-      !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined, turnKey)
+      !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined, turnKey,
+      settings.remoteCompact && settings.asyncCompact && !options.purpose
+        ? (config, mode, pin) => prepare(options, route, settings, config, mode, pin) : undefined,
+      steering({ ...options, signal }, settings))
   })
 }

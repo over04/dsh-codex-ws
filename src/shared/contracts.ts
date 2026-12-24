@@ -36,6 +36,8 @@ export interface Preferences {
   transport: Transport
   fast: FastMode
   remoteCompact: boolean
+  asyncCompact?: boolean
+  steering?: boolean
   postTurnCompactPercent?: 0 | 65 | 80
 }
 
@@ -97,6 +99,8 @@ export function allowsPersistent(row: ProviderState | undefined, model: string) 
 export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
     typeof value.enabled === 'boolean' &&
+    (value.asyncCompact === undefined || typeof value.asyncCompact === 'boolean') &&
+    (value.steering === undefined || typeof value.steering === 'boolean') &&
     (value.postTurnCompactPercent === undefined || isPostTurnPercent(value.postTurnCompactPercent)) &&
     (value.cacheTtl === undefined || isCacheTtl(value.cacheTtl)) &&
     (value.officialVideo === undefined || value.officialVideo === true) &&

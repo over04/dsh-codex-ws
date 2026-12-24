@@ -137,8 +137,8 @@ function finishTool(session, pending = false) {
   session.surface.nodes.push(assistant.seq, result.seq)
   session.append('step/end', step)
 }
-async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent) {
-  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact, postTurnCompactPercent })
+async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent, asyncCompact = false) {
+  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact, postTurnCompactPercent, asyncCompact })
   const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
   await handler({ method: 'POST', on(name, fn) {
     if (name === 'data') fn(Buffer.from(data))
@@ -148,6 +148,7 @@ async function enable(remoteCompact, transport = 'sse', enabled = true, postTurn
   assert.equal(res.body.providers.find(p => p.provider === 'relay').remoteCompact, remoteCompact)
   assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, false)
   assert.equal(res.body.providers.find(p => p.provider === 'other-relay').postTurnCompactPercent, undefined)
+  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').asyncCompact, undefined)
 }
 function watchProgress(sessionId, compaction) {
   const data = []
@@ -458,6 +459,56 @@ try {
     assert.equal(other.input.some(item => item.type === 'compaction'), false)
   }
   assert.equal((await ask({ toolHistory: {} })).prompt_cache_key, thread)
+  // Prepare an exact closed prefix while the stream is running, then leave new tool pairs outside it.
+  await enable(true, 'sse', true, 0, true)
+  for (const variant of ['pressure', 'edit', 'manual', 'below', 'disabled', 'rejected']) {
+    const idle = variant === 'manual'
+    const subject = owner(!idle, variant === 'edit' ? 6 : 3)
+    const { session } = subject
+    Object.assign(second.agent, subject, { status: 'running', model: { current: () => config } })
+    session.tokens = variant === 'below' ? 83199 : 83200
+    const before = requests.length, background = Promise.withResolvers()
+    replies.push(stream({ type: 'response.created', response: { id: 'original' } }, completed(output)))
+    if (variant !== 'below') replies.push(background.promise)
+    const chunks = await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, tools, signal, sessionId: 'thread',
+      messages: session.deriveMessages() }, () => assert.fail('native chat')))
+    assert.equal(chunks.at(-1).reason.kind, 'stop', 'foreground never awaits a candidate')
+    await tick()
+    assert.equal(requests.length - before, variant === 'below' ? 1 : 2, variant)
+    if (variant === 'below') continue
+    assert.equal(requests.at(-1).body.input.at(-1).type, 'compaction_trigger')
+    assert.equal(requests.at(-1).body.prompt_cache_key, requests[before].body.prompt_cache_key)
+    assert.equal(requests.at(-1).body.client_metadata.turn_id, requests[before].body.client_metadata.turn_id)
+    if (variant === 'disabled') {
+      await enable(false)
+      background.resolve(stream(completed([checkpoint])))
+      await tick()
+      assert.equal(session.surface.replaceGeneration, 0)
+      await enable(true, 'sse', true, 0, true)
+      continue
+    }
+    if (idle) {
+      const tail = session.append('assistant/message', { message: text('assistant', 'new answer') })
+      session.surface.nodes.push(tail.seq)
+      second.agent.status = 'idle'
+    } else finishTool(session)
+    session.tokens = 116000
+    const invalid = variant === 'edit' || variant === 'rejected'
+    if (variant === 'edit') session.eventAt(1).data.content[0].text = 'edited prompt'
+    if (invalid) replies.push(stream(completed([checkpoint])))
+    const pending = idle ? engine.compactNow(second.agent, signal) : engine.compactIfNeeded(second.agent, 'pressure', signal)
+    await tick()
+    if (!invalid) assert.equal(requests.length - before, 2, 'join outstanding request')
+    background.resolve(variant === 'rejected' ? Response.json({ error: { message: 'Unsupported compaction_trigger' } }, { status: 400 })
+      : stream(completed([{ ...checkpoint, encrypted_content: 'prepared-' + variant }])))
+    const result = await pending
+    assert.equal(requests.length - before, invalid ? 3 : 2)
+    assert.equal(!!result.summary[0].codexWs.prepared, !invalid, variant)
+    assert.equal(result.summary[0].codexWs.output.at(-1).encrypted_content, invalid ? 'opaque' : 'prepared-' + variant)
+    assert.deepEqual(result.shadowedSeqs, variant === 'edit' ? [1, 2, 3, 5, 6] : [1, 2, 3])
+    assert.equal(session.surface.nodes.length, idle ? 3 : variant === 'edit' ? 2 : 4)
+  }
+  assert.equal(replies.length, 0)
 } finally {
   globalThis.fetch = fetch
   globalThis.WebSocket = previousWS

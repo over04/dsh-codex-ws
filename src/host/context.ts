@@ -12,7 +12,7 @@ export interface PresetAgent {
   whenIdle?(): Promise<void>
   model?: { current(): ModelChoice | undefined }
   options?: { maxTokens?: number }
-  inbox?: { nextTurn: readonly unknown[]; nextStep: readonly unknown[] }
+  inbox?: { nextTurn: readonly unknown[]; nextStep: readonly unknown[]; remove?(id: string): boolean }
 }
 export interface StartupAssembly {
   tools: ToolSchema[]

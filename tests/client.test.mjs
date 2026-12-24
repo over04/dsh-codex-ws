@@ -81,11 +81,17 @@ test('installed client registers the provider card and a read-only status before
   assert.equal(panel.children.slice(3).some(Boolean), false, 'no extra hint below the settings')
   const controls = panel.children[2]
   assert.deepEqual(controls.children.filter(Boolean).map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
-    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'], ['默认', '30 分钟', '12 小时'],
+    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', '启用'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'], ['默认', '30 分钟', '12 小时'],
   ])
-  assert.equal(controls.children[2].children[1].children[0][0].props['aria-pressed'], true)
-  assert.equal(view('other').children[0].children[2].children[2].children[1].children[0][1].props['aria-pressed'], true)
-  const postTurn = view('other').children[0].children[2].children[4]
+  const optionGroup = (provider, name) => view(provider).children[0].children[2].children.find(group => group?.props?.['aria-label'] === name)
+  const selected = (provider, name, position) => optionGroup(provider, name).children[1].children[0][position].props['aria-pressed']
+  assert.equal(selected('relay', '远程压缩', 0), true)
+  assert.equal(selected('relay', '实时追加指令', 0), true)
+  assert.equal(optionGroup('relay', '异步预压缩'), undefined)
+  assert.equal(selected('other', '远程压缩', 1), true)
+  assert.equal(selected('other', '异步预压缩', 0), true)
+  assert.equal(optionGroup('other', '实时追加指令'), undefined)
+  const postTurn = optionGroup('other', '轮末自动压缩')
   assert.equal(postTurn.props['aria-label'], '轮末自动压缩')
   assert.equal(postTurn.children[1].children[0][0].props['aria-pressed'], true)
   for (const unsub of off) unsub()

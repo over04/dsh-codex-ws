@@ -68,8 +68,10 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
     changes.add(listener)
     return () => changes.delete(listener)
   }
-  for (const { provider, enabled, transport, fast, cacheTtl, remoteCompact, postTurnCompactPercent, persistentModels, videoModels } of rows) {
+  for (const { provider, enabled, transport, fast, cacheTtl, remoteCompact, asyncCompact, steering,
+    postTurnCompactPercent, persistentModels, videoModels } of rows) {
     saved.set(provider, { provider, enabled, transport, fast, remoteCompact,
+      ...(asyncCompact ? { asyncCompact } : {}), ...(steering ? { steering } : {}),
       ...(postTurnCompactPercent ? { postTurnCompactPercent } : {}),
       ...(cacheTtl && cacheTtl !== 'default' ? { cacheTtl } : {}),
       ...(videoModels ? { videoModels } : {}),
@@ -192,10 +194,13 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
             ('postTurnCompactPercent' in body && !isPostTurnPercent(body.postTurnCompactPercent)) ||
             ('enabled' in body && typeof body.enabled !== 'boolean') ||
             ('remoteCompact' in body && typeof body.remoteCompact !== 'boolean') ||
+            ('asyncCompact' in body && typeof body.asyncCompact !== 'boolean') ||
+            ('steering' in body && typeof body.steering !== 'boolean') ||
             ('transport' in body && !isTransport(body.transport)) ||
             ('cacheTtl' in body && !isCacheTtl(body.cacheTtl)) ||
             ('fast' in body && !isFastMode(body.fast)) ||
-            Object.keys(body).some(key => !['provider', 'enabled', 'transport', 'fast', 'cacheTtl', 'remoteCompact', 'postTurnCompactPercent'].includes(key))) {
+            Object.keys(body).some(key => !['provider', 'enabled', 'transport', 'fast', 'cacheTtl', 'remoteCompact',
+              'postTurnCompactPercent', 'asyncCompact', 'steering'].includes(key))) {
           sendJson(res, 400, { error: 'Expected a provider and valid Codex preferences' })
           return
         }
@@ -209,6 +214,15 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         if (body.cacheTtl === 'default') delete next.cacheTtl
         else if (isCacheTtl(body.cacheTtl)) next.cacheTtl = body.cacheTtl
         if (typeof body.remoteCompact === 'boolean') next.remoteCompact = body.remoteCompact
+        if ((body.asyncCompact && (!next.enabled || !next.remoteCompact)) ||
+            (body.steering && (!next.enabled || next.transport === 'sse'))) {
+          sendJson(res, 409, { error: 'Enable Codex mode and the required transport or remote compaction first' })
+          return
+        }
+        for (const key of ['asyncCompact', 'steering'] as const) {
+          if (body[key] === true) next[key] = true
+          else if (body[key] === false) delete next[key]
+        }
         if (isPostTurnPercent(body.postTurnCompactPercent)) {
           if (body.postTurnCompactPercent && (!next.enabled || !next.remoteCompact)) {
             sendJson(res, 409, { error: 'Enable Codex mode and remote compaction first' })
