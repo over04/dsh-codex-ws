@@ -32,7 +32,7 @@ export function steeringExchange(source: Steering, send: (frame: string) => bool
   const close = () => { detach?.(); detach = undefined }
   const state = {
     close, pending: undefined as QueuedSteer | undefined, retire: false,
-    get inFlight() { return !!submitted },
+    get awaitingSuccessor() { return !!waiting },
     get heldUsage() { return waiting && eventUsage(waiting) },
     // A boundary is not a terminal event for the outer DSH stream. It finishes
     // the old response's blocks and advances usage before indices start at zero.

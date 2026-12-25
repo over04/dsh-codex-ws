@@ -44,7 +44,7 @@ test('request, network and stream retry counters do not consume each other', () 
   assert.equal(cfg.unboundedConnectionRetries, true)
   const connection = httpFailure('ENOTFOUND', false, false)
   const ordinary = httpFailure('ENOTFOUND', true, false)
-  const budget = new RetryBudget(1, true)
+  const budget = new RetryBudget(1, 'sse')
   assert.equal(requestRetryDelay(connection, 4, 4), undefined)
   assert.equal(requestRetryDelay(ordinary, 0, 4), undefined)
   for (const delay of [5000, 10000, 20000, 40000, 60000, 60000]) {

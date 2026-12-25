@@ -1,4 +1,4 @@
-import type { Fields, RecoveryListener } from '../shared/contracts.ts'
+import type { Fields, RecoveryListener, Transport } from '../shared/contracts.ts'
 import { providerFailure, retryDelay } from './failure.ts'
 import { eventError, failureStatus, nonempty, type ResponseEvent } from './wire.ts'
 
@@ -12,6 +12,7 @@ export class TransportError extends Error {
   workStarted = false
   usage?: unknown
   exhausted = false
+  retryAtHost = false
   constructor(message: string, { phase = 'stream', code }: ErrorDetails = {}) {
     super(message)
     this.name = 'TransportError'
@@ -90,10 +91,12 @@ export class RetryBudget {
   private retries = 0
   private networkDelay = 5000
   private readonly limit: number
+  private readonly canFallback: boolean
   private fallback: boolean
-  constructor(limit: number, http: boolean) {
+  constructor(limit: number, transport: Transport) {
     this.limit = limit
-    this.fallback = http
+    this.fallback = transport === 'sse'
+    this.canFallback = transport === 'auto'
   }
   get http() { return this.fallback }
   switchToHttp() {
@@ -113,13 +116,14 @@ export class RetryBudget {
     }
     const advice = retryDelay(error.headers ?? {})
     const switchNow = !this.http && (status === 426 || code === 'websocket_message_too_large' || code === 'WS_UNAVAILABLE')
+    if (switchNow && !this.canFallback) throw error
     // The speculative prefix did not contain a user request. Even an unsupported
     // prewarm gets one ordinary full attempt, separately from stream retries.
     if (advice !== undefined && advice > 2147483647) { error.exhausted = true; throw error }
     if (warmup && !switchNow) return advice ?? 0
     const handshake = error.phase === 'connect'
     const retryable = status === undefined || status >= 500 || status === 408 || status === 429 ||
-      (handshake && ![400, 422].includes(status))
+      (this.canFallback && handshake && ![400, 422].includes(status))
     if (!switchNow && !retryable) throw error
     if (status === 429 && advice === undefined) { error.exhausted = true; throw error }
     if (!switchNow && this.retries < this.limit) {
@@ -130,7 +134,7 @@ export class RetryBudget {
       }
       return delay
     }
-    if (!this.http) {
+    if (!this.http && this.canFallback) {
       this.switchToHttp()
       notify?.({ kind: 'fallback' })
       return advice ?? 0

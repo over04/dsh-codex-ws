@@ -561,18 +561,32 @@ test('expiry uses the WS retry budget, never a stale ID on reconnect', async () 
   assert.equal(sent.length, 6)
 })
 
-test('invalid frames, mismatched ids and idle timeouts retire the socket, even with a queued completion', async () => {
+test('invalid frames and mismatched ids retire the socket even with a queued completion', async () => {
   const ok = snapshot('r2', 'ok')
   install(deliver('{', ok), deliver({ type: 'response.created', response: { id: 'r1' } }, ok),
-    deliver({ ...ok, stream_id: 'unexpected' }), () => {}, s => s.close())
+    deliver({ ...ok, stream_id: 'unexpected' }))
   for (const error of [/Invalid WebSocket JSON/, /id changed/, /stream id/]) await assert.rejects(run(), error)
-  await assert.rejects(Array.fromAsync(runTransport({ ...settings, streamIdleTimeoutMs: 8 }, 'websocket', req)), /idle timeout/)
-  const stream = interceptedStream(options, async () => ({ settings, transport: 'websocket' }), {})
-  const chunks = await Array.fromAsync(stream)
-  assert.equal(chunks.length, 1)
-  assert.equal(chunks[0].reason.failure.code, 'STREAM_CLOSED')
-  assert.equal(connections.length, 5)
+  assert.equal(connections.length, 3)
   assert.ok(connections.every(socket => socket.readyState === 3))
+})
+
+test('fixed WS reconnects after idle and close, replays a delta in full and never switches to HTTP', async () => {
+  const config = { ...settings, streamIdleTimeoutMs: 12, streamMaxRetries: 1 }
+  const send = request => Array.fromAsync(runTransport(config, 'websocket', request))
+  const next = extend('r1', 'first')
+  install(deliver(snapshot('r1', 'first')), () => {}, deliver(snapshot('r2', 'second')), s => s.close(), s => s.close())
+  await send(req)
+  assert.deepEqual(await send(next), [snapshot('r2', 'second')])
+  assert.equal(sent[1].body.previous_response_id, 'r1')
+  assert.notEqual(sent[1].socket, sent[2].socket)
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  assert.deepEqual(sent[2].body.input, next.body.input)
+  const runtime = async () => ({ settings: config, transport: 'websocket' })
+  const chunks = await Array.fromAsync(interceptedStream(options, runtime, {}))
+  assert.equal(chunks.at(-1).reason.failure.code, 'CODEX_RETRY_EXHAUSTED')
+  assert.equal(sent.length, 5)
+  assert.deepEqual([1, 3, 4].map(i => sent[i].socket.readyState), [3, 3, 3])
+  assert.equal(sent[2].socket.readyState, 1, 'a separate healthy lease stays reusable')
 })
 
 test('abort during handshake never falls back or sends a request', async () => {
@@ -671,7 +685,11 @@ test('a metered or partially generated failure is outside DSH default automatic 
   assert.equal(metered.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
   assert.equal(metered.at(-1).reason.failure.status, 503)
   assert.equal((await generate('websocket')).at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
-  assert.equal((await generate('websocket')).at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
+  const empty = await generate('websocket')
+  assert.deepEqual(empty.map(c => c.type), ['usage', 'finish'])
+  assert.equal(empty.at(-1).reason.kind, 'stop')
+  assert.equal(empty[0].usage.inputTokens, 70000)
+  assert.equal(sent.length, 4)
   globalThis.fetch = async () => Response.json({ error: failure.error, usage }, { status: 503 })
   const http = await generate('sse')
   assert.equal(http.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
@@ -1038,14 +1056,99 @@ test('auto owns the complete retry budget; a terminal failure cannot start the D
   assert.equal(posts, 6 * 5, 'initial + 5 streams, each initial + 4 HTTP attempts')
 })
 
-test('auto never replays after usage, an item or a partial output, even on connection loss', async () => {
-  for (const event of [{ type: 'response.created', usage: { input_tokens: 4 } },
-    { type: 'response.output_text.delta', delta: 'text' }, { type: 'response.output_item.added', item: { type: 'function_call' } }]) {
+test('WS disconnect discards provisional usage and item identities before restarting a fresh attempt', async () => {
+  for (const transport of ['websocket', 'auto']) {
+    const before = sent.length
+    const usage = { input_tokens: 300, output_tokens: 2 }
+    install(s => {
+      s.message({ type: 'response.created', response: { id: 'lost', usage } })
+      s.message({ type: 'response.output_item.added', output_index: 0, item: { type: 'message', id: 'stale' } })
+      s.dispatchEvent(new Event('error'))
+    }, deliver(snapshot('new', 'ok')))
+    const result = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport }), {}))
+    assert.equal(result.at(-1).reason.kind, 'stop')
+    assert.equal(result.at(-1).replayState.response.codexWsPath, 'ws-retry')
+    assert.deepEqual(result.filter(c => c.type === 'block-end').map(c => c.block.text), ['ok'])
+    assert.ok(!result.some(c => c.type === 'usage'))
+    assert.equal(sent.length, before + 2)
+    assert.notEqual(sent.at(-1).socket, sent.at(-2).socket)
+    closeIdleSockets()
+  }
+})
+
+test('published text and tool blocks hand a disconnect to a new DSH attempt, not the same assembler', async () => {
+  for (const transport of ['auto', 'websocket']) for (const event of [
+    { type: 'response.output_text.delta', delta: 'partial' },
+    { type: 'response.output_item.added', item: { type: 'function_call', call_id: 'old', name: 'sum', arguments: '{' } },
+  ]) {
     const before = connections.length
     install(s => { s.message(event); s.close() })
-    await assert.rejects(run(), /closed/)
+    const result = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport }), {}))
+    assert.equal(result.at(-1).reason.failure.code, 'TRANSPORT')
+    assert.equal(result.filter(c => c.type === 'finish').length, 1)
+    assert.ok(!result.some(c => c.type === 'block-end' && c.block.type === 'tool-call'))
     assert.equal(connections.length, before + 1)
   }
+})
+
+test('a WS disconnect drops staged V2 items and usage before retrying the same trigger', async () => {
+  install(s => {
+    s.message({ type: 'response.output_item.done', item: { ...checkpoint, encrypted_content: 'lost' }, usage: { input_tokens: 99 } })
+    s.close()
+  }, deliver(compacted))
+  const result = await remoteSummary({ ...settings, transport: 'websocket' }, { ...options, purpose: 'compaction' }, {})
+  assert.equal(result.summary[0].codexWs.requestPath, 'ws-retry')
+  assert.equal(result.usage, undefined)
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1].body.input, sent[0].body.input)
+})
+
+test('only a 1009 before the first WS frame switches auto directly to SSE', async () => {
+  const tooLarge = s => s.dispatchEvent(Object.assign(new Event('close'), { code: 1009 }))
+  install(s => { s.message({ type: 'response.created', response: { id: 'gone' } }); tooLarge(s) },
+    deliver(snapshot('reconnected', 'ok')), tooLarge)
+  let posts = 0
+  globalThis.fetch = async () => { posts++; return new Response('data: ' + JSON.stringify(snapshot('sse', 'ok')) + '\n\n') }
+  assert.deepEqual(await run(), [snapshot('reconnected', 'ok')])
+  assert.equal(posts, 0)
+  assert.deepEqual(await run(), [snapshot('sse', 'ok')])
+  assert.equal(posts, 1)
+  assert.equal(sent.length, 3)
+})
+
+test('an uncommitted steer is offered again after a WS drop and commits once on the successor', async () => {
+  let commits = 0
+  const steering = {
+    listen(offer) {
+      if (!commits) offer({ id: 'msg', text: 'updated', commit() { commits++ } })
+      return () => {}
+    },
+    contains: () => false,
+  }
+  const created = id => ({ type: 'response.created', response: { id } })
+  const accepted = id => ({ type: 'response.steer.accepted', steer: { id: 'steer', previous_response_id: id } })
+  install(deliver(created('lost')), s => queueMicrotask(() => { s.message(accepted('lost')); s.close() }),
+    deliver(created('new')), s => queueMicrotask(() => {
+      deliver(accepted('new'), { type: 'response.completed', response: { id: 'new', output: [] } },
+        created('successor'), snapshot('successor', 'ok'))(s)
+    }))
+  const chunks = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport: 'websocket' }), {},
+    undefined, undefined, undefined, undefined, steering))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(commits, 1)
+  assert.deepEqual(sent.map(s => s.body.type), ['response.create', 'response.steer', 'response.create', 'response.steer'])
+  assert.notEqual(sent[0].socket, sent[2].socket)
+  assert.equal(sent[3].body.previous_response_id, 'new')
+})
+
+test('a fixed WS zero budget and cancellation during reconnect cannot send another frame', async () => {
+  const control = new AbortController()
+  install(s => s.close(), s => { s.close(); setImmediate(() => control.abort()) })
+  const send = streamMaxRetries => Array.fromAsync(interceptedStream({ ...options, signal: control.signal },
+    async () => ({ settings: { ...settings, streamMaxRetries }, transport: 'websocket' }), {}))
+  assert.equal((await send(0)).at(-1).reason.failure.code, 'CODEX_RETRY_EXHAUSTED')
+  assert.equal((await send(1)).at(-1).reason.kind, 'aborted')
+  assert.equal(sent.length, 2)
 })
 
 test('auto: /compact, 70 minute sleep, first handshake fails, new socket replays only the new window', async t => {

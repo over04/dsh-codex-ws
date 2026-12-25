@@ -46,7 +46,6 @@ export class ResponseStreamMapper {
   private readonly replay: Fields[] = []
   private readonly timings = new Map<string | number, { position?: number; at: number; item: Fields }>()
   private failure?: LlmFailure
-  private hasText = false
   private readonly route?: ReplayRoute
   private readonly secret?: string
   completed = false
@@ -128,7 +127,6 @@ export class ResponseStreamMapper {
     block.text = final || block.text
     block.closed = true
     const type = item.kind === 'reasoning' ? 'reasoning' : 'text'
-    if (type === 'text' && block.text) this.hasText = true
     chunks.push({ type: 'block-end', index: block.index, block: { type, text: block.text } })
   }
 
@@ -308,7 +306,6 @@ export class ResponseStreamMapper {
       // starts output indices and item IDs over from zero.
       this.attachTimings()
       this.ids.clear(); this.positions.clear(); this.timings.clear(); this.items.clear()
-      this.hasText = false
       this.completed = false
       return
     }
@@ -327,9 +324,8 @@ export class ResponseStreamMapper {
     } else if (terminal === 'incomplete') {
       const failure = providerFailure({ type: 'error', code: reason, message: 'response incomplete: ' + (nonempty(reason) ?? 'unknown') }, this.secret)
       chunks.push({ type: 'finish', reason: { kind: 'error', failure } })
-    } else if (this.failure || (!this.hasText && calls.length === 0)) {
-      const failure = this.failure ?? { code: 'EMPTY_RESPONSE', message: 'Completed response has no text or function calls' }
-      chunks.push({ type: 'finish', reason: { kind: 'error', failure } })
+    } else if (this.failure) {
+      chunks.push({ type: 'finish', reason: { kind: 'error', failure: this.failure } })
     } else {
       const hasCalls = calls.length > 0
       this.attachTimings()

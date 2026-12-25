@@ -2,7 +2,7 @@ import type { ContentBlock, GenerateOptions, StreamChunk, TokenUsage } from '@de
 import type { Settings } from '../host/config.ts'
 import { isVideoRead, record, type ActiveTransport, type Fields, type RecoveryListener, type Transport, type VideoRead } from '../shared/contracts.ts'
 import { answerBinding } from './continuation.ts'
-import { guardReplay, usageOf } from './failure.ts'
+import { guardReplay, safeMessage, usageOf } from './failure.ts'
 import { eventUsage, hasResponseWork, nonempty, terminalType } from './wire.ts'
 import { ResponseStreamMapper, buildCreateBody, projectOptions, abortedFinish, errorFinish, type Projection } from './responses.ts'
 import { runTransport, TransportError, type RequestPath, type Ready } from './transport.ts'
@@ -65,8 +65,9 @@ export async function* interceptedStream(
       return
     }
     secret = settings.apiKey
-    const mapper = new ResponseStreamMapper({ provider, model, baseURL: settings.baseURL, source: settings.source,
+    const newMapper = () => new ResponseStreamMapper({ provider, model, baseURL: settings.baseURL, source: settings.source,
       persistent: settings.persistent && !purpose }, secret)
+    let mapper = newMapper()
     const projected = await whileActive(projectOptions(options, projection, settings), signal)
     signal?.throwIfAborted()
     const turn = sessionId && !purpose ? hostTurn ?? turnKey(options.messages) : undefined
@@ -94,6 +95,16 @@ export async function* interceptedStream(
       return runTransport(config, runtime.transport, {
         steering,
         ...request, sessionId, provider, purpose, signal, turnKey: turn, onRecovery: onTransport?.recovery,
+        resetPartial() {
+          // DSH cannot retract a published block or a committed steer. Its agent
+          // must discard that attempt and reassemble the next one from scratch.
+          if (mapper.blockCount || continued) return false
+          mapper = newMapper()
+          pendingUsage = undefined
+          workStarted = false
+          if (reads.size) { reads.clear(); onRead?.(null) }
+          return true
+        },
         onReady: prepare && ((mode, pin) => {
           try { prepare(config, mode, pin) } catch { /* Speculation must not terminate a foreground reply. */ }
         }),
@@ -183,7 +194,12 @@ export async function* interceptedStream(
     }
     const usage = combined(previousUsage, pendingUsage)
     if (usage) yield { type: 'usage', usage }
-    yield guardReplay(errorFinish(error, { secret }), workStarted)
+    // Only a local WS interruption can hand a published attempt to the host
+    // retry policy. Provider failures and exhausted budgets remain terminal.
+    if (error instanceof TransportError && error.retryAtHost) {
+      const failure = { code: 'TRANSPORT', message: safeMessage(error.message, secret) }
+      yield { type: 'finish', reason: { kind: 'error', failure } }
+    } else yield guardReplay(errorFinish(error, { secret }), workStarted)
   } finally {
     if (reads.size) onRead?.(null)
   }

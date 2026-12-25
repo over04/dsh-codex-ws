@@ -60,7 +60,7 @@ export function providerFailure(event: Fields, secret?: string): LlmFailure {
 
 // DSH normal mode retries these codes at the agent step boundary. Keep the
 // provider status and diagnosis but do not invite a second paid generation.
-const normalRetries = new Set(['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
+const normalRetries = new Set(['INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT'])
 export function guardReplay(chunk: StreamChunk, workStarted: boolean): StreamChunk {
   if (!workStarted || chunk.type !== 'finish' || chunk.reason.kind !== 'error') return chunk
   const { failure } = chunk.reason

@@ -176,12 +176,19 @@ try {
     setImmediate(() => abort.abort())
   })
   assert.equal((await run([user('abort')], { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(4000)]) })).finish.kind, 'aborted')
-  actions.push(socket => socket.close())
+  const empty = completed('empty', [])
+  empty.response.usage = { input_tokens: 21, output_tokens: 0 }
+  actions.push(socket => socket.close(1012, 'restart'), send(empty))
   const closed = await run([user('close')])
-  assert.equal(closed.finish.failure.code, 'STREAM_CLOSED')
+  assert.equal(closed.finish.kind, 'stop')
+  assert.deepEqual(closed.blocks(), [])
+  assert.equal(closed.usage.totalTokens, 21)
+  assert.equal(closed.replayState.response.codexWsPath, 'ws-retry')
   assert.notEqual(requests[6].socket, requests[7].socket)
+  assert.notEqual(requests[7].socket, requests[8].socket)
+  assert.deepEqual(requests[7].body.input, requests[8].body.input)
   assert.equal(actions.length, 0)
-  assert.equal(requests.length, 8)
+  assert.equal(requests.length, 9)
   assert.equal(body.service_tier, undefined)
   for (const [fast, expected] of [['fast', 'priority'], ['ultrafast', 'ultrafast'], ['disabled', undefined]]) {
     const res = { setHeader() {}, end() {} }

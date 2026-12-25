@@ -18,7 +18,8 @@ const spec = process.env.DSH_PLUGIN_SPEC ?? root
 const powerOnly = process.argv[3] === '--power'
 const videoOnly = process.argv[2] === '--video'
 const postOnly = process.argv[2] === '--post-turn'
-const liveOnly = process.argv[2] === '--live'
+const recoveryOnly = process.argv[2] === '--recovery'
+const liveOnly = process.argv[2] === '--live' || recoveryOnly
 const compacted = Promise.withResolvers()
 const videoLayout = powerOnly && process.argv.includes('--video')
 const video = (videoOnly || videoLayout) && execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=160x90:r=5:d=4',
@@ -73,6 +74,14 @@ function liveReply(ws, body) {
   } else if (name === 'Live fixture: replay') {
     requests.push({ method: 'replay', body, ws })
     send(answer('replay', 'Replay complete', 12500))
+  } else if (name === 'Live fixture: disconnect') {
+    requests.push({ method: 'disconnect', body, ws })
+    if (requests.filter(r => r.method === 'disconnect').length === 1) {
+      send({ type: 'response.created', response: { id: 'lost' } },
+        { type: 'response.output_text.delta', output_index: 0, item_id: 'abandoned', delta: 'Discarded partial text' },
+        { type: 'response.output_item.added', output_index: 1, item: { type: 'function_call', call_id: 'lost-call', name: 'lost_tool', arguments: '{' } })
+      ws.close(1011, 'stream interrupted')
+    } else send(answer('recovered', 'Recovered after WS loss', 120))
   } else ws.send(reply('WS', body))
 }
 const reply = (method, body) => {
@@ -316,6 +325,21 @@ try {
           await input.fill('Live fixture: ' + task)
           await click(button('发送消息'))
           await page.locator('p').filter({ hasText: result }).first().waitFor()
+        }
+        if (recoveryOnly) {
+          await ask('disconnect', 'Recovered after WS loss')
+          const attempts = requests.filter(r => r.method === 'disconnect')
+          assert.equal(attempts.length, 2)
+          assert.notEqual(attempts[0].ws, attempts[1].ws)
+          assert.equal(attempts[1].body.previous_response_id, undefined)
+          assert.doesNotMatch(JSON.stringify(attempts[1].body.input), /Discarded partial text|lost-call|lost_tool/)
+          await ask('replay', 'Replay complete')
+          const next = requests.find(r => r.method === 'replay').body
+          assert.doesNotMatch(JSON.stringify(next.input), /Discarded partial text|lost-call|lost_tool/)
+          assert.ok(next.previous_response_id === 'recovered' || JSON.stringify(next.input).includes('Recovered after WS loss'))
+          assert.deepEqual(errors, [])
+          console.log('Real Web session: interrupted text and unfinished tool discarded, WS retry and clean subsequent history passed')
+          continue
         }
         await ask('seed', 'Seed received')
         await ask('prepare', 'Parallel reply')

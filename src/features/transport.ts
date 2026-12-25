@@ -20,6 +20,8 @@ export type RequestPath = 'ws-new' | 'ws-reused' | 'ws-delta' | 'ws-restored' | 
 export type Ready = (transport: ActiveTransport, turn: TurnRoute) => void
 interface Request {
   onReady?: Ready
+  // A consumer may restart in place only if it can discard the interrupted attempt.
+  resetPartial?: () => boolean
   steering?: Steering
   body: CreateBody
   requestId: string
@@ -378,14 +380,15 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
   let pending = 0
   let failure: TransportError | undefined, wake: (() => void) | null, timer: NodeJS.Timeout | undefined
   let terminalReceived = false
+  let receivedFrame = false
   let responseId: string | undefined
   const notify = () => { const fn = wake; wake = null; fn?.() }
   const fail = (message: string, code = 'STREAM_CLOSED') => {
     if (failure || terminalReceived) return
     failure = new TransportError(message, { code })
-    // An accepted steer may already have completed a billable response before
-    // its successor opens. Never automatically replay that exchange on loss.
-    if (steering?.inFlight) { failure.workStarted = true; failure.usage = steering.heldUsage }
+    // Until a terminal is held, the pending input is still in the native queue
+    // and can be offered on a new socket. Never replay a completed predecessor.
+    if (steering?.awaitingSuccessor) { failure.workStarted = true; failure.usage = steering.heldUsage }
     clearTimeout(timer)
     closeSocket(socket)
     notify()
@@ -402,9 +405,10 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
     }
     try {
       const text = decodeText(event.data)
+      receivedFrame = true
       const bytes = Buffer.byteLength(text)
       if (pending + bytes > MAX_PENDING_BYTES || queue.length >= MAX_PENDING_EVENTS) {
-        fail('WebSocket response queue limit exceeded')
+        fail('WebSocket response queue limit exceeded', 'MALFORMED_RESPONSE')
         return
       }
       const data = parseEvent(text)
@@ -424,7 +428,7 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
         responseId = isBoundary(frame) ? undefined : responseId ?? id
         terminalReceived = terminalType(frame) !== undefined
         const size = frame === data ? bytes : Buffer.byteLength(JSON.stringify(frame))
-        if (pending + size > MAX_PENDING_BYTES) { fail('WebSocket response queue limit exceeded'); return }
+        if (pending + size > MAX_PENDING_BYTES) { fail('WebSocket response queue limit exceeded', 'MALFORMED_RESPONSE'); return }
         pending += size
         queue.push({ event: frame, bytes: size })
       }
@@ -437,7 +441,7 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
   const onClose = (event: Event) => {
     const code = record(event).code
     fail('WebSocket closed before response finished' + (typeof code === 'number' ? ` (${code})` : ''),
-      code === 1009 ? 'websocket_message_too_large' : 'STREAM_CLOSED')
+      code === 1009 && !receivedFrame ? 'websocket_message_too_large' : 'STREAM_CLOSED')
   }
   const onAbort = () => fail('Request was aborted', 'ABORTED')
   socket.addEventListener('message', onMessage)
@@ -803,7 +807,8 @@ export async function* runTransport(settings: Settings, transport: Transport, re
 }
 
 // Stream and HTTP-request retries have separate budgets. A fresh socket never
-// receives the old incremental frame; once billable work starts we never replay.
+// receives the old incremental frame. Only an actual WS disconnect can restart
+// a partial attempt; a provider terminal or an interrupted steer cannot.
 async function* recoverStream(settings: Settings, transport: Transport, request: Request) {
   const { provider, sessionId, purpose, signal } = request
   checkAbort(signal)
@@ -822,7 +827,7 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
     finally { signal?.removeEventListener('abort', abort) }
     checkAbort(signal)
   }
-  const budget = new RetryBudget(settings.streamMaxRetries ?? 5, transport === 'sse' || (auto && session.http))
+  const budget = new RetryBudget(settings.streamMaxRetries ?? 5, auto && session.http ? 'sse' : transport)
   const waitForNetwork = settings.unboundedConnectionRetries !== false && !purpose && !!sessionId && !request.bounded
   const turn = routeFor(session, request.turnKey, body, request.window)
   const prefix = auto && !session.initialized && !budget.http && !settings.persistent ? warmPrefix(request) : 0
@@ -861,28 +866,27 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
       return
     } catch (error) {
       checkAbort(signal)
-      if (!(error instanceof TransportError) || work || error.workStarted || ended) throw error
+      if (!(error instanceof TransportError) || error.workStarted || ended) throw error
+      if (work && (http || error.code !== 'STREAM_CLOSED')) throw error
       if (settings.persistent && error.phase === 'request' && clockRejected(body, error.message, error.status)) {
         throw new ClockRejected()
       }
-      if (transport === 'websocket') {
-        // Explicit WS preserves the original opt-in contract: only a refused
-        // continuation gets one full reconstruction; DSH owns other retries.
-        if (fresh || error.code !== 'WS_RESET') throw error
-      } else {
-        const preconnect = !fresh && prefix > 0 && error.phase === 'connect' && (error.status ?? 0) >= 500
-        const delay = budget.decide(error, preconnect, waitForNetwork, attempt.onRecovery)
-        if (!http && budget.http) {
-          const permanent = error.phase === 'connect' && error.status === 426
-          const active = pool.sessions.get(key)
-          if (active && (permanent || (active === session && !active.http))) {
-            active.http = true
-            active.retryWsAt = permanent ? undefined : Date.now() + Math.max(300_000, delay)
-            for (const lease of pool.idle) if (lease.key === key) remove(lease, true)
-          }
+      const preconnect = !fresh && prefix > 0 && error.phase === 'connect' && (error.status ?? 0) >= 500
+      const delay = budget.decide(error, preconnect, waitForNetwork, attempt.onRecovery)
+      if (!http && budget.http) {
+        const permanent = error.phase === 'connect' && error.status === 426
+        const active = pool.sessions.get(key)
+        if (active && (permanent || (active === session && !active.http))) {
+          active.http = true
+          active.retryWsAt = permanent ? undefined : Date.now() + Math.max(300_000, delay)
+          for (const lease of pool.idle) if (lease.key === key) remove(lease, true)
         }
-        await waitForRetry(delay, signal)
       }
+      if (work && !attempt.resetPartial?.()) {
+        error.retryAtHost = true
+        throw error
+      }
+      await waitForRetry(delay, signal)
       fresh = true
     }
   }

@@ -72,6 +72,13 @@ async function v2(settings: Settings, options: GenerateOptions, request: ReturnT
       compactionTail: tail,
       turnKey,
       bounded: !turnKey,
+      resetPartial() {
+        // An unfinished checkpoint is local to the lost socket.
+        done.length = 0
+        usage = undefined
+        workStarted = false
+        return true
+      },
       onTransport: (_, path) => { requestPath = path },
       body: { ...body, input: [...input, { type: 'compaction_trigger' }] },
     })) {

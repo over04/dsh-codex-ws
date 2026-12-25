@@ -25,7 +25,7 @@ test('Undici handshake failures preserve their own status, retry hint and reques
   t.after(() => { closeIdleSockets(); server.close() })
   const config = resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test' })
   const results = await Promise.allSettled(['426', '503', 'reset'].map(requestId => Array.fromAsync(
-    runTransport(config, 'websocket', { requestId, body: { input: [] }, signal: AbortSignal.timeout(2500) }))))
+    runTransport({ ...config, streamMaxRetries: 0 }, 'websocket', { requestId, body: { input: [] }, signal: AbortSignal.timeout(2500) }))))
   for (const [i, status] of [426, 503, undefined].entries()) {
     const error = results[i].reason
     assert.equal(error.phase, 'connect')
@@ -36,6 +36,24 @@ test('Undici handshake failures preserve their own status, retry hint and reques
     } else assert.match(error.message, /UND_ERR_SOCKET|ECONNRESET/)
     assert.doesNotMatch(JSON.stringify(error), /local-test|must-not-leak/)
   }
+})
+
+test('fixed WS retries a transient handshake but stops at an explicit authentication rejection', async t => {
+  const server = createServer()
+  let attempts = 0
+  server.on('upgrade', (_, socket) => {
+    const status = ++attempts === 1 ? '503 Unavailable' : '401 Unauthorized'
+    socket.end(`HTTP/1.1 ${status}\r\nRetry-After-Ms: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { closeIdleSockets(); server.close() })
+  const settings = resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test' })
+  const result = await Array.fromAsync(interceptedStream({ provider: 'local', model: 'model', messages: [],
+    signal: AbortSignal.timeout(2500) }, async () => ({ settings, transport: 'websocket' }), {}))
+  assert.equal(attempts, 2)
+  assert.equal(result.at(-1).reason.failure.code, 'AUTH')
+  assert.equal(result.at(-1).reason.failure.status, 401)
 })
 
 test('a terminal handshake refusal reaches DSH with no HTTP replay and no blank message', async t => {

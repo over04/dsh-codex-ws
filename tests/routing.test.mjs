@@ -15,7 +15,7 @@ test('WS defaults and limits follow the stream policy, not the outer DSH retry b
   assert.equal(cfg.connectTimeoutMs, 15000)
   assert.equal(resolveSettings({ streamMaxRetries: 299 }).streamMaxRetries, 100)
   assert.equal(resolveSettings({ streamMaxRetries: 0 }).streamMaxRetries, 0)
-  const budget = new RetryBudget(2, false)
+  const budget = new RetryBudget(2, 'auto')
   const error = new TransportError('offline', { phase: 'connect' })
   const ms = budget.decide(error, false)
   assert.ok(ms >= 180 && ms <= 220)

@@ -29,10 +29,11 @@
 - [握手](../src/features/handshake.ts)按同步构造的 Undici 请求对象关联状态、服务端等待时间、请求 ID 和连接错误码；成功握手兼容两种协商上限事件。所有监听器在建连完成、失败或取消时释放。
 - [轮次路由](../src/features/routing.ts)按 `agents.turnBoundaryOf(session).openTurnStartSeq` 区分用户和后台触发的真实轮次，缺失宿主投影时使用最后一条直接用户消息的 ID，分离可变元数据和可续接的规范输入。同一轮自动压缩只推进 `window_number`，复用 `turn_id` 和首次有效的 `x-codex-turn-state`，实际换轮才切换路由。手动压缩单独路由。窗口号随检查点持久化，冷恢复、回滚和重复密文均以会话中的窗口为准。
 - [启动预热](../src/host/prewarm.ts)按 [Codex 0.180.0](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/startup_prewarm.rs) 的前台抢占时序执行。仅新建或清空后空闲的 Agent、WS 优先、具有提示缓存标识的普通模式会话参与；`prewarm: false` 关闭。就绪请求不串行补发预热。工具和系统消息由宿主的作用域组装，不提交会话事件；预热只发送开发者前缀和工具声明。发送前有输入则交出连接，发送后等候完成，仅在同连接、配置及前缀均匹配时复用响应 ID。热重载、历史恢复、辅助任务和重连不补预热。
-- [重试](../src/features/recovery.ts)以一次流为单位：`streamMaxRetries` 默认 5，连接超时 15 秒，流空闲超时 300 秒；优先取 Retry-After，否则从 200 毫秒开始指数退避并加 ±10% 抖动。HTTP 426、超出协商帧长或关闭码 1009 直接切换。握手 426 禁用当前客户端的 WS；其他回退在 max(5 分钟, Retry-After) 后由新前台请求重探，旧一代连接不能回池。HTTP 接手后使用新的流重试预算。预算耗尽使用 `CODEX_RETRY_EXHAUSTED`，避免叠加 DSH 默认重试。
+- [重试](../src/features/recovery.ts)以一次流为单位：`streamMaxRetries` 默认 5，连接超时 15 秒，流空闲超时 300 秒；优先取 Retry-After，否则从 200 毫秒开始指数退避并加 ±10% 抖动。WS 优先在 HTTP 426、超出协商帧长、首帧前以 1009 关闭或重试耗尽时切换到 SSE。握手 426 禁用当前客户端的 WS；其他回退在 max(5 分钟, Retry-After) 后由新前台请求重探，旧一代连接不能回池。HTTP 接手后使用新的流重试预算。最终预算耗尽使用 `CODEX_RETRY_EXHAUSTED`，避免叠加 DSH 默认重试。
 - [运行实例](../src/host/lifecycle.ts)按 Agent 归属连接和降级状态。`agent/disposed` 中止请求并清理本实例，原会话重新加载时保留缓存身份、重新允许 WS。热重载按 Agent 对象验证，避免旧实例释放误伤新客户端。
 - SSE 内层对发起请求时的传输失败和 5xx 独立使用 `requestMaxRetries`（默认 4）。主对话及活跃轮次内 V2 的 HTTP 建连失败进入 `unboundedConnectionRetries`（默认开启），等待 5、10、20、40、60 秒，封顶后持续等待，不消耗普通流预算。流开始后断线、辅助用途、轮外压缩不进入无限等待。
-- 显式 SSE 使用相同的 HTTP 恢复策略，显式 WebSocket 仍由宿主负责常规重试。`recovery` 状态流仅传阶段和次数，切换请求、终止或取消时清除。任何有计量或输出的失败均不自动重放。
+- 显式 SSE 使用相同的 HTTP 恢复策略。显式 WebSocket 使用同一套 WS 重连策略，不切换到 SSE。`recovery` 状态流仅传阶段和次数，切换请求、终止或取消时清除。
+- WS 在终态前关闭、报错或空闲超时时，尚未向 DSH 发出内容块的请求会清除暂存的用量、输出项和视频读取状态，V2 清除未完成的检查点，使用新连接全量重试。已经发出内容块或提交了插话时，返回 `TRANSPORT`，由宿主按渠道策略开新请求，避免拼接两次生成或执行残缺工具。已收到插话前段终态、正等待后继响应时不重放该终态。
 
 ## 实时追加指令
 
@@ -53,12 +54,12 @@
    - [压力判断](../src/host/pressure.ts)按宿主计量加待提交用户文本计算 90% 触发线。换小窗口按目标容量判断，旧模型生成 V2，目标模型回放。未配对工具不压缩。自动压缩覆盖到最近闭合的回答或工具组，未消费的尾部留在检查点外。
    - [内容保留](../src/features/retention.ts)按每 4 个 UTF-8 字节一个 token、图片 1,844 token，从新到旧分配 64,000 token。图片只保存附件引用。密文每 12 字节估一 token，计入缩减和下一次实际用量锚定之前的压力。超过 95% 可用窗口时只替换压缩副本的连续工具结果后缀。
    - 显式选区保持不变。手动压缩经核验包含末条回答时，重放只略过紧邻且摘要指纹相同的回答，编辑后照常发出。计量服务或容量不可用时仍由宿主选区。
-3. 响应 ID 明确失效且无输出、无计量时，用原逻辑输入新建连接并全量重试，WS 优先计入统一重试预算。仅有响应头的 `codex.response.metadata` 或 `response.metadata` 不算输出。只有触发项明确被拒且未产生输出或计量时才改走独立接口。压缩结果不建立对话基线；检查点后首轮发送新窗口，后续才能基于新回答续接。
+3. 响应 ID 明确失效且无输出、无计量时，用原逻辑输入新建连接并全量重试，计入 WS 重试预算。仅有响应头的 `codex.response.metadata` 或 `response.metadata` 不算输出。只有触发项明确被拒且未产生输出或计量时才改走独立接口。压缩结果不建立对话基线；检查点后首轮发送新窗口，后续才能基于新回答续接。
 4. [插件重装](../src/index.ts)时，同一 Cordis 根下的新版可在 15 秒内接手仍在线的空闲会话连接。只移交有缓存身份的对话连接，按凭据、端点、配置来源、渠道、会话和用途匹配。卸载即中止在途请求，未接管连接超时关闭。健康的会话连接不设本地空闲和年龄上限；辅助连接保留 3 分钟上限。
 5. [完成响应](../src/features/stream.ts)在 DSH 回放元数据中附加 `codexWsBinding`，绑定请求配置、历史、回答、来源与当前凭据。重启、断线或改用 SSE 后，若手动选区恰好只留末条回答，且校验通过，V2 会把该回答还原到触发项前；不向新连接发送旧响应 ID，不增加预热请求。旧版本没有该标记、内容被编辑或配置改变时只发送 DSH 选区。该标记不进入上游请求。
 6. 查看 `compaction/summary`：`summary[0].codexWs.requestPath` 区分 `ws-delta`、`ws-reused`（同连接全量）、`ws-new`、`ws-restored`（新连接恢复已校验的末条回答）、`ws-retry`、`sse` 和 `compact`。它只记录传输路径，不写密钥或响应 ID，也不进入模型输入。实际缓存读取看 `usage.cacheReadTokens`，显式 `0` 表示未命中，缺字段表示未知。读缓存占比的分母为 DSH 的 `inputTokens + cacheReadTokens + cacheWriteTokens`，不含输出。
 7. DSH 把指令、技能目录、时间和运行环境也标作 `user` 角色。[构造请求](../src/features/responses.ts)时原样发送整个选区，仅将来源是 `user` 或没有来源的直接输入列为 V2 明文保留候选。新窗口标记 `userPrefixOnly`，再次压缩时可继续保留这些用户原话。旧版及独立接口的检查点仍原样回放，但不会把来源不明的提示再次当作用户输入抄进新检查点。宿主在窗口尾部按需追加的最新上下文保持原样。
-8. 普通会话与工具调用记录实际传输路径 `message.source.replayState.response.codexWsPath`。若中途已收到输出或用量信号，遇到默认可重试的模型错误会保留原状态码和错误信息，返回 `CODEX_REPLAY_BLOCKED`；两版宿主的默认 `normal` 策略都不会重试该码。显式配置的 `always` 策略由宿主控制。前导累计用量仅用于终态未提供计量的情况，不与终态重复相加。
+8. 普通会话与工具调用记录实际传输路径 `message.source.replayState.response.codexWsPath`。成功完成且没有正文或工具调用时返回 `stop`，保留用量和已有的推理回放信息。若已有输出或用量后收到明确的模型错误，原本可自动重试的错误保留原状态码和信息，返回 `CODEX_REPLAY_BLOCKED`。显式配置的 `always` 策略由宿主控制。前导累计用量仅用于同一次请求的终态未提供计量的情况，不与终态重复相加。
 
 ## 验证
 
@@ -69,6 +70,7 @@
 - [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖已完成工具步骤的压力压缩、短选区保护、重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - 轮末压缩与时钟兼容：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --post-turn`。在隔离的 Web 会话中重现 `Unsupported tool type: clock`，检查最终回答、轮末压缩和下一轮检查点。最低版本换成 `0.2.2-rc.5`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
+- 断线恢复：`dsh-plugin-tools compat exec --version 0.4.0-alpha.1 --offline -- node tests/composer.browser.mjs --recovery`。在独立 Web 会话中发送部分正文和未完成的函数参数后断开 WS，检查宿主重新请求，后续历史不包含中断内容。
 - 运行 `dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --live`，以及 `0.2.2-rc.5` 对应命令。用独立的 Web 会话和本机 WS 对照并发预压缩、轮末采纳、插话发送、自动续答及下一轮单次回放。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
 - 视频专项：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --video`，换成 `0.2.2-rc.5` 复测旧版。需要 WebKit 和本机 FFmpeg（仅生成测试视频）。使用独立工作目录、两种视口与本机模拟 Files、SSE 和 WS，不访问付费模型。

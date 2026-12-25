@@ -60,7 +60,23 @@ test('refusal, partial and terminal-only content assemble identically without du
   assert.deepEqual(assemble(done(0, m), end()).blocks, result.blocks)
   assert.deepEqual(assemble(end([m])).blocks, result.blocks)
   assert.deepEqual(assemble({ type: 'response.done', response: { status: 'completed', output: [m] } }).blocks, result.blocks)
-  assert.equal(assemble(end()).finish.failure.code, 'EMPTY_RESPONSE')
+})
+
+test('empty and reasoning-only completions stop normally and preserve usage and replay state', () => {
+  assert.deepEqual(assemble(end()).finish, { kind: 'stop' })
+  const usage = { input_tokens: 21, output_tokens: 3 }
+  const empty = assemble({ type: 'response.done', response: { status: 'completed', id: 'empty', usage } })
+  assert.deepEqual(empty.chunks.map(c => c.type), ['usage', 'finish'])
+  assert.equal(empty.finish.kind, 'stop')
+  assert.equal(empty.usage.totalTokens, 24)
+  assert.equal(empty.replayState.response.responseId, 'empty')
+  assert.deepEqual(empty.blocks, [])
+  const reasoning = { type: 'reasoning', id: 'r', summary: [], encrypted_content: 'opaque' }
+  const result = assemble(done(0, reasoning), end([], { usage }))
+  assert.equal(result.finish.kind, 'stop')
+  assert.equal(result.usage.outputTokens, 3)
+  assert.equal(JSON.parse(result.replayState.blocks[0].thinkingSignature).encrypted_content, 'opaque')
+  assert.equal(assemble(end({})).finish.failure.code, 'MALFORMED_RESPONSE')
 })
 
 test('parallel functions retain independent indices, raw arguments and a single validated close', () => {
