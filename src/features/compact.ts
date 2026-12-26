@@ -8,6 +8,7 @@ import type { CompactionKind } from './routing.ts'
 import { providerFailure, safeMessage, usageOf } from './failure.ts'
 import { replayBlocks, timingItem } from './replay.ts'
 import { clockRejected, codexClockBody, readClock, useLocalClock } from './persistent.ts'
+import { LiteRejected, useStandardResponses } from './lite.ts'
 import { buildCreateBody, projectOptions, systemText, type Projection } from './responses.ts'
 import { requestHeaders, runTransport, TransportError, type RequestPath } from './transport.ts'
 import { eventError, eventUsage, hasResponseWork, nonempty, terminalType, type CreateBody } from './wire.ts'
@@ -43,7 +44,7 @@ function continuationTail(settings: Settings, { provider, model }: GenerateOptio
   const response = record(record(answer.source.replayState).response)
   const responseId = nonempty(response.responseId)
   if (!responseId || response.stopReason !== 'stop') return
-  const { body } = buildCreateBody(settings, { provider, model, messages: [answer] }, { transport: settings.transport })
+  const { body } = buildCreateBody({ ...settings, standardResponses: true }, { provider, model, messages: [answer] }, { transport: settings.transport })
   if (!body.input.some(item => item.role === 'assistant')) return
   // The local time reminder belonged to the sampled input, not the response.
   const original = settings.localClock && readClock(response.codexWsClock)
@@ -55,7 +56,7 @@ function continuationTail(settings: Settings, { provider, model }: GenerateOptio
 
 async function v2(settings: Settings, options: GenerateOptions, request: ReturnType<typeof buildCreateBody>,
   phase: CompactionPlan['phase'], answer?: Message, turnKey?: string): Promise<WindowResult | undefined> {
-  const { body, requestId, window, precedingResponseId } = request
+  const { body, requestId, window, precedingResponseId, responsesLite } = request
   const { provider, sessionId, signal } = options
   const cacheKey = body.prompt_cache_key
   const tail = cacheKey ? continuationTail(settings, options, body, answer) : undefined
@@ -65,13 +66,15 @@ async function v2(settings: Settings, options: GenerateOptions, request: ReturnT
   let usage: unknown
   let requestPath: RequestPath | undefined
   let workStarted = false
+  const runSettings = phase === 'post_turn'
+    ? { ...settings, streamMaxRetries: Math.min(settings.streamMaxRetries ?? 5, 2) } : settings
   try {
-    for await (const event of runTransport(settings, settings.transport, {
-      provider, sessionId, signal, requestId, window, precedingResponseId,
+    for await (const event of runTransport(runSettings, settings.transport, {
+      provider, sessionId, signal, requestId, window, precedingResponseId, responsesLite,
       compactionPhase: phase ?? (turnKey ? 'mid_turn' : 'standalone_turn'),
       compactionTail: tail,
       turnKey,
-      bounded: !turnKey,
+      bounded: !turnKey || phase === 'post_turn',
       resetPartial() {
         // An unfinished checkpoint is local to the lost socket.
         done.length = 0
@@ -164,9 +167,13 @@ export async function remoteSummary(settings: Settings, options: GenerateOptions
   // Both remote paths belong to the conversation. Only clear the auxiliary
   // purpose on this copy: native DSH summaries still have a separate cache key.
   const projected = await projectOptions({ ...options, purpose: undefined }, projection, settings)
-  const summarize = (config: Settings) => compactProjected(config, options, projected, projection, answer, turnKey, plan)
-  try { return await summarize(settings) }
-  catch (error) { return summarize(useLocalClock(settings, error)) }
+  let current = settings
+  for (;;) {
+    try { return await compactProjected(current, options, projected, projection, answer, turnKey, plan) }
+    catch (error) {
+      current = error instanceof LiteRejected ? useStandardResponses(current, error) : useLocalClock(current, error)
+    }
+  }
 }
 
 async function compactProjected(settings: Settings, options: GenerateOptions, projected: Awaited<ReturnType<typeof projectOptions>>,
@@ -192,7 +199,15 @@ async function compactProjected(settings: Settings, options: GenerateOptions, pr
     const instructions = head?.role === 'system'
       ? systemText(head.content) || undefined
       : undefined
-    result = await standalone(settings, body, instructions, AbortSignal.any([signal, AbortSignal.timeout(settings.streamIdleTimeoutMs)]),
+    const standaloneBody = request.responsesLite
+      ? buildCreateBody({ ...settings, standardResponses: true }, projected, { transport: 'sse', profile: projection.profile }).body
+      : body
+    if (request.responsesLite && plan.excessTokens) {
+      const trimmed = trimToolSuffix(standaloneBody.input, plan.excessTokens)
+      if (!trimmed) throw Error('裁剪末尾工具结果后仍超出 Codex 压缩窗口')
+      standaloneBody.input = trimmed
+    }
+    result = await standalone(settings, standaloneBody, instructions, AbortSignal.any([signal, AbortSignal.timeout(settings.streamIdleTimeoutMs)]),
       requestId, provider, options.sessionId)
   }
   signal.throwIfAborted()

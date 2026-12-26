@@ -133,7 +133,7 @@ export function registerCompaction(
   // Pre-step runs before claimed user input is committed. Count it for the trigger,
   // but never append it to the old window. Preset engines are shared between agents.
   const pending = new AsyncLocalStorage<StepInput>()
-  const plans = new AsyncLocalStorage<{ id: string; plan: CompactionPlan }>()
+  const plans = new AsyncLocalStorage<{ id: string; plan: CompactionPlan; turnKey?: string }>()
   ctx.on('agent/pre-step', ({ agent, step, messages, modelSelection }, next) => {
     const prior = agent.session?.requestHeader?.()?.config.provider
     if (!prior) return next()
@@ -145,12 +145,12 @@ export function registerCompaction(
   ctx.effect(() => () => { pending.disable(); plans.disable() }, 'codex-ws: release compaction scopes')
 
   const mounted = new WeakSet<Engine>()
-  registerPostTurn(ctx, state, (agent, id, signal) => {
+  registerPostTurn(ctx, state, (agent, id, signal, turnKey) => {
     const service = ctx.get('agentPresets')?.serviceFor(agent, 'compaction') ?? ctx.get('compaction')
     const engine = instance(service)
     const compactNow = service?.compactNow
     if (engine && compactNow && mounted.has(engine)) {
-      return plans.run({ id, plan: { phase: 'post_turn' } }, () => compactNow.call(service, agent, signal))
+      return plans.run({ id, plan: { phase: 'post_turn' }, turnKey }, () => compactNow.call(service, agent, signal))
     }
   })
 
@@ -227,13 +227,14 @@ export function registerCompaction(
       // are keyed by command ID, automatic rows by compaction ID.
       const start = session.eventAt(session.seq - 1)
       const id = start?.type === 'compaction/start' ? start.data.sourceCommandId ?? start.data.compactionId : undefined
-      const manual = start?.type === 'compaction/start' && start.data.turn === null
-      const answer = manual ? retainedAnswer(session, input) : undefined
+      const idleStart = start?.type === 'compaction/start' && start.data.turn === null
+      const manual = idleStart && !postTurn
+      const answer = idleStart ? retainedAnswer(session, input) : undefined
       const finish = session.id && id ? compacting(session.id, route.provider, id) : undefined
       try {
         const { settings } = await whileActive(runtime(route, preferences(route.provider), persistent(route, session.id, model), model), signal)
         signal.throwIfAborted()
-        const candidate = await prepared.take(session, route, model, settings, input, signal)
+        const candidate = await prepared.take(session, route, model, settings, input, signal, postTurn)
         if (candidate) return candidate
         signal.throwIfAborted()
         const options: GenerateOptions = {
@@ -241,11 +242,12 @@ export function registerCompaction(
           messages: [...input.messages], tools: input.tools && [...input.tools], reasoningEffort: config?.reasoningEffort,
           maxTokens: config?.maxTokens, temperature: config?.temperature,
         }
-        const plan: CompactionPlan = manual ? { phase: postTurn ? 'post_turn' : 'standalone_turn',
+        const plan: CompactionPlan = idleStart ? { phase: postTurn ? 'post_turn' : 'standalone_turn',
           selectionTokens: manualSelectionTokens(session, input.messages, ctx.get('tokenMeter')?.measure(session)),
         } : scope && scope.id === session.id ? scope.plan : { phase: 'pre_turn' }
+        const routeTurnKey = manual ? undefined : (postTurn ? scope?.turnKey ?? turnKey : turnKey)
         return await whileActive(remoteSummary(settings, options, projection(route, model, signal), answer,
-          manual ? undefined : turnKey, plan), signal)
+          routeTurnKey, plan), signal)
       } finally {
         finish?.()
       }

@@ -101,16 +101,6 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     const [preview, setPreview] = useState<number>()
     const [pull, setPull] = useState<Pull>()
     const [engaging, setEngaging] = useState(false)
-    const [notice, setNotice] = useState(false)
-    const previous = useRef(active)
-    useLayoutEffect(() => {
-      const entered = active && previous.current === false
-      previous.current = active
-      setNotice(!!entered)
-      if (!entered) return
-      const timer = window.setTimeout(() => setNotice(false), 2400)
-      return () => window.clearTimeout(timer)
-    }, [active])
     const [error, setError] = useState('')
     useLayoutEffect(() => {
       if (!root.current || openModels) return
@@ -134,10 +124,7 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     const infinite = (active || engaging) && preview === undefined
     const holding = pull === 'hold'
     const label = infinite || holding ? 'Persistent' : levels[shown]?.label ?? (zh ? '默认' : 'Default')
-    const hint = holding ? (zh ? '继续按住即可启用' : 'Keep holding to enable')
-      : infinite && notice ? (zh ? '使用额度消耗更快' : 'Uses your quota faster') : undefined
     const reset = zh ? '恢复默认推理等级' : 'Reset to default effort'
-    const mode = active ? (zh ? '退出持续推理' : 'Turn off Persistent') : (zh ? '开启持续推理' : 'Turn on Persistent')
     const effort = zh ? '推理等级' : 'Reasoning effort'
     const change = async (action: () => Promise<void>) => {
       if (blocked) return
@@ -226,8 +213,8 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     h('div', { className: 'cw-title', 'aria-live': 'polite', title: label }, h('span', { key: label }, label)),
     h(open ? 'button' : 'div', { className: 'cw-model', title: name,
       ...(open ? { type: 'button', role: 'menuitem', 'aria-label': title, disabled: locked || pending, onClick: open } : {}),
-    }, h('span', { key: hint ?? name, className: hint ? 'cw-hint' : undefined }, hint ?? shortName(name)),
-    open && !hint && icon('M9 5l7 7-7 7', 10, 2.5)),
+    }, h('span', null, shortName(name)),
+    open && icon('M9 5l7 7-7 7', 10, 2.5)),
     fixed || (locked && !busy)
       ? h('span', { className: 'cw-lock', role: 'img', title: lock, 'aria-label': lock },
         icon('M6 10h12a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3', 16))
@@ -235,7 +222,7 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
         disabled: blocked || (!active && levels[index]?.id === standard), onClick: () => selectLevel(standard),
       }, icon('M3.5 4.5v6h6 M4 10a8.5 8.5 0 1 1 1.5 7.4', 16)),
     (count > 0 || allowPersistent) && h('div', { className: 'cw-row', ref: row }, slider,
-      allowPersistent && h('button', { className: 'cw-infinity', type: 'button', role: 'switch', 'aria-label': 'Persistent', title: mode,
+      allowPersistent && h('button', { className: 'cw-infinity', type: 'button', role: 'switch', 'aria-label': 'Persistent',
         'aria-checked': active === true, disabled: blocked, onClick: () => change(() => setPersistent(!active)),
       }, h('svg', { viewBox: '0 0 24 24', width: 17, height: 17, fill: 'none', stroke: 'currentColor',
         strokeWidth: 1.6, strokeLinecap: 'round', 'aria-hidden': true },

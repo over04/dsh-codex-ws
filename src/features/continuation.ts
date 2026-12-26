@@ -62,8 +62,9 @@ export function projectCompletedOutput(response: unknown) {
     } else if (item.type === 'function_call') {
       const id = nonempty(item.call_id)
       if (!id || calls.has(id) || !nonempty(item.name) || !validArguments(item.arguments)) return null
+      const namespace = nonempty(item.namespace)
       calls.add(id)
-      result.push({ type: 'function_call', call_id: id, name: item.name, arguments: item.arguments })
+      result.push({ type: 'function_call', call_id: id, name: item.name, ...(namespace ? { namespace } : {}), arguments: item.arguments })
     } else return null
   }
   return result.some(item => item.type === 'message' || item.type === 'function_call') ? result : null

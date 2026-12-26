@@ -84,6 +84,8 @@ function liveReply(ws, body) {
     } else send(answer('recovered', 'Recovered after WS loss', 120))
   } else ws.send(reply('WS', body))
 }
+const hasTool = (body, type) => !!body.tools?.some(tool => tool.type === type) ||
+  (Array.isArray(body.input) && body.input.some(item => item.type === 'additional_tools' && item.tools?.some(tool => tool.type === type)))
 const reply = (method, body) => {
   requests.push({ method, body })
   if (postOnly && body.input.at(-1)?.type === 'compaction_trigger') {
@@ -91,7 +93,7 @@ const reply = (method, body) => {
     return JSON.stringify({ type: 'response.completed', response: { id: 'post', status: 'completed',
       output: [{ type: 'compaction', encrypted_content: 'post-turn-checkpoint' }] } })
   }
-  if (postOnly && body.tools?.some(tool => tool.type === 'clock')) {
+  if (postOnly && hasTool(body, 'clock')) {
     return JSON.stringify({ type: 'error', status: 400, error: { message: 'Unsupported tool type: clock' } })
   }
   const output = [{ type: 'message', role: 'assistant', id: 'msg', content: [{ type: 'output_text', text: 'Local ' + method + ' reply' }] }]
@@ -237,7 +239,7 @@ try {
       await click(menuToggle)
       await switchFor(enabled).waitFor()
       assert.ok(await slider.isEnabled())
-      // The hover tooltip and expanded touch target extend outside the switch by design.
+      // The expanded touch target extends outside the switch by design.
       assert.ok(await menuToggle.evaluate(node => {
         const icon = node.querySelector('svg').getBoundingClientRect(), box = node.getBoundingClientRect()
         return icon.width > 0 && icon.left >= box.left && icon.right <= box.right
@@ -257,7 +259,7 @@ try {
       assert.equal(await panel.isVisible(), false, 'controls start inside the collapsed native section')
       await click(advanced)
       await toggle.waitFor()
-      assert.equal(await toggle.textContent(), 'Codex 模式')
+      assert.equal(await panel.locator('.title').textContent(), 'Codex 模式')
       assert.ok(await panel.evaluate(node => !!node.closest('section[aria-label="高级设置"], details[open]')))
       assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
     }
@@ -389,7 +391,7 @@ try {
         })])
         assert.equal(JSON.parse(body.client_metadata['x-codex-turn-metadata']).compaction.phase, 'post_turn')
         assert.equal(body.reasoning.effort, 'disabled')
-        assert.equal(requests.filter(r => r.body.tools?.some(tool => tool.type === 'clock')).length, 1)
+        assert.equal(requests.filter(r => hasTool(r.body, 'clock')).length, 1)
         await page.getByRole('button', { name: /上下文已压缩/ }).waitFor()
         await choose(false)
         await input.fill('Verify the persisted window.')
@@ -435,10 +437,11 @@ try {
         await page.locator('dialog.cw-player[open]').waitFor()
         await click(page.locator('dialog.cw-player button'))
         await click(button('发送消息'))
-        await page.getByText('Local SSE reply at 00:01').last().waitFor()
+        // The title generator can receive the same fixture text before the actual video reply.
+        await page.locator('p').filter({ hasText: /^Local SSE reply at 00:01$/ }).last().waitFor()
         assert.equal(uploads.length, count + 1)
         assert.ok(uploads.at(-1).includes(video))
-        const sent = requests.findLast(r => r.body.tools?.some(t => t.type === 'video_read'))
+        const sent = requests.findLast(r => hasTool(r.body, 'video_read'))
         assert.ok(sent?.body.input.some(m => m.content?.some(c => c.type === 'input_video_reference' && c.file_id === 'file-video')))
         const history = page.locator('[data-message-attachments] .cw-video').last()
         await history.waitFor()
@@ -477,6 +480,7 @@ try {
           await click(card.getByRole('button', { name: /作为视频分析/ }))
           await playable.waitFor()
           assert.equal(await playable.getAttribute('title'), 'clip.mp4')
+          console.log('Workspace reference: native @ picker and readBytes produced the playable attachment')
           for (const method of ['paste', 'drop']) {
             await input.evaluate((target, { method, base64 }) => {
               const transfer = new DataTransfer()
@@ -648,6 +652,8 @@ try {
         assert.equal(await picker.getAttribute('data-surface'), skin ? 'effort' : 'native')
         assert.equal(await levels.count(), 5)
         await ready()
+        const modelLabel = picker.locator('.cw-model')
+        const displayName = await modelLabel.textContent()
         const checkPersistent = await watchTheme()
         const rect = await range.boundingBox()
         const stop = fraction => ({ x: 13 + (rect.width - 26) * fraction, y: rect.height / 2 })
@@ -664,6 +670,7 @@ try {
           await page.mouse.move(orb.x + orb.width / 2, y, { steps: 8 })
           await picker.locator('.cw-charge').waitFor()
           assert.equal(await infinity.getAttribute('aria-checked'), 'false')
+          assert.equal(await modelLabel.textContent(), displayName)
           await save(surface, 'hold')
           await picker.getByRole('switch', { checked: true, disabled: false }).waitFor()
           await page.mouse.up()
@@ -673,6 +680,7 @@ try {
         }
         await picker.getByText('Persistent', { exact: true }).waitFor()
         await ready()
+        assert.equal(await modelLabel.textContent(), displayName)
         assert.ok(await picker.locator('.cw-star').count() >= 20)
         assert.ok(await picker.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
         await save(surface, 'persistent')
@@ -704,8 +712,10 @@ try {
         if (skin) await page.locator('.dsh-claude-model-popover[data-open=true]').first().waitFor()
         else if (mode === 'desktop') await page.getByRole('menuitemradio', { name: /Second Model/ }).waitFor()
         else {
-          await click(page.getByRole('menuitemradio', { name: /Second Model/ }))
-          await click(card.getByRole('button', { name: /Second Model/ }))
+          const second = page.getByRole('menuitemradio', { name: /Second Model/ })
+          await click(second)
+          await second.waitFor({ state: 'hidden' })
+          await click(card.getByRole('button', { name: /Second Model/, expanded: false, disabled: false }))
           await picker.locator('.cw-lock').waitFor()
           assert.equal(await infinity.count(), 0)
         }
@@ -748,35 +758,120 @@ try {
       } else {
         await settings.getByRole('switch', { name: 'Persistent 模式', checked: true }).waitFor()
       }
+      assert.equal(await settings.locator('.dsh-codex-model').first().textContent(), 'Persistent 模式')
       await save(permitted.first().locator('xpath=ancestor::*[@data-row-key][1]'), 'persistent-setting')
       await click(modelOption(1))
       assert.deepEqual(await panel.locator('.choices .label,.choices button').allTextContents(), [
         '传输方式', 'WS 优先', 'WebSocket', 'SSE', '实时追加指令', '禁用', '启用',
-        '加速模式', '禁用', 'Fast', 'Ultrafast', '远程压缩', '禁用', '启用',
-        '提示缓存时长', '默认', '30 分钟', '12 小时',
+        '加速模式', '禁用', 'Fast', 'Ultrafast', 'Responses Lite', '启用', '禁用',
+        '远程压缩', '启用', '禁用', '提示缓存时长', '默认', '30 分钟', '12 小时',
+        ...(mode === 'desktop' ? ['轮末自动压缩', '禁用', '启用', '异步预压缩', '禁用', '启用'] : []),
       ])
+      assert.equal(await panel.locator('.hint').count(), 0)
+      assert.doesNotMatch(await panel.textContent(), /通过 WebSocket|轮末空转|自动在后台预先压缩/)
       await click(advanced)
       await panel.waitFor({ state: 'hidden' })
       await click(advanced)
       await panel.waitFor()
       await selected('WS 优先')
+      const resetAllButton = panel.getByRole('button', { name: '全部恢复默认', exact: true })
+      if (mode === 'desktop') assert.equal(await resetAllButton.isDisabled(), true)
       const feature = async (label, enabled) => {
         const button = section(label).getByRole('button', { name: enabled ? '启用' : '禁用', exact: true })
         if (await button.getAttribute('aria-pressed') !== 'true') await click(button)
         await section(label).getByRole('button', { name: enabled ? '启用' : '禁用', pressed: true, disabled: false }).waitFor()
       }
+      const percent = label => section(label).getByRole('textbox', { name: label })
+      const storedPreferences = () => page.evaluate(async () => {
+        const { providers } = await (await fetch('codex-ws/state')).json()
+        return providers.find(row => row.provider === 'demo-relay')
+      })
+      const resetButton = label => section(label).getByRole('button', { name: '恢复默认' + label, exact: true })
+      const setPercent = async (label, value) => {
+        const field = percent(label)
+        const response = page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
+        await field.fill(value)
+        await field.press('Enter')
+        await response
+        await section(label).locator('input:not(:disabled)').waitFor()
+      }
+      const resetPercent = async label => {
+        const response = page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
+        await click(resetButton(label))
+        await response
+        await section(label).locator('input:not(:disabled)').waitFor()
+      }
       await feature('实时追加指令', true)
-      assert.equal(await section('异步预压缩').count(), 0)
-      await change('启用')
-      await feature('异步预压缩', true)
-      const post = panel.getByRole('group', { name: '轮末自动压缩' })
-      await post.getByRole('button', { name: mode === 'desktop' ? '禁用' : '65%', pressed: true }).waitFor()
-      await change('80%')
-      await change('65%')
+      await section('Responses Lite').getByRole('button', { name: '启用', pressed: true }).waitFor()
+      await feature('Responses Lite', false)
+      await feature('Responses Lite', true)
+      if (mode === 'desktop') await selected('启用')
+      else {
+        assert.equal(await section('异步预压缩').count(), 0)
+        assert.equal(await section('轮末自动压缩').count(), 0)
+        await change('启用')
+      }
+      if (mode === 'desktop') {
+        assert.equal(await section('轮末压缩阈值').count(), 0)
+        await feature('轮末自动压缩', true)
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '65')
+        assert.equal(await resetButton('轮末压缩阈值').isDisabled(), true)
+        await percent('轮末压缩阈值').fill('120')
+        await percent('轮末压缩阈值').press('Enter')
+        await section('轮末压缩阈值').getByRole('alert').getByText('请输入 1–100 的整数。').waitFor()
+        assert.equal(await percent('轮末压缩阈值').getAttribute('aria-invalid'), 'true')
+        await change('Ultrafast')
+        assert.equal((await storedPreferences()).postTurnCompactPercent, 65)
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '120')
+        await percent('轮末压缩阈值').press('Escape')
+        await section('轮末压缩阈值').getByRole('alert').waitFor({ state: 'hidden' })
+        assert.equal(await percent('轮末压缩阈值').getAttribute('aria-invalid'), null)
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '65')
+        // A dirty threshold input must not swallow clicks on sibling controls.
+        await percent('轮末压缩阈值').fill('77')
+        await change('Fast')
+        const stored = await storedPreferences()
+        assert.equal(stored.fast, 'fast')
+        assert.equal(stored.postTurnCompactPercent, 77)
+        await closeSettings()
+        await openSettings()
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '77')
+        await click(panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用' }))
+        await panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用', pressed: true }).waitFor()
+        await setPercent('轮末压缩阈值', '80')
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '80')
+        assert.equal(await resetButton('轮末压缩阈值').isDisabled(), false)
+        await resetPercent('轮末压缩阈值')
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '65')
+        assert.equal(await resetButton('轮末压缩阈值').isDisabled(), true)
+        await setPercent('轮末压缩阈值', '72')
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '72')
+        await feature('异步预压缩', true)
+        assert.equal(await percent('预压缩阈值').inputValue(), '65')
+        assert.equal(await resetButton('预压缩阈值').isDisabled(), true)
+        await setPercent('预压缩阈值', '70')
+        assert.equal(await percent('预压缩阈值').inputValue(), '70')
+        await resetPercent('预压缩阈值')
+        assert.equal(await percent('预压缩阈值').inputValue(), '65')
+      } else {
+        await section('轮末自动压缩').getByRole('button', { name: '启用', pressed: true }).waitFor()
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '72')
+        assert.equal(await percent('预压缩阈值').inputValue(), '70')
+        await resetPercent('轮末压缩阈值')
+        assert.equal(await percent('轮末压缩阈值').inputValue(), '65')
+        await setPercent('轮末压缩阈值', '72')
+        await resetPercent('预压缩阈值')
+        assert.equal(await percent('预压缩阈值').inputValue(), '65')
+      }
+      assert.equal(await resetAllButton.isDisabled(), false)
       // The mobile viewport reopens the same provider edited by the desktop run.
       if (mode === 'mobile') { await selected('12 小时'); await change('默认') }
       else await selected('默认')
+      await percent('预压缩阈值').fill('70')
       await change('30 分钟')
+      const combined = await storedPreferences()
+      assert.equal(combined.asyncCompactPercent, 70)
+      assert.equal(combined.cacheTtl, '30m')
       await change('12 小时')
       await save(panel, 'mode-on')
       assert.ok(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
@@ -811,7 +906,9 @@ try {
       await selected('Fast')
       await selected('启用')
       await selected('12 小时')
-      await selected('65%')
+      await section('轮末自动压缩').getByRole('button', { name: '启用', pressed: true }).waitFor()
+      assert.equal(await percent('轮末压缩阈值').inputValue(), '72')
+      assert.equal(await percent('预压缩阈值').inputValue(), '70')
       assert.equal(await section('实时追加指令').count(), 0)
       await section('异步预压缩').getByRole('button', { name: '启用', pressed: true }).waitFor()
       await setMode(false)
@@ -836,6 +933,9 @@ try {
       await click(panel.getByRole('group', { name: '远程压缩' }).getByRole('button', { name: '禁用' }))
       await selected('禁用')
       assert.equal(await section('异步预压缩').count(), 0)
+      assert.equal(await section('轮末自动压缩').count(), 0)
+      assert.equal(await section('轮末压缩阈值').count(), 0)
+      assert.equal(await section('预压缩阈值').count(), 0)
       await change('WS 优先')
       await section('实时追加指令').getByRole('button', { name: '启用', pressed: true }).waitFor()
       await change('Ultrafast')
@@ -867,7 +967,7 @@ try {
         await choose(true)
         const second = await send('SSE', 'Second local test') // Fallback persists even when WS is available again.
         assert.deepEqual(second.reasoning, { experimental: { persistent: { deadline: '24h' } } })
-        assert.equal(second.tools.at(-1).type, 'clock')
+        assert.ok(hasTool(second, 'clock'))
         await choose(false)
         await openSettings()
         await change('WebSocket')
@@ -890,6 +990,18 @@ try {
       await click(panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用' }))
       await panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用', pressed: true }).waitFor()
       await change('WS 优先')
+      if (mode === 'mobile') {
+        const resetResponse = page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
+        await click(resetAllButton)
+        await resetResponse
+        await selected('WS 优先')
+        await section('Responses Lite').getByRole('button', { name: '启用', pressed: true }).waitFor()
+        await section('远程压缩').getByRole('button', { name: '启用', pressed: true }).waitFor()
+        await section('轮末自动压缩').getByRole('button', { name: '禁用', pressed: true }).waitFor()
+        await section('异步预压缩').getByRole('button', { name: '禁用', pressed: true }).waitFor()
+        await selected('默认')
+        assert.equal(await resetAllButton.isDisabled(), true)
+      }
       await setMode(false)
       await closeSettings()
       await badge.waitFor({ state: 'hidden' })

@@ -76,6 +76,16 @@ const engine = presets.serviceFor(first.agent, 'compaction')
 const pruner = presets.serviceFor(first.agent, 'toolResultPruner')
 assert.equal(ctx.get('compaction'), undefined)
 assert.equal(first.agent.ctx.get('compaction'), undefined)
+const text = (role, text) => ({ role, content: [{ type: 'text', text }] })
+// Probe the native selection before installing the plugin. Some hosts keep the final answer outside the span.
+const probe = owner(false, 1)
+probe.session.surface.nodes = [0, 1]
+Object.assign(probe.session.eventAt(1), { type: 'assistant/message', data: probe.session.eventAt(2).data })
+engine.summarize = async () => ({ ...config, summary: [{ type: 'text', text: 'probe' }] })
+const selection = await engine.compactNow(probe, new AbortController().signal)
+const includesAnswer = selection !== null
+if (includesAnswer) assert.deepEqual(selection.shadowedSeqs, [1])
+const answeredEnd = includesAnswer ? 3 : 2
 const original = engine.summarize = async () => { native++ }
 const originalIfNeeded = engine.compactIfNeeded, originalRegion = engine.compactRegion, originalPressure = engine.compactPressure
 const originalPrune = pruner.pruneSession = () => { pruned++ }
@@ -99,18 +109,17 @@ await presets.recompose(second.agent.ctx, 'standard')
 ctx.emit('agent-preset/selected', 'thread', 'standard')
 assert.notEqual(engine.summarize, original)
 
-const text = (role, text) => ({ role, content: [{ type: 'text', text }] })
 function owner(active = false, expectedEnd = 2) {
   const log = [
     { type: 'system/message', data: { message: text('system', 'rules') } },
-    { type: 'user/message', data: text('user', 'task') },
+    { type: 'user/message', data: { ...text('user', 'task'), source: { kind: 'user' } } },
     { type: 'assistant/message', data: { message: text('assistant', 'history'.repeat(800)) } },
-    { type: 'user/message', data: text('user', 'tail') },
+    { type: 'user/message', data: { ...text('user', 'tail'), source: { kind: 'user' } } },
   ].map((event, seq) => ({ ...event, seq }))
   const session = {
     id: 'thread', surface: { nodes: [0, 1, 2, 3], replaceGeneration: 0 },
     get seq() { return log.length },
-    eventAt: seq => log[seq], requestHeader: () => ({ config, tools }), deriveEventMessage,
+    eventAt: seq => log[seq], requestHeader: () => ({ config, tools }), requestContext: () => ({ contextWindow: 128000 }), deriveEventMessage,
     deriveMessages() { return this.surface.nodes.map(seq => deriveEventMessage(log[seq])).filter(Boolean) },
     append(type, data, meta) {
       const event = { type, data, seq: log.length }
@@ -137,8 +146,8 @@ function finishTool(session, pending = false) {
   session.surface.nodes.push(assistant.seq, result.seq)
   session.append('step/end', step)
 }
-async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent, asyncCompact = false) {
-  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact, postTurnCompactPercent, asyncCompact })
+async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent, asyncCompact = false, asyncCompactPercent) {
+  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact, postTurnCompactPercent, asyncCompact, asyncCompactPercent })
   const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
   await handler({ method: 'POST', on(name, fn) {
     if (name === 'data') fn(Buffer.from(data))
@@ -146,7 +155,7 @@ async function enable(remoteCompact, transport = 'sse', enabled = true, postTurn
   } }, res)
   assert.equal(res.statusCode, 200, JSON.stringify(res.body))
   assert.equal(res.body.providers.find(p => p.provider === 'relay').remoteCompact, remoteCompact)
-  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, false)
+  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, true)
   assert.equal(res.body.providers.find(p => p.provider === 'other-relay').postTurnCompactPercent, undefined)
   assert.equal(res.body.providers.find(p => p.provider === 'other-relay').asyncCompact, undefined)
 }
@@ -163,7 +172,8 @@ const fetch = globalThis.fetch
 const previousWS = globalThis.WebSocket
 let server
 globalThis.fetch = async (url, init) => {
-  requests.push({ url, body: JSON.parse(init.body), session: init.headers['session-id'], thread: init.headers['thread-id'] })
+  requests.push({ url, body: JSON.parse(init.body), session: init.headers['session-id'], thread: init.headers['thread-id'],
+    turnState: init.headers['x-codex-turn-state'] })
   assert.equal(init.headers.authorization, 'Bearer offline-only')
   const response = replies.shift()
   assert.ok(response, 'unexpected request')
@@ -204,8 +214,8 @@ try {
   const chunks = await Array.fromAsync(reply)
   assert.equal(chunks.at(-1).reason.kind, 'stop')
   assert.equal(requests[1].body.prompt_cache_key, requests[0].body.prompt_cache_key)
-  assert.deepEqual(requests[1].body.tools, requests[0].body.tools)
-  assert.deepEqual(requests[1].body.input.map(i => i.type === 'compaction' ? i : i.content[0].text), ['rules', 'task', checkpoint, 'tail'])
+  assert.deepEqual(requests[1].body.input[0], requests[0].body.input[0])
+  assert.deepEqual(requests[1].body.input.slice(1).map(i => i.type === 'compaction' ? i : i.content[0].text), ['rules', 'task', checkpoint, 'tail'])
   await engine.summarize({}, manual)
   pruner.pruneSession(session)
   assert.deepEqual([native, pruned], [1, 1])
@@ -218,9 +228,9 @@ try {
   assert.equal(requests.at(-1).url, 'https://test.invalid/v1/responses/compact')
   const fallback = requests.at(-1)
   assert.deepEqual([fallback.body.prompt_cache_key, fallback.session, fallback.thread], [thread, thread, thread])
-  assert.deepEqual(fallback.body.input, requests.at(-2).body.input.slice(0, -1))
+  assert.deepEqual(fallback.body.input.map(i => i.content[0].text), requests.at(-2).body.input.slice(1, -1).map(i => i.content[0].text))
   assert.equal(fallback.body.tools[0].name, 'lookup')
-  assert.deepEqual(fallback.body.tools, requests[0].body.tools)
+  assert.deepEqual(fallback.body.tools, requests[0].body.input[0].tools[0].tools)
   assert.deepEqual(fallback.body.reasoning, { effort: 'high', summary: 'auto' })
   assert.equal(fallback.body.input[0].role, 'developer')
   assert.equal(fallback.body.input[0].content[0].text, 'rules')
@@ -282,7 +292,7 @@ try {
   // Finish a real preset-backed idle transaction. Never wake an Agent for compaction.
   const tick = () => new Promise(resolve => setImmediate(resolve))
   const fire = async (tokens, provider = 'relay', kind = 'completed', queued = false) => {
-    const { session, runMaintenance } = owner()
+    const { session, runMaintenance } = owner(false, answeredEnd)
     const source = { ...config, replayState: { response: { codexWsPath: 'sse' } } }
     Object.assign(session.eventAt(3), { type: 'assistant/message', data: { turn: 1, message: { ...text('assistant', 'done'), source } } })
     session.tokens = tokens
@@ -302,16 +312,36 @@ try {
   await engine.summarize({}, second.agent)
   pruner.pruneSession(switched)
   assert.deepEqual([native, pruned, requests.length], [5, 5, idleBefore], 'stale header does not route a switched Agent')
-  replies.push(stream(completed([checkpoint])))
-  const post = await fire(83200)
+  // post_turn compaction must reuse the completed turn's turn_id and x-codex-turn-state.
+  const turnOwned = owner(true, answeredEnd)
+  const turnStartSeq = turnOwned.session.openTurnStartSeq
+  second.agent.session = turnOwned.session
+  const firstReply = stream(completed([{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }]))
+  firstReply.headers.set('x-codex-turn-state', 'sticky-post-turn')
+  replies.push(firstReply, stream(completed([checkpoint])))
+  const turnChunks = await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, sessionId: 'thread', tools,
+    messages: turnOwned.session.deriveMessages(), signal }, () => assert.fail('native chat')))
+  const turnResponse = turnChunks.at(-1).replayState.response
+  const turnMeta = JSON.parse(requests.at(-1).body.client_metadata['x-codex-turn-metadata'])
+  turnOwned.session.openTurnStartSeq = null
+  Object.assign(turnOwned.session.eventAt(3), { type: 'assistant/message',
+    data: { turn: 1, message: { ...text('assistant', 'done'), source: { ...config, replayState: { response: turnResponse } } } } })
+  turnOwned.session.tokens = 83200
+  Object.assign(second.agent, turnOwned, { status: 'idle', model: { current: () => config }, inbox: { nextTurn: [], nextStep: [] } })
+  ctx.emit('session/event', turnOwned.session, turnOwned.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } }))
   await tick()
-  assert.equal(requests.length, idleBefore + 1)
-  assert.equal(post.surface.replaceGeneration, 1)
-  assert.equal(post.eventAt(post.seq - 1).type, 'compaction/end')
-  assert.equal(post.eventAt(3).data.message.content[0].text, 'done')
+  await tick()
+  assert.equal(turnStartSeq, 4)
+  assert.equal(requests.length, idleBefore + 2)
+  assert.equal(turnOwned.session.surface.replaceGeneration, 1)
+  assert.equal(turnOwned.session.eventAt(turnOwned.session.seq - 1).type, 'compaction/end')
+  assert.equal(turnOwned.session.eventAt(3).data.message.content[0].text, 'done')
+  assert.equal(turnOwned.session.surface.nodes.length, includesAnswer ? 2 : 3)
   const meta = JSON.parse(requests.at(-1).body.client_metadata['x-codex-turn-metadata'])
   assert.equal(meta.compaction.phase, 'post_turn')
   assert.equal(meta.compaction.trigger, 'auto')
+  assert.equal(meta.turn_id, turnMeta.turn_id, 'post_turn keeps the completed turn_id')
+  assert.equal(requests.at(-1).turnState, 'sticky-post-turn', 'post_turn preserves x-codex-turn-state')
   for (const reason of ['inbox', 'switch', 'setting']) {
     const delayed = Promise.withResolvers()
     replies.push(delayed.promise)
@@ -329,8 +359,7 @@ try {
   delete second.agent.model
   delete second.agent.session
   assert.equal(replies.length, 0)
-  // Real /compact excludes the final answer even with retainTokens=0. The WS
-  // continuation may use it as context, but the durable span must not grow.
+  // WS context includes the answer, but only the native selection may be replaced.
   await enable(true, 'websocket')
   const { WebSocketServer } = host('ws')
   server = new WebSocketServer({ host: '127.0.0.1', port: 0, path: '/v1/responses' })
@@ -350,6 +379,7 @@ try {
       event.response.id = 'reply-' + frames.length
       if (frame.client_metadata) socket.send(JSON.stringify({ type: 'response.metadata',
         headers: { 'x-codex-turn-state': 'route-' + frames.length } }))
+      socket.send(JSON.stringify({ type: 'response.created', response: { id: event.response.id } }))
       socket.send(JSON.stringify(event))
     })
   })
@@ -366,7 +396,7 @@ try {
   }
   await reinstall('loopback')
   for (const cold of [false, true]) {
-    const idle = owner()
+    const idle = owner(false, answeredEnd)
     const history = idle.session.deriveMessages().slice(0, -1)
     const chat = await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, sessionId: 'thread', tools, messages: history, signal },
       () => assert.fail('native chat')))
@@ -390,15 +420,18 @@ try {
     const result = await engine.compactNow(idle, signal, 'manual-ws')
     assert.equal(sockets.length, cold ? 2 : 1)
     assert.equal(frames.length, cold ? 4 : 2)
-    assert.equal(result.summary[0].codexWs.requestPath, cold ? 'ws-restored' : 'ws-delta')
+    const coldPath = includesAnswer ? 'ws-new' : 'ws-restored'
+    assert.equal(result.summary[0].codexWs.requestPath, cold ? coldPath : 'ws-delta')
     const trigger = { type: 'compaction_trigger' }
     const { client_metadata, stream: streaming, ...triggerBody } = frames.at(-1)
+    const { client_metadata: _bcm, ...beforeBase } = before
     assert.equal(streaming, true)
     assert.equal(JSON.parse(client_metadata['x-codex-turn-metadata']).compaction.phase, 'standalone_turn')
-    assert.deepEqual(triggerBody, cold ? { ...before, input: [...before.input, ...output, trigger] }
-      : { ...before, input: [trigger], previous_response_id: 'reply-1' })
-    assert.equal(idle.session.deriveMessages().at(-1), answer)
-    assert.deepEqual(idle.session.deriveMessages()[1].content.find(b => b.codexWs).codexWs.output, [before.input[1], checkpoint])
+    assert.deepEqual(triggerBody, cold ? { ...beforeBase, input: [...before.input, ...output, trigger] }
+      : { ...beforeBase, input: [trigger], previous_response_id: 'reply-1' })
+    if (includesAnswer) assert.equal(idle.session.surface.nodes.length, 2)
+    else assert.equal(idle.session.deriveMessages().at(-1), answer)
+    assert.deepEqual(idle.session.deriveMessages()[1].content.find(b => b.codexWs).codexWs.output, [before.input[2], checkpoint])
   }
   // V2 must use and replace the same balanced history, including the last tool pair.
   await enable(true, 'auto')
@@ -421,7 +454,7 @@ try {
   assert.equal(compact.previous_response_id, 'reply-1')
   assert.deepEqual(compact.input, [{ type: 'function_call_output', call_id: tool.call_id, output: '42' }, { type: 'compaction_trigger' }])
   assert.equal(after.previous_response_id, undefined)
-  assert.deepEqual(after.input, [sampling.input[0], ...installed.summary[0].codexWs.output])
+  assert.deepEqual(after.input, [sampling.input[0], sampling.input[1], ...installed.summary[0].codexWs.output])
   assert.equal(new Set(frames.map(f => f.client_metadata.turn_id)).size, 1)
   assert.deepEqual(frames.map(f => f.client_metadata['x-codex-turn-state']), [undefined, 'route-1', 'route-1'])
   assert.deepEqual(frames.map(f => f.client_metadata['x-codex-window-id']), [thread + ':0', thread + ':0', thread + ':1'])
@@ -465,6 +498,9 @@ try {
     const idle = variant === 'manual'
     const subject = owner(!idle, variant === 'edit' ? 6 : 3)
     const { session } = subject
+    // Keep exactly the prepared prefix selectable when a new surface node arrives.
+    const waitingUser = idle && includesAnswer ? session.eventAt(3).data : undefined
+    if (waitingUser) Object.assign(session.eventAt(3), { type: 'assistant/message', data: { message: text('assistant', 'new answer') } })
     Object.assign(second.agent, subject, { status: 'running', model: { current: () => config } })
     session.tokens = variant === 'below' ? 83199 : 83200
     const before = requests.length, background = Promise.withResolvers()
@@ -488,7 +524,8 @@ try {
       continue
     }
     if (idle) {
-      const tail = session.append('assistant/message', { message: text('assistant', 'new answer') })
+      const tail = waitingUser ? session.append('user/message', waitingUser)
+        : session.append('assistant/message', { message: text('assistant', 'new answer') })
       session.surface.nodes.push(tail.seq)
       second.agent.status = 'idle'
     } else finishTool(session)
@@ -508,6 +545,63 @@ try {
     assert.deepEqual(result.shadowedSeqs, variant === 'edit' ? [1, 2, 3, 5, 6] : [1, 2, 3])
     assert.equal(session.surface.nodes.length, idle ? 3 : variant === 'edit' ? 2 : 4)
   }
+  // Custom asyncCompactPercent (e.g. 75% of 128000 = 96000) controls the background trigger threshold.
+  await enable(true, 'sse', true, 0, true, 75)
+  for (const [tokens, expectedBg] of [[95999, 0], [96000, 1]]) {
+    const subject = owner(true, 3)
+    Object.assign(second.agent, subject, { status: 'running', model: { current: () => config } })
+    subject.session.tokens = tokens
+    const before = requests.length
+    replies.push(stream({ type: 'response.created', response: { id: 'custom-thresh' } }, completed(output)))
+    if (expectedBg) replies.push(stream(completed([checkpoint])))
+    await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, tools, signal, sessionId: 'thread',
+      messages: subject.session.deriveMessages() }, () => assert.fail('native chat')))
+    await tick()
+    assert.equal(requests.length - before, 1 + expectedBg, `custom asyncCompactPercent 75 at ${tokens} tokens`)
+  }
+  // In auto (WS-first) mode, asyncCompact runs in background over HTTP/SSE carrying foreground
+  // turn_id + x-codex-turn-state, and post_turn adopts it even after extra tool steps.
+  await enable(true, 'auto', true, 65, true, 65)
+  const multi = owner(true, includesAnswer ? 8 : 6)
+  const { session: ms } = multi
+  Object.assign(second.agent, multi, { status: 'running', model: { current: () => config }, inbox: { nextTurn: [], nextStep: [] } })
+  ms.tokens = 83200
+  const wsBefore = frames.length, httpBefore = requests.length
+  const bgDone = Promise.withResolvers()
+  replies.push(bgDone.promise)
+  output = [tool]
+  await Array.fromAsync(ctx.waterfall('llm/stream', { ...config, tools, signal, sessionId: 'thread',
+    messages: ms.deriveMessages() }, () => assert.fail('native ws')))
+  await tick()
+  assert.equal(frames.length, wsBefore + 1, 'foreground ran over WS')
+  assert.equal(requests.length, httpBefore + 1, 'asyncCompact ran over HTTP/SSE, not a second WS')
+  assert.equal(requests.at(-1).body.client_metadata.turn_id, frames.at(-1).client_metadata.turn_id)
+  assert.equal(JSON.parse(requests.at(-1).body.client_metadata['x-codex-turn-metadata']).context_window_id,
+    JSON.parse(frames.at(-1).client_metadata['x-codex-turn-metadata']).context_window_id, 'background compaction inherits foreground context_window_id')
+  assert.equal(requests.at(-1).turnState, 'route-' + frames.length)
+  finishTool(ms)
+  bgDone.resolve(stream(completed([{ ...checkpoint, encrypted_content: 'bg-auto-checkpoint' }])))
+  await tick()
+  const finalNode = ms.append('assistant/message', { turn: 1,
+    message: { ...text('assistant', 'all done'), source: { ...config, replayState: { response: { codexWsPath: 'ws-new' } } } } })
+  ms.surface.nodes.push(finalNode.seq)
+  ms.openTurnStartSeq = null
+  second.agent.status = 'idle'
+  ctx.emit('session/event', ms, ms.append('turn/end', { turn: 1, reason: { kind: 'completed' } }))
+  await tick()
+  await tick()
+  assert.equal(requests.length, httpBefore + 1, 'post_turn adopted prepared prefix + spliced tool suffix without a second request')
+  assert.equal(frames.length, wsBefore + 1)
+  const adopted = ms.deriveMessages()[1].content.find(b => b.codexWs).codexWs
+  assert.equal(adopted.prepared, true)
+  assert.deepEqual(adopted.output.map(i => i.type), [
+    'message', 'message', 'compaction', 'function_call', 'function_call_output', ...(includesAnswer ? ['message'] : []),
+  ])
+  if (includesAnswer) assert.deepEqual(adopted.output.at(-1), {
+    type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'all done' }],
+  })
+  else assert.equal(ms.deriveMessages().at(-1), finalNode.data.message)
+  assert.equal(adopted.output[2].encrypted_content, 'bg-auto-checkpoint')
   assert.equal(replies.length, 0)
 } finally {
   globalThis.fetch = fetch

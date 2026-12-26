@@ -58,12 +58,17 @@ export async function prepareStartup(ctx: HostContext, config: unknown, state: R
   const [assembly, prepared, { settings, transport }] = await Promise.all([
     assemble(),
     ctx.llm.prepareCall({ ...selection, ...(maxTokens === undefined ? {} : { maxTokens }) }, signal),
-    runtime(route, prefs),
+    runtime(route, prefs, false, model),
   ])
   if (!assembly || !idle() || settings.configurationError) return
   const system = developerPrefix(assembly)
   if (!system) return
-  const tools = assembly.tools.map(({ deferLoading: _, ...tool }) => tool)
+  // Match projectOptions(): strip deferLoading so Turn 1 and prewarm emit identical tool schemas.
+  const tools = assembly.tools.map(tool => {
+    if (tool?.deferLoading !== true) return tool
+    const { deferLoading: _deferLoading, ...rest } = tool
+    return rest
+  })
   const request = buildCreateBody(settings, { ...prepared.config, sessionId, system, messages: [], tools },
     { transport, profile: route.profile })
   await prewarmSession(settings, { ...request, provider, sessionId, signal }, idle)

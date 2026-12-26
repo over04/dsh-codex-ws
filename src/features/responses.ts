@@ -9,8 +9,10 @@ import type { Settings } from '../host/config.ts'
 import { record, validId, videoType, type Fields, type Transport, type VideoRead } from '../shared/contracts.ts'
 import type { createVideoStore, VideoPart } from './video.ts'
 import type { CreateBody } from './wire.ts'
+import { nonempty } from './wire.ts'
 import { replayCheckpoint } from './checkpoint.ts'
 import { fingerprint } from './continuation.ts'
+import { additionalToolsItem, idByContent, usesResponsesLite } from './lite.ts'
 import { clockMessage, codexClockBody, readClock, type TurnClock } from './persistent.ts'
 
 export { ResponseStreamMapper } from './mapper.ts'
@@ -83,7 +85,7 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
  * Keeping this full body available permits safe reconstruction after connection loss.
  */
 export function buildCreateBody(
-  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent' | 'localClock' | 'cacheTtl'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
+  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent' | 'localClock' | 'cacheTtl' | 'responsesLite' | 'standardResponses'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
   options: ProjectedOptions,
   { transport, profile = {}, userItems }: { transport: Transport; profile?: Fields; userItems?: Fields[] },
 ) {
@@ -93,6 +95,8 @@ export function buildCreateBody(
   const messages = Array.isArray(options.messages) ? options.messages : []
   const persistent = settings.persistent === true && !options.purpose
   const local = persistent && settings.localClock
+  const thread = promptCacheKey(options.sessionId, options.purpose, options.provider)
+  const lite = usesResponsesLite(settings)
   let previousClock: TurnClock | undefined
   const instructions = []
   let index = 0
@@ -104,11 +108,57 @@ export function buildCreateBody(
   }
   if (typeof options.system === 'string' && options.system.length > 0) instructions.unshift(options.system)
 
+  const tools = (Array.isArray(options.tools) ? options.tools : [])
+    .filter((tool) => tool && typeof tool.name === 'string' && tool.name.length > 0 && tool.deferLoading !== true)
+    .map((tool) => ({
+      type: 'function',
+      name: tool.name,
+      description: typeof tool.description === 'string' ? tool.description : '',
+      parameters: tool.parameters ?? { type: 'object', properties: {} },
+      strict: false,
+    }))
+
+  // Under Responses Lite, keep tools declared later via DSH tool-addition out of input[0]
+  // and emit an incremental AdditionalTools item at that message so the prefix cache stays intact.
+  const addedAt = new Map<number, Fields[]>()
+  const deferredNames = new Set<string>()
+  if (lite && tools.length > 0) {
+    const byName = new Map(tools.map(tool => [tool.name, tool]))
+    const route = { provider: options.provider, model: options.model, baseURL: settings.baseURL, source: settings.source }
+    let windowStart = index
+    if (!options.purpose) {
+      for (let i = index; i < messages.length; i++) {
+        if (messages[i]?.role === 'user' && replayCheckpoint(messages[i], route)) windowStart = i + 1
+      }
+    }
+    const lastRemoval = new Map<string, number>()
+    for (let i = windowStart; i < messages.length; i++) {
+      const msg = messages[i]
+      if (msg?.role !== 'developer' || !Array.isArray(msg.content)) continue
+      for (const block of msg.content) {
+        const entry = record(block)
+        if (entry.type === 'tool-removal' && typeof entry.toolName === 'string') lastRemoval.set(entry.toolName, i)
+      }
+    }
+    for (let i = windowStart; i < messages.length; i++) {
+      const msg = messages[i]
+      if (msg?.role !== 'developer' || !Array.isArray(msg.content)) continue
+      const batch: Fields[] = []
+      for (const block of msg.content) {
+        const entry = record(block)
+        if (entry.type !== 'tool-addition' || typeof entry.toolName !== 'string') continue
+        const tool = byName.get(entry.toolName)
+        if (!tool || i <= (lastRemoval.get(entry.toolName) ?? -1) || deferredNames.has(entry.toolName)) continue
+        deferredNames.add(entry.toolName)
+        batch.push(tool)
+      }
+      if (batch.length) addedAt.set(i, batch)
+    }
+  }
+
   const items: Fields[] = []
   let windowNumber = 0
   let precedingResponseId: string | undefined
-  // Top-level instructions bypass prompt caching on GPT-6.2+ and aren't carried by previous_response_id.
-  if (instructions.length > 0) items.push(messageItem('developer', instructions.join('\n\n')))
   for (; index < messages.length; index += 1) {
     const message = messages[index]
     if (!message) continue
@@ -116,6 +166,9 @@ export function buildCreateBody(
     switch (message.role) {
       case 'system':
       case 'developer': {
+        const added = addedAt.get(index)
+        const toolsItem = added && additionalToolsItem(thread, added)
+        if (toolsItem) items.push(toolsItem)
         const text = joinText(message.content)
         if (text.length > 0) items.push(messageItem('developer', text))
         break
@@ -129,8 +182,17 @@ export function buildCreateBody(
           windowNumber = Math.max(windowNumber, window.windowNumber)
           precedingResponseId = undefined
           for (const entry of window.output) {
-            if (!persistent && isTimingItem(entry)) continue
-            if (Array.isArray(entry.content) && entry.content.some(part => part?.type === 'codex_image')) {
+            // A prepared V2 window may end in unsummarized assistant/tool steps.
+            // Apply the same replay limits as for messages outside the checkpoint.
+            if (!window.sameModel && entry.type === 'reasoning') continue
+            if ((!persistent || !window.sameModel) && isTimingItem(entry)) continue
+            if (entry.type === 'function_call' && (!lite || !window.sameModel)) {
+              const { namespace: _namespace, ...call } = entry
+              items.push(call)
+            } else if (!window.sameModel && entry.type === 'message' && entry.role === 'assistant') {
+              const { phase: _phase, ...message } = entry
+              items.push(message)
+            } else if (Array.isArray(entry.content) && entry.content.some(part => part?.type === 'codex_image')) {
               const content = entry.content.map((part: unknown) => {
                 if (record(part).type !== 'codex_image') return part
                 const resolved = options.restoredImages?.get(part)
@@ -184,8 +246,10 @@ export function buildCreateBody(
             const item = reasoningItem(readSignature(replay[i]?.thinkingSignature))
             if (item) items.push(item)
           } else if (block.type === 'tool-call') {
+            const namespace = lite ? nonempty(replay[i]?.codexWsNamespace) : undefined
             items.push({
               type: 'function_call', call_id: wireCallId(block.id), name: block.name,
+              ...(namespace ? { namespace } : {}),
               arguments: typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? {}),
             })
           }
@@ -205,31 +269,42 @@ export function buildCreateBody(
         break
     }
   }
-  if (items.length === 0) items.push(messageItem('user', '(empty request)'))
-
-  const tools = (Array.isArray(options.tools) ? options.tools : [])
-    .filter((tool) => tool && typeof tool.name === 'string' && tool.name.length > 0 && tool.deferLoading !== true)
-    .map((tool) => ({
-      type: 'function',
-      name: tool.name,
-      description: typeof tool.description === 'string' ? tool.description : '',
-      parameters: tool.parameters ?? { type: 'object', properties: {} },
-      strict: false,
-    }))
-
   const declared = Array.isArray(profile.models) ? profile.models.find(model => record(model).id === options.model) : undefined
   const modelProfile = declared ?? record(profile.modelOverrides)[options.model]
   // The public Responses API takes a deadline instead of a fixed effort. Never
   // override the user's mapping or mutate the model's ordinary tool definitions.
-  const effort = persistent ? undefined : wireEffort(options.reasoningEffort ?? profile.reasoning, record(modelProfile).reasoningEfforts)
+  const effortMapping = record(modelProfile).reasoningEfforts
+  const effort = persistent ? undefined : wireEffort(options.reasoningEffort ?? profile.reasoning, effortMapping)
   const reasoning = persistent ? { experimental: { persistent: { deadline: '24h' } } }
-    : effort === undefined ? undefined : effort === 'none' ? { effort } : { effort, summary: 'auto' }
-  const declarations: Fields[] = persistent ? [...tools, { type: 'clock' }] : tools
+    : effort === undefined ? (lite && effortMapping !== false ? { context: 'all_turns' } : undefined)
+      : effort === 'none' ? { effort, ...(lite ? { context: 'all_turns' } : {}) }
+        : { effort, summary: 'auto', ...(lite ? { context: 'all_turns' } : {}) }
+  const hostedTools: Fields[] = persistent && !local ? [{ type: 'clock' }] : []
   if (items.some(item => item.role === 'user' && Array.isArray(item.content) &&
     item.content.some(part => record(part).type === 'input_video_reference'))) {
-    declarations.push({ type: 'video_read', execution: 'server' })
+    hostedTools.push({ type: 'video_read', execution: 'server' })
   }
-  const thread = promptCacheKey(options.sessionId, options.purpose, options.provider)
+  const declarations: Fields[] = [...tools, ...hostedTools]
+  const prefix: Fields[] = []
+  if (lite) {
+    const initialTools = additionalToolsItem(thread, [...tools.filter(tool => !deferredNames.has(tool.name)), ...hostedTools])
+    if (initialTools) prefix.push(initialTools)
+    // Top-level instructions bypass prompt caching on GPT-6.2+ and aren't carried by previous_response_id.
+    if (instructions.length > 0) {
+      const text = instructions.join('\n\n')
+      prefix.push({
+        type: 'message',
+        ...(thread ? { id: idByContent(thread, 'msg', text) } : {}),
+        role: 'developer',
+        content: [{ type: 'input_text', text }],
+      })
+    }
+  } else if (instructions.length > 0) {
+    prefix.push(messageItem('developer', instructions.join('\n\n')))
+  }
+  if (prefix.length > 0) items.unshift(...prefix)
+  if (items.length === 0) items.push(messageItem('user', '(empty request)'))
+
   const cacheMode = record(record(modelProfile).compat).promptCacheKeyMode ?? record(profile.compat).promptCacheKeyMode
   const body: CreateBody = {
     model: options.model,
@@ -237,9 +312,9 @@ export function buildCreateBody(
     ...(settings.fast === 'ultrafast' ? { service_tier: 'ultrafast' } : {}),
     store: false,
     input: items,
-    tools: declarations.length > 0 ? declarations : undefined,
+    tools: !lite && declarations.length > 0 ? declarations : undefined,
     tool_choice: declarations.length > 0 ? 'auto' : undefined,
-    parallel_tool_calls: true,
+    parallel_tool_calls: !lite,
     include: ['reasoning.encrypted_content'],
     ...(thread && profile.cacheRetention !== 'none' && cacheMode !== 'disabled' ? {
       prompt_cache_key: thread,
@@ -252,7 +327,7 @@ export function buildCreateBody(
     ...(reasoning ? { reasoning } : {}),
   }
   if (transport === 'sse') body.stream = true
-  return { body: local ? codexClockBody(body) : body, requestId: thread ?? randomUUID(), window: windowNumber, precedingResponseId, previousClock }
+  return { body: local ? codexClockBody(body) : body, requestId: thread ?? randomUUID(), window: windowNumber, precedingResponseId, previousClock, responsesLite: lite }
 }
 
 function messageItem(role: 'developer' | 'user', text: string) {

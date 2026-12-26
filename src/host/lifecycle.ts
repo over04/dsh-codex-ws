@@ -6,7 +6,9 @@ import { closeSession, type SocketPool } from '../features/transport.ts'
 export function bindClients(ctx: HostContext, pool: SocketPool, lifetime: AbortSignal, reset: (id: string) => void,
   startup?: (agent: PresetAgent, signal: AbortSignal) => Promise<void>) {
   const clients = new Map<string, { agent: PresetAgent; controller: AbortController }>()
+  const fresh = new Set<string>()
   function release(id: string) {
+    fresh.delete(id)
     clients.get(id)?.controller.abort()
     clients.delete(id)
     closeSession(pool, id)
@@ -19,18 +21,40 @@ export function bindClients(ctx: HostContext, pool: SocketPool, lifetime: AbortS
     clients.set(id, { agent, controller: new AbortController() })
     pool.owners.set(id, new WeakRef(agent))
   }
-  ctx.on('agent/created', ({ agent, source, signal }) => {
-    bind(agent)
-    const client = agent.session?.id && clients.get(agent.session.id)
-    if (!startup || !client || (source !== 'startup' && source !== 'clear')) return
+  function scheduleStartup(agent: PresetAgent, client: { controller: AbortController }, signal?: AbortSignal) {
+    if (!startup) return
     const active = AbortSignal.any([lifetime, client.controller.signal, ...(signal ? [signal] : [])])
     // Never block agent creation. Give already queued input priority over speculation.
     const start = setImmediate(() => {
       active.removeEventListener('abort', cancel)
-      if (!active.aborted) void startup(agent, active).catch(() => {})
+      if (!active.aborted) {
+        void startup(agent, active).catch(error => {
+          if (!active.aborted) ctx.logger?.debug?.('codex-ws: startup prewarm skipped:', error instanceof Error ? error.message : String(error))
+        })
+      }
     })
     const cancel = () => clearImmediate(start)
     active.addEventListener('abort', cancel, { once: true })
+  }
+  ctx.on('agent/created', ({ agent, source, signal }) => {
+    bind(agent)
+    const id = agent.session?.id
+    const client = id ? clients.get(id) : undefined
+    if (!startup || !id || !client || (source !== 'startup' && source !== 'clear')) return
+    fresh.add(id)
+    scheduleStartup(agent, client, signal)
+  })
+  ctx.on('session/event', (session, event) => {
+    const id = session.id
+    if (!id || !fresh.has(id)) return
+    if (event.type === 'request/header' || event.type === 'turn/start') {
+      fresh.delete(id)
+      return
+    }
+    if (event.type === 'model/selection' && !session.requestHeader?.()) {
+      const client = clients.get(id)
+      if (client && client.agent.session === session) scheduleStartup(client.agent, client)
+    }
   })
   ctx.on('agent/disposed', ({ agent }) => {
     const id = agent.session?.id

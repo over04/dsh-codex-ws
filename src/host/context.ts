@@ -55,6 +55,7 @@ export interface HostContext {
     fileReadPath?(file: FileAttachmentRef): unknown
   }
   settings?: { describe(options: { redactSecrets: true }): { ns: string; value: unknown }[] }
+  logger?: { debug?(...args: unknown[]): void; warn?(...args: unknown[]): void }
   connection?: { requestRejection(req: IncomingMessage): number | undefined }
   webServer: {
     register(route: {

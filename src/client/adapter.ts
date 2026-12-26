@@ -26,9 +26,21 @@ export interface MenuProps extends StatusProps {
   reportFailure(message: string): void
 }
 
+interface WorkspaceLocation { path: string; hostId?: string }
+interface WorkspaceSession {
+  executionWorkingDirectory(): string | undefined
+  projections: { faceOf(key: 'workingDirectoryHost'): { getSnapshot(): unknown } }
+}
+
 export interface WebContext {
   get?(service: string): unknown
-  sessions?: { binding(sessionId: string): { eventSource: { getSnapshot(): { entries: readonly { event: { seq: number; type: string; data: unknown } }[] } } } | undefined }
+  sessions?: {
+    binding(sessionId: string): {
+      session?: WorkspaceSession
+      eventSource: { getSnapshot(): { entries: readonly { event: { seq: number; type: string; data: unknown } }[] } }
+    } | undefined
+  }
+  typert: { remotes: { get(endpoint: string): { parameters: readonly { wire: string }[] } | undefined } }
   slots: {
     inject(name: string, setup: () => unknown): void
     entriesOfSlot(name: 'conversation.input.attachments'): readonly RailEntry[]
@@ -49,7 +61,7 @@ export interface WebContext {
   remote: {
     $on(name: string, callback: () => void): () => void
     workspaceFiles?: {
-      readBytes(sessionId: string, path: string, options: { range: { offset: number } }, signal: AbortSignal): Promise<unknown>
+      readBytes(sessionId: string, location: string | WorkspaceLocation, options: { range: { offset: number } }, signal: AbortSignal): Promise<unknown>
     }
   }
   on(name: string, callback: () => void): () => void

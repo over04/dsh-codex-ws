@@ -5,9 +5,10 @@ import { answerBinding } from './continuation.ts'
 import { guardReplay, safeMessage, usageOf } from './failure.ts'
 import { eventUsage, hasResponseWork, nonempty, terminalType } from './wire.ts'
 import { ResponseStreamMapper, buildCreateBody, projectOptions, abortedFinish, errorFinish, type Projection } from './responses.ts'
-import { runTransport, TransportError, type RequestPath, type Ready } from './transport.ts'
+import { runTransport, TransportError, type RequestPath, type ReadyRoute } from './transport.ts'
 import { turnKey } from './routing.ts'
 import { sampleClock, useLocalClock, type TurnClock } from './persistent.ts'
+import { LiteRejected, useStandardResponses } from './lite.ts'
 import { isBoundary, type Steering } from './steer.ts'
 
 // A steer can complete several billable Responses inside one DSH stream.
@@ -41,7 +42,7 @@ export async function* interceptedStream(
   onTransport?: ((transport: ActiveTransport, path: RequestPath) => void) & { recovery?: RecoveryListener },
   onRead?: (read: VideoRead | null) => void,
   hostTurn?: string,
-  prepare?: (settings: Settings, ...args: Parameters<Ready>) => void,
+  prepare?: (settings: Settings, route: ReadyRoute) => void,
   steering?: Steering,
 ): AsyncGenerator<StreamChunk> {
   let secret: string | undefined
@@ -105,19 +106,21 @@ export async function* interceptedStream(
           if (reads.size) { reads.clear(); onRead?.(null) }
           return true
         },
-        onReady: prepare && ((mode, pin) => {
-          try { prepare(config, mode, pin) } catch { /* Speculation must not terminate a foreground reply. */ }
+        onReady: prepare && (route => {
+          try { prepare(config, route) } catch { /* Speculation must not terminate a foreground reply. */ }
         }),
         onTransport(mode, path) { requestPath = path; onTransport?.(mode, path) },
       })
     }
     async function* events() {
-      try { yield* send(settings) }
-      catch (error) {
-        const local = useLocalClock(settings, error)
-        signal?.throwIfAborted()
-        request = buildCreateBody(local, projected, { transport: runtime.transport, profile: projection.profile })
-        yield* send(local)
+      let current = settings
+      for (;;) {
+        try { yield* send(current); return }
+        catch (error) {
+          current = error instanceof LiteRejected ? useStandardResponses(current, error) : useLocalClock(current, error)
+          signal?.throwIfAborted()
+          request = buildCreateBody(current, projected, { transport: runtime.transport, profile: projection.profile })
+        }
       }
     }
     for await (const event of events()) {

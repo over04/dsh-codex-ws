@@ -1,5 +1,6 @@
 import { record } from '../shared/contracts.ts'
 import type { Settings } from '../host/config.ts'
+import { hasAdditionalToolType } from './lite.ts'
 import { isTimingItem } from './replay.ts'
 import type { CreateBody } from './wire.ts'
 
@@ -9,7 +10,7 @@ export class ClockRejected extends Error {}
 export function clockRejected(body: CreateBody, message: unknown, status?: number) {
   return (!status || status === 400 || status === 422) && typeof message === 'string' &&
     /\b(?:unsupported|unknown|unrecognized) tool type\s*:?\s*['"`]?clock\b/i.test(message) &&
-    Array.isArray(body.tools) && body.tools.some(tool => record(tool).type === 'clock')
+    ((Array.isArray(body.tools) && body.tools.some(tool => record(tool).type === 'clock')) || hasAdditionalToolType(body, 'clock'))
 }
 
 export function useLocalClock(settings: Settings, error: unknown) {
@@ -48,6 +49,15 @@ export function sampleClock(body: CreateBody, previous?: TurnClock, turn?: strin
 
 export function codexClockBody(body: CreateBody): CreateBody {
   const tools = Array.isArray(body.tools) ? body.tools.filter(tool => record(tool).type !== 'clock') : []
-  return { ...body, input: body.input.filter(item => !isTimingItem(item)), reasoning: { effort: 'disabled' },
-    tools: tools.length ? tools : undefined, tool_choice: tools.length ? body.tool_choice : undefined }
+  const input = body.input.flatMap(item => {
+    if (isTimingItem(item)) return []
+    if (item.type === 'additional_tools' && Array.isArray(item.tools)) {
+      const next = item.tools.filter(tool => record(tool).type !== 'clock')
+      return next.length ? [{ ...item, tools: next }] : []
+    }
+    return [item]
+  })
+  const hasTools = tools.length > 0 || input.some(item => item.type === 'additional_tools')
+  return { ...body, input, reasoning: { effort: 'disabled' },
+    tools: tools.length ? tools : undefined, tool_choice: hasTools ? body.tool_choice : undefined }
 }

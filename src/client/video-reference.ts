@@ -12,18 +12,40 @@ export function videoPaths(occurrences: readonly unknown[]) {
   return [...paths]
 }
 
+const windowsAbsolute = /^(?:[A-Za-z]:[/\\]|\\\\)/
+const absolute = (path: string) => path.startsWith('/') || windowsAbsolute.test(path)
+
+function readLocation(ctx: WebContext, sessionId: string, path: string) {
+  // Typert exposes the actual wire parameter on both releases. Do not retry a failed
+  // file read with a different coordinate: the two forms may target different hosts.
+  const wire = ctx.typert.remotes.get('workspaceFiles/readBytes')?.parameters[1]?.wire
+  if (wire === 'path') return path
+  if (wire !== 'location') throw Error('unavailable')
+  const session = ctx.sessions?.binding(sessionId)?.session
+  if (!session) throw Error('unavailable')
+  const { id: hostId } = record(session.projections.faceOf('workingDirectoryHost').getSnapshot())
+  if (!absolute(path)) {
+    const cwd = session.executionWorkingDirectory()
+    if (!cwd || !absolute(cwd)) throw Error('unavailable')
+    const separator = windowsAbsolute.test(cwd) && cwd.includes('\\') ? '\\' : '/'
+    path = cwd.replace(/[/\\]+$/, '') + separator + path.replace(/^(?:\.?[/\\])+/, '')
+  }
+  return typeof hostId === 'string' && hostId ? { path, hostId } : { path }
+}
+
 /** Only the explicit action on a DSH reference chip may read a workspace video. */
 export async function readVideoReference(ctx: WebContext, sessionId: string, path: string, signal: AbortSignal) {
   const files = ctx.remote.workspaceFiles
   const type = videoType(path)
   const name = path.split(/[\\/]/).at(-1)
   if (!type || !name || !files?.readBytes) throw Error('unavailable')
+  const location = readLocation(ctx, sessionId, path)
   const parts: BlobPart[] = []
   let offset = 0
   let version: string | undefined
   while (true) {
     signal.throwIfAborted()
-    const result = record(await files.readBytes(sessionId, path, { range: { offset } }, signal))
+    const result = record(await files.readBytes(sessionId, location, { range: { offset } }, signal))
     const page = record(result.value)
     const { data, bytes } = page
     if (result.ok !== true) throw Error(String(record(result.error).code))

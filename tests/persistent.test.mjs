@@ -85,14 +85,38 @@ test('model permissions require opt-in, survive reload, and do not grant session
   await save({ enabled: false })
   await save({ postTurnCompactPercent: 65 }, 409)
   await save({ postTurnCompactPercent: '65' }, 400)
-  await save({ enabled: true })
+  await save({ postTurnCompactPercent: -1 }, 400)
+  await save({ postTurnCompactPercent: 101 }, 400)
+  await save({ postTurnCompactPercent: 65.5 }, 400)
+  await save({ asyncCompactPercent: 70 }, 409)
+  await save({ asyncCompactPercent: 0 }, 400)
+  await save({ asyncCompactPercent: 101 }, 400)
+  await save({ asyncCompactPercent: '70' }, 400)
+  await save({ enabled: true, remoteCompact: false })
   await save({ postTurnCompactPercent: 65 }, 409)
-  await save({ remoteCompact: true, postTurnCompactPercent: 80 })
+  await save({ asyncCompactPercent: 70 }, 409)
+  await save({ remoteCompact: true, postTurnCompactPercent: 72 })
+  await save({ asyncCompactPercent: 70 }, 409)
+  await save({ asyncCompact: true, asyncCompactPercent: 75 })
+  await save({ asyncCompact: false })
+  assert.equal(state.preferences(provider).asyncCompact, undefined)
+  assert.equal(state.preferences(provider).asyncCompactPercent, undefined, 'turning asyncCompact off clears stale threshold')
+  await save({ asyncCompact: true, asyncCompactPercent: 75 })
   state = mount()
-  assert.equal(state.preferences(provider).postTurnCompactPercent, 80)
+  assert.equal(state.preferences(provider).postTurnCompactPercent, 72)
+  assert.equal(state.preferences(provider).asyncCompactPercent, 75)
   assert.equal(state.preferences('other').postTurnCompactPercent, undefined)
-  await save({ postTurnCompactPercent: 0 })
+  assert.equal(state.preferences('other').asyncCompactPercent, undefined)
+  await save({ postTurnCompactPercent: 100, asyncCompactPercent: 1 })
+  assert.equal(state.preferences(provider).postTurnCompactPercent, 100)
+  assert.equal(state.preferences(provider).asyncCompactPercent, 1)
+  await save({
+    transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true, cacheTtl: 'default',
+    steering: false, postTurnCompactPercent: 0, asyncCompact: false, asyncCompactPercent: 65,
+  })
   assert.equal(state.preferences(provider).postTurnCompactPercent, undefined)
+  assert.equal(state.preferences(provider).asyncCompact, undefined)
+  assert.equal(state.preferences(provider).asyncCompactPercent, undefined)
   assert.equal(state.persistent(routes[0], sessionId, model), false)
 })
 
@@ -100,14 +124,19 @@ test('Persistent substitutes the public deadline for effort and appends only the
   for (const transport of ['websocket', 'sse']) {
     const body = create([task], true, {}, transport)
     assert.deepEqual(body.reasoning, { experimental: { persistent: { deadline: '24h' } } })
-    assert.deepEqual(body.tools.map(tool => tool.type), ['function', 'clock'])
+    assert.equal(body.tools, undefined)
+    assert.deepEqual(body.input[0].tools.map(tool => tool.type), ['namespace', 'clock'])
     assert.deepEqual(body.include, ['reasoning.encrypted_content'])
     assert.equal(body.store, false)
-    assert.deepEqual(create([task], true, { tools: [] }, transport).tools, [{ type: 'clock' }])
+    assert.deepEqual(create([task], true, { tools: [] }, transport).input[0].tools, [{ type: 'clock' }])
     for (const ordinary of [create([task], false), create([task], true, { purpose: 'session-title' })]) {
-      assert.deepEqual(ordinary.reasoning, { effort: 'mapped', summary: 'auto' })
-      assert.deepEqual(ordinary.tools.map(tool => tool.type), ['function'])
+      assert.deepEqual(ordinary.reasoning, { effort: 'mapped', summary: 'auto', context: 'all_turns' })
+      assert.deepEqual(ordinary.input[0].tools.map(tool => tool.type), ['namespace'])
     }
+    const standard = buildCreateBody({ ...route, persistent: true, responsesLite: false },
+      { ...scope, messages: [task], reasoningEffort: 'high', tools: [{ name: 'add' }] }, { transport, profile }).body
+    assert.deepEqual(standard.tools.map(tool => tool.type), ['function', 'clock'])
+    assert.deepEqual(standard.include, ['reasoning.encrypted_content'])
   }
 })
 
@@ -129,14 +158,14 @@ test('clock events never invoke local tools and survive WS suffix validation, re
     const next = [task, answer, result]
     const state = commitContinuation(create([task]), completed(output).response, sessionId)
     const body = create(next)
-    assert.deepEqual(body.input.slice(1, -1), output)
+    assert.deepEqual(body.input.slice(2, -1), output)
     assert.deepEqual(create(next, true, {}, 'sse').input, body.input)
     const suffix = continuationBody(body, state, sessionId)
     assert.equal(suffix.previous_response_id, 'response')
     assert.deepEqual(suffix.input, [{ type: 'function_call_output', call_id: 'c', output: '3' }])
-    assert.deepEqual(create(next, false).input.slice(1, -1), [reasoning, call])
+    assert.deepEqual(create(next, false).input.slice(2, -1), [reasoning, call])
     assert.equal(continuationBody(create(next, false), state, sessionId).previous_response_id, undefined)
-    assert.deepEqual(create(next, true, { provider: 'other' }).input.slice(1, -1), [call])
+    assert.deepEqual(create(next, true, { provider: 'other' }).input.slice(2, -1), [call])
   }
 })
 
@@ -149,7 +178,7 @@ test('a checkpoint keeps the clock cutoff while disabled mode filters it out', a
   globalThis.fetch = async (_, init) => {
     const request = JSON.parse(init.body)
     assert.equal(request.reasoning.experimental.persistent.deadline, '24h')
-    assert.equal(request.tools.at(-1).type, 'clock')
+    assert.equal(request.input[0].tools.at(-1).type, 'clock')
     assert.deepEqual(request.input.find(item => item.type === 'reasoning_deadline'), deadline)
     return new Response('data: ' + JSON.stringify(completed([checkpoint])) + '\n\n')
   }
@@ -174,18 +203,20 @@ test('clock HTTP rejection negotiates once per provider, model and endpoint, wit
   const requests = []
   const cfg = { baseURL: route.baseURL, apiKey: 'fixture' }
   const { runtime } = createRuntime({}, cfg)
-  const resolve = (id = provider, name = model) => runtime({ provider: id }, { transport: 'sse', fast: 'disabled' }, true, name)
+  const resolve = (id = provider, name = model) => runtime({ provider: id }, { transport: 'sse', fast: 'disabled', responsesLite: true }, true, name)
   const projection = { profile, imageLimits: () => ({}) }
   const send = async (messages, turn = 'one') => {
     const assembler = new BlockAssembler()
     for await (const chunk of interceptedStream({ ...scope, messages }, resolve, projection, undefined, undefined, turn)) assembler.push(chunk)
     return assembler
   }
+  const hasClock = body => body.tools?.some(t => t.type === 'clock') ||
+    body.input.some(item => item.type === 'additional_tools' && item.tools.some(t => t.type === 'clock'))
   const checkpoint = { type: 'compaction', encrypted_content: 'cipher' }
   globalThis.fetch = async (_, init) => {
     const payload = JSON.parse(init.body)
     requests.push(payload)
-    if (payload.tools?.some(t => t.type === 'clock')) return Response.json({ error: { message: 'Unsupported tool type: clock' } }, { status: 400 })
+    if (hasClock(payload)) return Response.json({ error: { message: 'Unsupported tool type: clock' } }, { status: 400 })
     const output = payload.input.at(-1).type === 'compaction_trigger' ? [checkpoint] : [call]
     return new Response('data: ' + JSON.stringify(completed(output)) + '\n\n')
   }
@@ -194,6 +225,7 @@ test('clock HTTP rejection negotiates once per provider, model and endpoint, wit
   assert.equal(requests.length, 2)
   assert.equal(requests[1].tool_choice, undefined)
   assert.equal(requests[1].tools, undefined)
+  assert.equal(requests[1].input.some(i => i.type === 'additional_tools'), false)
   const clock = first.replayState.response.codexWsClock
   assert.equal(clock.deadline - clock.now, 86_400_000)
   assert.equal((await resolve('other')).settings.localClock, false)
@@ -216,20 +248,26 @@ test('a rejected hosted clock is negotiated for V2 or standalone without replayi
   t.after(() => { globalThis.fetch = original })
   const settings = { ...route, transport: 'sse', sseUrl: route.baseURL + '/responses', apiKey: 'fixture', streamIdleTimeoutMs: 3000 }
   const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
+  const hasClock = body => body.tools?.some(t => t.type === 'clock') ||
+    body.input.some(item => item.type === 'additional_tools' && item.tools.some(t => t.type === 'clock'))
   for (const standalone of [true, false]) {
     const requests = []
     globalThis.fetch = async (url, init) => {
       const body = JSON.parse(init.body)
       requests.push({ url, body })
       if (standalone && !url.endsWith('/compact')) return Response.json({ error: { message: 'unsupported compaction_trigger' } }, { status: 400 })
-      if (body.tools?.some(t => t.type === 'clock')) return Response.json({ error: { message: 'Unsupported tool type: clock' } }, { status: 422 })
+      if (hasClock(body)) return Response.json({ error: { message: 'Unsupported tool type: clock' } }, { status: 422 })
       return standalone ? Response.json({ output: [checkpoint] }) : new Response('data: ' + JSON.stringify(completed([checkpoint])) + '\n\n')
     }
     const { summary } = await remoteSummary(settings, { ...scope, messages: [task], tools: [{ name: 'add' }] }, { profile })
     assert.equal(summary[0].codexWs.output.at(-1).encrypted_content, 'opaque')
     assert.equal(requests.length, standalone ? 3 : 2)
     assert.equal(requests.at(-1).url.endsWith('/compact'), standalone)
-    assert.deepEqual(requests.at(-1).body.tools.map(t => t.type), ['function'])
+    if (standalone) assert.deepEqual(requests.at(-1).body.tools.map(t => t.type), ['function'])
+    else {
+      assert.deepEqual(requests.at(-1).body.input[0].tools.map(t => t.type), ['namespace'])
+      assert.equal(requests.at(-1).body.tool_choice, 'auto')
+    }
     assert.equal(requests.at(-1).body.reasoning.effort, 'disabled')
   }
 })

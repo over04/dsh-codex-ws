@@ -8,6 +8,7 @@ export class TransportError extends Error {
   readonly phase: Phase
   readonly code?: string | number
   status?: number
+  param?: string
   headers?: Fields
   workStarted = false
   usage?: unknown

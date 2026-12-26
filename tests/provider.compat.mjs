@@ -128,7 +128,8 @@ try {
   assert.equal(body.max_output_tokens, 256)
   assert.equal(body.store, false)
   assert.equal(body.model, model)
-  assert.equal(body.tools[0].name, 'add')
+  assert.equal(body.tools, undefined)
+  assert.equal(body.input[0].tools[0].tools[0].name, 'add')
   assert.equal(body.stream, undefined)
   assert.equal(body.background, undefined)
   messages.push(first.message({ provider, model, replayState: first.replayState }))
@@ -159,7 +160,7 @@ try {
   assert.equal(requests[3].body.previous_response_id, 'response2')
   assert.notEqual(requests[3].socket, requests[4].socket)
   assert.equal(requests[4].body.previous_response_id, undefined)
-  assert.equal(requests[4].body.input[1].encrypted_content, 'opaque')
+  assert.equal(requests[4].body.input[2].encrypted_content, 'opaque')
   assert.equal(requests[4].body.input.at(-1).content[0].text, 'again')
   assert.equal(requests[4].headers['session-id'], headers['session-id'])
 
@@ -232,7 +233,7 @@ try {
   assert.equal(timed.finish.kind, 'tool-calls')
   assert.equal(requests.at(-1).body.generate, undefined)
   assert.deepEqual(requests.at(-1).body.reasoning, { experimental: { persistent: { deadline: '24h' } } })
-  assert.deepEqual(requests.at(-1).body.tools.at(-1), { type: 'clock' })
+  assert.deepEqual(requests.at(-1).body.input[0].tools.at(-1), { type: 'clock' })
   persistentInput.push(timed.message({ provider, model, replayState: timed.replayState }),
     createToolResultMessage({ callId: 'call_1', content: user('3').content, isError: false }))
   actions.push(send({ type: 'error', status: 400, error: { code: 'previous_response_not_found' } }),
@@ -241,7 +242,7 @@ try {
   assert.equal(requests.at(-2).body.previous_response_id, 'persistent-call')
   assert.deepEqual(requests.at(-2).body.input, [{ type: 'function_call_output', call_id: 'call_1', output: '3' }])
   assert.equal(requests.at(-1).body.previous_response_id, undefined)
-  assert.deepEqual(requests.at(-1).body.input.slice(2, 5), clock)
+  assert.deepEqual(requests.at(-1).body.input.slice(3, 6), clock)
   actions.push(send(completed('aux', [message('title')])))
   await run([user('title')], { ...scope, purpose: 'session-title' })
   assert.equal(requests.at(-1).body.reasoning.effort, 'high')
@@ -250,15 +251,15 @@ try {
   actions.push(send({ type: 'response.in_progress', response: { usage: used } }, rejected))
   const charged = await run(localInput, scope)
   assert.equal(charged.finish.kind, 'error')
-  assert.ok(requests.at(-1).body.tools.some(tool => tool.type === 'clock'))
+  assert.ok(requests.at(-1).body.input[0].tools.some(tool => tool.type === 'clock'))
   const beforeClock = requests.length
   actions.push(send(rejected), send(completed('local-call', [reasoning, call])))
   const local = await run(localInput, scope)
   assert.equal(local.finish.kind, 'tool-calls')
   assert.equal(requests.length, beforeClock + 2)
-  assert.ok(requests.at(-2).body.tools.some(tool => tool.type === 'clock'))
+  assert.ok(requests.at(-2).body.input[0].tools.some(tool => tool.type === 'clock'))
   assert.deepEqual(requests.at(-1).body.reasoning, { effort: 'disabled' })
-  assert.deepEqual(requests.at(-1).body.tools.map(tool => tool.type), ['function'])
+  assert.deepEqual(requests.at(-1).body.input[0].tools.map(tool => tool.type), ['namespace'])
   const reminder = requests.at(-1).body.input.at(-1)
   assert.match(reminder.content[0].text, /current_time_reminder/)
   localInput.push(local.message({ provider, model, replayState: local.replayState }),
@@ -272,12 +273,12 @@ try {
   key = 'new-account'
   actions.push(send(completed('hosted-again', [message('hosted')])))
   await run([user('new account')], scope)
-  assert.equal(requests.at(-1).body.tools.at(-1).type, 'clock', 'the new credential has its own capability')
+  assert.equal(requests.at(-1).body.input[0].tools.at(-1).type, 'clock', 'the new credential has its own capability')
   await configure({ model, allowPersistent: false })
   actions.push(send(completed('normal', [message('normal')])))
   await run(persistentInput, scope)
   assert.equal(requests.at(-1).body.reasoning.effort, 'high')
-  assert.deepEqual(requests.at(-1).body.tools.map(t => t.type), ['function'])
+  assert.deepEqual(requests.at(-1).body.input[0].tools.map(t => t.type), ['namespace'])
   assert.equal(requests.at(-1).body.input.some(item => item.type === 'reasoning_deadline'), false)
   // Exercise the actual plugin registration, prepared call and idle WS handoff on loopback.
   await configure({ transport: 'auto', fast: 'disabled' })
@@ -292,7 +293,9 @@ try {
   try { await warmed.promise } finally { clearTimeout(timeout) }
   const before = requests.at(-1)
   assert.equal(before.body.generate, false)
-  assert.deepEqual(before.body.input, [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Startup prefix' }] }])
+  assert.equal(before.body.input[0].type, 'additional_tools')
+  assert.equal(before.body.input[1].role, 'developer')
+  assert.deepEqual(before.body.input[1].content, [{ type: 'input_text', text: 'Startup prefix' }])
   agent.status = 'running'
   const firstTurn = await run([system, user('actual user prompt')], { sessionId })
   assert.equal(firstTurn.finish.kind, 'stop')

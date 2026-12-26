@@ -27,9 +27,12 @@ export function apply(ctx: HostContext, config: unknown) {
     lifetime.abort()
     sockets.dispose()
   }, 'codex-ws: abort streams and release conversation sockets')
-  const { eligibleRoutes, runtime } = createRuntime(ctx, config, sockets.pool)
+  const { eligibleRoutes, runtime, resetStandardResponses } = createRuntime(ctx, config, sockets.pool)
   registerVideoPlayback(ctx, lifetime.signal, provider => preferences(provider).enabled && routes().some(r => r.provider === provider))
   const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
+  ctx.effect(() => state.onChange((provider, previous, next) => {
+    if (previous.responsesLite !== next.responsesLite) resetStandardResponses(provider)
+  }), 'codex-ws: reset fallback when Responses Lite changes')
   const { routes, preferences, observe } = state
   const clientFor = bindClients(ctx, sockets.pool, lifetime.signal, state.resetSession,
     (agent, signal) => prepareStartup(ctx, config, state, runtime, agent, signal))
@@ -89,7 +92,7 @@ export function apply(ctx: HostContext, config: unknown) {
       projection(route, model, signal), settings.transport !== 'websocket' ? observe(options) : undefined,
       !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined, turnKey,
       settings.remoteCompact && settings.asyncCompact && !options.purpose
-        ? (config, mode, pin) => prepare(options, route, settings, config, mode, pin) : undefined,
+        ? (config, pin) => prepare(options, route, settings, config, pin) : undefined,
       steering({ ...options, signal }, settings))
   })
 }

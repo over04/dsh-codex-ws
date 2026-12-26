@@ -18,58 +18,17 @@ import { readFileSync } from 'node:fs'
 const SCHEMA = {
   uid: 62,
   refs: {
-    2: {
-      type: 'string',
-      meta: {
-        default: '',
-        description:
-          '接口地址。默认与 Key 一起继承 DSH 当前所选渠道。显式覆盖时须同时提供本插件的 Key（或环境变量引用），不会混用 DSH 凭据。请求访问 <baseURL>/responses。',
-      },
-    },
-    5: {
-      type: 'string',
-      meta: {
-        role: 'secret',
-        default: '',
-        description:
-          'Bearer API Key。默认沿用 DSH 当前所选渠道；显式覆盖须同时填写 baseURL。覆盖模式下可通过 envFile / apiKeyEnv 提供 Key。Key 仅在 Host 使用。',
-      },
-    },
-    7: { type: 'string', meta: { default: '', description: '显式覆盖 Key 的环境变量名；留空不自动读取 OPENAI_API_KEY。使用 envFile 时留空默认读取其中的 OPENAI_API_KEY。' } },
-    9: { type: 'string', meta: { default: '', description: '可选的 .env 文件绝对路径（KEY=VALUE，每行一条）。' } },
-    15: {
-      type: 'string',
-      meta: { default: '', description: '文本详细程度（low / medium / high），留空使用接口默认。' },
-    },
-    17: {
-      type: 'number',
-      meta: {
-        min: 10000,
-        max: 2147483647,
-        default: 300000,
-        description: '两条流式事件之间允许的最大间隔（毫秒），超时按失败处理。',
-      },
-    },
-    19: {
-      type: 'number',
-      meta: { min: 1000, max: 120000, default: 15000, description: 'WebSocket 连接超时（毫秒）。' },
-    },
-    21: {
-      type: 'number',
-      meta: { min: 0, max: 100, default: 5, description: '每种传输的最大流重试次数。设为 0 时不重试，WS 优先仍允许回退。' },
-    },
-    22: {
-      type: 'boolean',
-      meta: { default: true, description: 'WS 优先：新会话空闲时自动预热系统前缀。首条消息先就绪时跳过预热帧。' },
-    },
-    23: {
-      type: 'number',
-      meta: { min: 0, max: 100, default: 4, description: 'HTTP 请求层的重试次数，独立于流重试。' },
-    },
-    24: {
-      type: 'boolean',
-      meta: { default: true, description: '主会话 HTTP 建连失败时持续等待网络，直到恢复或取消。' },
-    },
+    2: { type: 'string', meta: { default: '' } },
+    5: { type: 'string', meta: { role: 'secret', default: '' } },
+    7: { type: 'string', meta: { default: '' } },
+    9: { type: 'string', meta: { default: '' } },
+    15: { type: 'string', meta: { default: '' } },
+    17: { type: 'number', meta: { min: 10000, max: 2147483647, default: 300000 } },
+    19: { type: 'number', meta: { min: 1000, max: 120000, default: 15000 } },
+    21: { type: 'number', meta: { min: 0, max: 100, default: 5 } },
+    22: { type: 'boolean', meta: { default: true } },
+    23: { type: 'number', meta: { min: 0, max: 100, default: 4 } },
+    24: { type: 'boolean', meta: { default: true } },
     62: {
       type: 'object',
       meta: { default: {} },
@@ -133,8 +92,9 @@ export const Config = {
 
 export const TARGET_PROVIDER = 'openai'
 export type Settings = ReturnType<typeof resolveSettings> & {
-  fast: FastMode; persistent?: boolean; cacheTtl?: CacheTtl; socketPool?: SocketPool
+  fast: FastMode; persistent?: boolean; cacheTtl?: CacheTtl; responsesLite?: boolean; socketPool?: SocketPool
   localClock?: boolean; rememberLocalClock?(): void
+  standardResponses?: boolean; rememberStandardResponses?(): void
 }
 export interface ProviderSettings { baseURL?: string; apiKey?: string }
 

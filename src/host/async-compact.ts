@@ -2,9 +2,9 @@ import type { GenerateOptions, Message, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { remoteSummary } from '../features/compact.ts'
 import { checkpointData } from '../features/checkpoint.ts'
 import { fingerprint, poolKey } from '../features/continuation.ts'
-import type { Projection } from '../features/responses.ts'
-import { promptCacheKey, type TurnRoute } from '../features/routing.ts'
-import { mountSocketPool } from '../features/transport.ts'
+import { buildCreateBody, type Projection } from '../features/responses.ts'
+import { hiddenTokens, textTokens } from '../features/retention.ts'
+import { mountSocketPool, type ReadyRoute } from '../features/transport.ts'
 import { whileActive } from '../features/stream.ts'
 import { record, type ActiveTransport, type ProviderState } from '../shared/contracts.ts'
 import type { HostContext } from './context.ts'
@@ -19,6 +19,29 @@ type Summary = Awaited<ReturnType<typeof remoteSummary>>
 interface Candidate {
   provider: string; model: string; prefs: ProviderState; nodes: number[]; digest: string; identity: string
   controller: AbortController; timer: NodeJS.Timeout; result: Promise<Summary | undefined>
+}
+
+// Only splice plain tool/assistant continuation steps after a prepared prefix.
+// Attachments or user/system messages fall back to foreground compaction safely.
+function plainSuffix(messages: readonly Message[]) {
+  return messages.length > 0 && messages.every(message =>
+    (message.role === 'assistant' || message.role === 'tool') &&
+    Array.isArray(message.content) &&
+    message.content.every(block => block.type === 'text' || block.type === 'reasoning' || block.type === 'tool-call'))
+}
+
+function splicePreparedSuffix(result: Summary, suffix: readonly Message[], settings: Settings, route: Route,
+  model: string, sessionId: GenerateOptions['sessionId'], selectionTokens?: number) {
+  const block = result.summary[0]
+  const projected = buildCreateBody({ ...settings, localClock: false }, {
+    provider: route.provider, model, sessionId, messages: [...suffix],
+  }, { transport: settings.transport, profile: route.profile }).body.input
+    .filter(item => item.type !== 'additional_tools' && item.role !== 'user')
+  if (!projected.length) return
+  // The suffix contains no user text. Keep the original visible summary and its source binding.
+  const output = [...block.codexWs.output, ...projected]
+  if (selectionTokens !== undefined && hiddenTokens(output) + textTokens(block.text) >= selectionTokens) return
+  return { ...result, summary: [{ ...block, codexWs: { ...block.codexWs, output, prepared: true as const } }] }
 }
 
 // A candidate describes exactly one closed prefix. Appending a tail is safe;
@@ -64,7 +87,7 @@ export function registerAsyncCompaction(ctx: HostContext, state: ReturnType<type
   }
 
   function start(options: GenerateOptions, route: Route, prefs: ProviderState, settings: Settings,
-    transport: ActiveTransport, turn: TurnRoute) {
+    { key, turn, window, contextWindowId }: ReadyRoute) {
     const { sessionId, provider, model } = options
     if (!sessionId || options.purpose || !prefs.enabled || !prefs.asyncCompact || !prefs.remoteCompact ||
         state.preferences(provider) !== prefs || options.signal?.aborted) return
@@ -78,7 +101,7 @@ export function registerAsyncCompaction(ctx: HostContext, state: ReturnType<type
     const meter = ctx.get('tokenMeter'), capacity = meter?.contextPressure(session).contextWindow
     if (!meter || !capacity) return
     const price = meter.measure(session)
-    const range = pressureRange(session, price, capacity, false, undefined, capacity, 65)
+    const range = pressureRange(session, price, capacity, false, undefined, capacity, prefs.asyncCompactPercent ?? 65)
     const messages = range && session.deriveMessages?.()
     if (!messages || messages.length !== nodes.length || range.plan.excessTokens) return
     // An idle compaction retains the last assistant message. Its usage belongs
@@ -101,11 +124,15 @@ export function registerAsyncCompaction(ctx: HostContext, state: ReturnType<type
     job.timer.unref()
     candidates.set(session, job)
     // Share the cache/turn pin, never the foreground socket, retries or continuation.
+    // Match Codex CompactionRequestTransport::Background (ResponsesHttpExecutor): use
+    // HTTP/SSE in auto/sse modes so background compaction never opens a competing WS.
     const isolated = mountSocketPool()
-    const key = poolKey(settings, sessionId, provider, undefined, promptCacheKey(sessionId, undefined, provider))
     const turnKey = turn.key ?? turn.id
-    isolated.pool.sessions.set(key, { provider, sessionId, initialized: true, http: false, turn: { ...turn, key: turnKey } })
-    const config = { ...settings, transport, socketPool: isolated.pool, streamMaxRetries: 0, requestMaxRetries: 0,
+    isolated.pool.sessions.set(key, {
+      provider, sessionId, initialized: true, http: false, turn: { ...turn, key: turnKey }, window, contextWindowId,
+    })
+    const backgroundTransport: ActiveTransport = prefs.transport === 'websocket' ? 'websocket' : 'sse'
+    const config = { ...settings, transport: backgroundTransport, socketPool: isolated.pool, streamMaxRetries: 0, requestMaxRetries: 0,
       unboundedConnectionRetries: false, rememberLocalClock: undefined }
     job.result = Promise.resolve().then(() => {
       signal.throwIfAborted()
@@ -129,17 +156,30 @@ export function registerAsyncCompaction(ctx: HostContext, state: ReturnType<type
     }
     return last
   }
-  async function take(session: Session, route: Route, model: string, settings: Settings, input: Snapshot, signal: AbortSignal) {
+  async function take(session: Session, route: Route, model: string, settings: Settings, input: Snapshot, signal: AbortSignal,
+    allowSuffix = false) {
     const job = candidates.get(session)
     if (!job) return
     try {
-      if (!current(session, job) || job.identity !== identity(settings, route, model) || job.digest !== digest(session, input)) return
+      if (!current(session, job) || job.identity !== identity(settings, route, model)) return
+      const exact = job.digest === digest(session, input)
+      const suffix = !exact && allowSuffix && input.messages.length > job.nodes.length &&
+        job.digest === digest(session, { messages: input.messages.slice(0, job.nodes.length), tools: input.tools }) &&
+        plainSuffix(input.messages.slice(job.nodes.length))
+        ? input.messages.slice(job.nodes.length) : undefined
+      if (!exact && !suffix) return
       const result = await whileActive(job.result, signal)
       signal.throwIfAborted()
       if (!current(session, job)) throw Error('预压缩已取消')
-      if (!result || job.digest !== digest(session, input)) return
-      const block = result.summary[0]
-      return { ...result, summary: [{ ...block, codexWs: { ...block.codexWs, prepared: true } }] }
+      if (!result) return
+      if (exact) {
+        if (job.digest !== digest(session, input)) return
+        const block = result.summary[0]
+        return { ...result, summary: [{ ...block, codexWs: { ...block.codexWs, prepared: true } }] }
+      }
+      if (!suffix || job.digest !== digest(session, { messages: input.messages.slice(0, job.nodes.length), tools: input.tools })) return
+      const selectionTokens = manualSelectionTokens(session, input.messages, ctx.get('tokenMeter')?.measure(session))
+      return splicePreparedSuffix(result, suffix, settings, route, model, session.id, selectionTokens)
     } finally { if (candidates.get(session) === job) drop(session) }
   }
   return { start, prefixEnd, take }

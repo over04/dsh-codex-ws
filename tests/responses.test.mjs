@@ -184,10 +184,11 @@ test('provider honors exact model reasoning labels and cache policy', () => {
   const body = (profile, reasoningEffort) => buildCreateBody({ verbosity: '' }, { ...route, sessionId: 's', messages: [user('test')], reasoningEffort },
     { transport: 'websocket', profile }).body
   assert.deepEqual(body({ models: [{ id: 'test', reasoningEfforts: { high: 'custom-high' } }] }, 'high').reasoning,
-    { effort: 'custom-high', summary: 'auto' })
-  assert.deepEqual(body({ modelOverrides: { test: { reasoningEfforts: { off: 'none' } } } }, 'off').reasoning, { effort: 'none' })
+    { effort: 'custom-high', summary: 'auto', context: 'all_turns' })
+  assert.deepEqual(body({ modelOverrides: { test: { reasoningEfforts: { off: 'none' } } } }, 'off').reasoning, { effort: 'none', context: 'all_turns' })
   assert.equal(body({ cacheRetention: 'none' }).prompt_cache_key, undefined)
   assert.equal(body({ models: [{ id: 'test', reasoningEfforts: false }] }, 'high').reasoning, undefined)
+  assert.deepEqual(body({}, undefined).reasoning, { context: 'all_turns' })
   assert.equal(body({}, 'minimal').reasoning.effort, 'minimal')
   assert.throws(() => body({}, 'unrecognized'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
 })
@@ -199,4 +200,70 @@ test('arguments.done plus completed confirms a call, a delta alone or a malforme
   const delta = { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{}' }
   assert.equal(assemble(addedCall, delta, end()).finish.kind, 'error')
   assert.equal(assemble(addedCall, args, { type: 'response.completed' }).finish.kind, 'error')
+})
+
+test('Codex Responses Lite applies to any model name by default and emits AdditionalTools, all_turns reasoning, stable IDs and incremental tool additions', () => {
+  const custom = { ...route, model: 'company/custom-alias' }
+  const sum = { name: 'sum', description: 'add', parameters: { type: 'object', properties: {} } }
+  const extra = { name: 'extra', description: 'late', parameters: { type: 'object', properties: {} } }
+  const build = (messages, tools, overrides = {}) => buildCreateBody(
+    { verbosity: '', ...custom, ...overrides },
+    { ...custom, sessionId: 's', reasoningEffort: 'high', messages, tools, ...overrides },
+    { transport: 'websocket' },
+  )
+  const system = { role: 'system', content: [{ type: 'text', text: 'rules' }] }
+  const turn1 = build([system, user('hi')], [sum])
+  assert.equal(turn1.responsesLite, true)
+  assert.equal(turn1.body.tools, undefined)
+  assert.equal(turn1.body.parallel_tool_calls, false)
+  assert.deepEqual(turn1.body.reasoning, { effort: 'high', summary: 'auto', context: 'all_turns' })
+  assert.deepEqual(turn1.body.include, ['reasoning.encrypted_content'])
+  assert.equal(turn1.body.input[0].type, 'additional_tools')
+  assert.equal(turn1.body.input[0].role, 'developer')
+  assert.match(turn1.body.input[0].id, /^at_[0-9a-f-]{36}$/)
+  assert.deepEqual(turn1.body.input[0].tools, [{ type: 'namespace', name: 'functions', description: '',
+    tools: [{ type: 'function', name: 'sum', description: 'add', parameters: { type: 'object', properties: {} }, strict: false }] }])
+  assert.equal(turn1.body.input[1].role, 'developer')
+  assert.match(turn1.body.input[1].id, /^msg_[0-9a-f-]{36}$/)
+  // Same thread + content produces identical deterministic IDs; different thread changes them.
+  assert.equal(build([system, user('hi')], [sum]).body.input[0].id, turn1.body.input[0].id)
+  assert.notEqual(build([system, user('hi')], [sum], { sessionId: 'other' }).body.input[0].id, turn1.body.input[0].id)
+  // Namespace on function_call survives streaming, continuation commit, and full replay.
+  const nsCall = { ...call(1), namespace: 'functions' }
+  const mapper = new ResponseStreamMapper(custom, 'test-key')
+  const assembler = new BlockAssembler()
+  const accumulator = new AssistantStreamAccumulator()
+  const events = [done(0, nsCall), end([nsCall])]
+  for (const [time, chunk] of events.flatMap(e => mapper.handleEvent(e)).entries()) {
+    assembler.push(accumulator.push({ time, chunk }).chunk)
+  }
+  const assistant = assembler.message({ provider: custom.provider, model: custom.model, replayState: assembler.replayState })
+  const state = commitContinuation(turn1.body, end([nsCall]).response, 's')
+  // Mid-session DSH tool-addition emits an incremental AdditionalTools item without mutating input[0].
+  const addition = { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: 'extra' }] }
+  const turn2 = build([system, user('hi'), assistant, { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: '2' }] }, addition], [sum, extra])
+  assert.deepEqual(turn2.body.input[0], turn1.body.input[0])
+  assert.equal(turn2.body.input[3].namespace, 'functions')
+  assert.equal(turn2.body.input.at(-1).type, 'additional_tools')
+  assert.equal(turn2.body.input.at(-1).tools[0].tools[0].name, 'extra')
+  const delta = continuationBody(turn2.body, state, 's')
+  assert.equal(delta.previous_response_id, 'resp_a')
+  assert.deepEqual(delta.input.map(i => i.type), ['function_call_output', 'additional_tools'])
+  // Remove-then-re-add keeps input[0] stable and emits incremental AdditionalTools at the post-removal addition.
+  const removal = { role: 'developer', source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName: 'extra' }] }
+  const readded = build([system, user('hi'), assistant, { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: '2' }] },
+    addition, removal, addition], [sum, extra])
+  assert.deepEqual(readded.body.input[0], turn1.body.input[0])
+  assert.equal(readded.body.input.filter(i => i.type === 'additional_tools').length, 2)
+  assert.equal(readded.body.input.at(-1).tools[0].tools[0].name, 'extra')
+  // Explicit provider opt-out or automatic standardResponses fallback restores standard Responses.
+  for (const flag of [{ responsesLite: false }, { standardResponses: true }]) {
+    const fallback = build([system, user('hi'), assistant,
+      { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: '2' }] }], [sum], flag)
+    assert.equal(Object.hasOwn(fallback.body.input.find(item => item.type === 'function_call'), 'namespace'), false)
+    assert.equal(fallback.responsesLite, false)
+    assert.equal(fallback.body.parallel_tool_calls, true)
+    assert.equal(fallback.body.tools.length, 1)
+    assert.equal(fallback.body.reasoning.context, undefined)
+  }
 })

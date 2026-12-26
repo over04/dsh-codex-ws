@@ -2,13 +2,25 @@ import type { HostContext, PresetAgent } from './context.ts'
 import type { Session } from './compaction.ts'
 import type { registerStateRoute } from './state.ts'
 import { record } from '../shared/contracts.ts'
+import { turnKey } from '../features/routing.ts'
 import { pressureRange } from './pressure.ts'
 import { whileActive } from '../features/stream.ts'
+
+function completedTurnKey(session: Session, id: string, turn: unknown, hasBoundary: boolean) {
+  if (hasBoundary && typeof turn === 'number') {
+    for (let seq = session.seq - 1; seq >= 0; seq--) {
+      const entry = session.eventAt(seq)
+      if (entry?.type === 'turn/start' && entry.data.turn === turn) return `${id}:${seq}`
+    }
+  }
+  const messages = session.deriveMessages?.()
+  return messages ? turnKey(messages) : undefined
+}
 
 // Only a new, successful turn can schedule work. No polling or resuming old
 // histories. DSH compactNow owns idle admission, the log lock and durable commit.
 export function registerPostTurn(ctx: HostContext, state: ReturnType<typeof registerStateRoute>,
-  compact: (agent: PresetAgent, id: string, signal: AbortSignal) => Promise<unknown> | undefined) {
+  compact: (agent: PresetAgent, id: string, signal: AbortSignal, turnKey?: string) => Promise<unknown> | undefined) {
   const jobs = new Map<Session, { provider: string; controller: AbortController }>()
   ctx.effect(() => {
     const unsubscribe = state.onChange(provider => {
@@ -36,9 +48,11 @@ export function registerPostTurn(ctx: HostContext, state: ReturnType<typeof regi
     if (!agents || !agent || agent.session !== session || agent.inbox?.nextStep.length || agent.inbox?.nextTurn.length) return
     const last = session.surface?.nodes.at(-1)
     const answer = last === undefined ? undefined : session.eventAt(last)
-    if (answer?.type !== 'assistant/message' || answer.data.turn !== record(event.data).turn) return
+    const turnNumber = record(event.data).turn
+    if (answer?.type !== 'assistant/message' || answer.data.turn !== turnNumber) return
     const source = record(answer.data.message?.source)
     if (source.provider !== provider || source.model !== model || !record(record(source.replayState).response).codexWsPath) return
+    const routeTurnKey = completedTurnKey(session, id, turnNumber, typeof agents.turnBoundaryOf === 'function')
     const controller = new AbortController()
     job?.controller.abort()
     jobs.set(session, { provider, controller })
@@ -52,7 +66,7 @@ export function registerPostTurn(ctx: HostContext, state: ReturnType<typeof regi
           !state.routes().some(route => route.provider === provider)) return
       const meter = ctx.get('tokenMeter'), capacity = meter?.contextPressure(session).contextWindow
       if (!meter || !capacity || !pressureRange(session, meter.measure(session), capacity, false, undefined, capacity, threshold)) return
-      await compact(agent, id, controller.signal)
+      await compact(agent, id, controller.signal, routeTurnKey)
     }
     // Leave synchronous session observers before acquiring maintenance. New input
     // cancels the in-flight remote call so it can immediately take the next turn.

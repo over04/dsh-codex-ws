@@ -54,5 +54,6 @@ export function replayCheckpoint(message: MessageLike, route: ReplayRoute, userI
   if (data.userPrefixOnly === true) userItems?.push(...data.output.filter(item => item.role === 'user'))
   const windowNumber = typeof data.windowNumber === 'number' && Number.isSafeInteger(data.windowNumber) && data.windowNumber > 0
     ? data.windowNumber : 1
-  return { output: data.output, windowNumber, coveredAnswer: data.coveredAnswer, clock: readClock(data.clock) }
+  return { output: data.output, windowNumber, sameModel: data.model === route.model,
+    coveredAnswer: data.coveredAnswer, clock: readClock(data.clock) }
 }

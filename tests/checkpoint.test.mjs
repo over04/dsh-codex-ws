@@ -3,6 +3,11 @@ import { test } from 'node:test'
 import { checkpointBlock } from '../src/features/checkpoint.ts'
 import { hiddenTokens, retainedUsers, textTokens, trimToolSuffix } from '../src/features/retention.ts'
 import { buildCreateBody, projectOptions } from '../src/features/responses.ts'
+import { replayEnvelope } from '../src/features/replay.ts'
+import { interceptedStream } from '../src/features/stream.ts'
+import { mountSocketPool } from '../src/features/transport.ts'
+import { registerAsyncCompaction } from '../src/host/async-compact.ts'
+import { resolveSettings } from '../src/host/config.ts'
 import { pressureRange } from '../src/host/pressure.ts'
 
 const route = { provider: 'channel', model: 'm1', source: 'dsh', baseURL: 'https://example.invalid/v1', verbosity: '' }
@@ -84,6 +89,80 @@ test('same-origin V2 model downshift carries opaque state; auxiliary, legacy and
   assert.equal(create(history, {}, enabled).body.prompt_cache_key, main.requestId)
 })
 
+for (const [mode, profile] of [
+  ['cached', {}], ['cache disabled', { cacheRetention: 'none' }],
+  ['model cache disabled', { models: [{ id: route.model, compat: { promptCacheKeyMode: 'disabled' } }] }],
+]) test(`prepared suffix preserves the live window and replays only compatible history (${mode})`, async t => {
+  const socket = mountSocketPool()
+  t.after(socket.dispose)
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (_, { headers, body }) => {
+    const meta = JSON.parse(headers['x-codex-turn-metadata'])
+    requests.push({ meta, state: headers['x-codex-turn-state'], cache: JSON.parse(body).prompt_cache_key })
+    const output = meta.compaction ? [checkpoint] : []
+    const event = type => 'data: ' + JSON.stringify({ type, response: { id: 'r', ...(type === 'response.completed' ? { output } : {}) } }) + '\n\n'
+    return new Response(event('response.created') + event('response.completed'), { headers: { 'x-codex-turn-state': 'sample-pin' } })
+  })
+  const { provider, model, sessionId } = options, config = { provider, model }, target = { provider, profile }
+  const prefs = { enabled: true, transport: 'sse', fast: 'disabled', responsesLite: true, remoteCompact: true, asyncCompact: true }
+  const settings = { ...resolveSettings({ baseURL: route.baseURL, apiKey: 'test-only' }), ...route, ...prefs,
+    socketPool: socket.pool, persistent: true, streamMaxRetries: 0, requestMaxRetries: 0, unboundedConnectionRetries: false }
+  const message = (role, text) => ({ role, content: [{ type: 'text', text }] })
+  const messages = [message('system', 'rules'), saved(checkpointBlock(route, [checkpoint], 'sse', 2)),
+    message('assistant', 'history'), message('user', 'next')]
+  const nodes = messages.map((_, i) => i), tools = []
+  const session = { id: sessionId, surface: { nodes }, requestHeader: () => ({ config, tools }), deriveMessages: () => messages,
+    eventAt: i => ({ type: messages[i].role + '/message', data: { message: messages[i] } }), deriveEventMessage: e => e.data.message }
+  const agent = { status: 'running', model: { current: () => config }, session }
+  const services = { agents: { get: () => agent }, tokenMeter: { contextPressure: () => ({ contextWindow: 10000 }),
+    measure: () => ({ totalTokens: 7600, nodes: nodes.map(seq => ({ seq, tokens: 2000 })) }) } }
+  const prepared = registerAsyncCompaction({ on() {}, get: key => services[key], effect: fn => t.after(fn()) },
+    { preferences: () => prefs, onChange: () => () => {} }, () => ({ profile }), (_, signal) => ({ signal }))
+  const input = { ...options, messages, tools, signal: AbortSignal.timeout(3000) }
+  const chunks = await Array.fromAsync(interceptedStream(input, async () => ({ settings, transport: 'sse' }), { profile },
+    undefined, undefined, 'turn-main', (active, pin) => prepared.start(input, target, prefs, active, pin)))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+
+  const opaque = { type: 'reasoning', encrypted_content: 'proof', summary: [{ type: 'summary_text', text: 'read file' }] }
+  const timing = { type: 'current_time_reminder', current_time: '2026-01-01T00:00:00Z' }
+  const replayState = replayEnvelope(route, [
+    { type: 'reasoning', thinkingSignature: JSON.stringify(opaque), codexWsBefore: [timing] },
+    { type: 'text', textSignature: JSON.stringify({ phase: 'commentary' }) },
+    { type: 'tool-call', codexWsNamespace: 'functions' },
+  ], 'fc', true)
+  const suffix = [{ role: 'assistant', source: { ...config, replayState }, content: [
+    { type: 'reasoning', text: 'read file' }, { type: 'text', text: 'checking' },
+    { type: 'tool-call', id: 'c', name: 'sum', arguments: '{}' },
+  ] }, { ...message('tool', 'five'), toolCallId: 'c' }]
+  nodes.push(messages.length, messages.length + 1)
+  messages.push(...suffix)
+  const result = await prepared.take(session, target, model, settings, { messages, tools }, input.signal, true)
+  assert.equal(requests.length, 2)
+  const [main, background] = requests
+  assert.equal(main.meta.window_number, 2)
+  assert.ok(main.meta.context_window_id && main.meta.turn_id)
+  assert.equal(background.meta.compaction.phase, 'mid_turn')
+  for (const id of ['turn_id', 'window_number', 'context_window_id']) assert.equal(background.meta[id], main.meta[id])
+  assert.equal(background.state, 'sample-pin')
+  assert.equal(!!main.cache, mode === 'cached')
+  assert.equal(background.cache, main.cache)
+  const block = JSON.parse(JSON.stringify(result.summary[0]))
+  assert.equal(block.codexWs.prepared, true)
+  assert.equal(block.codexWs.windowNumber, 3)
+  assert.equal(hiddenTokens([opaque]), 1 + textTokens('read file'))
+  const tail = (history, model, flags) => {
+    const items = buildCreateBody({ ...settings, ...flags }, { ...options, model, messages: history }, { transport: 'sse', profile }).body.input
+    return items.slice(items.findIndex(item => item.type === 'compaction') + 1).filter(item => item.type !== 'additional_tools')
+  }
+  for (const [id, flags] of [['other', {}], [model, { responsesLite: false }], [model, { standardResponses: true }], [model, {}]]) {
+    assert.deepEqual(tail([saved(block)], id, flags), tail(suffix, id, flags))
+  }
+  const intact = tail([saved(block)], model, {})
+  assert.deepEqual(intact.slice(0, 2), [timing, opaque])
+  assert.equal(intact[2].phase, 'commentary')
+  assert.equal(intact[3].namespace, 'functions')
+})
+
 test('a new system section is separated without rewriting user text or tool arguments', () => {
   const blocks = [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]
   const { body } = create([{ role: 'system', content: blocks }, { role: 'user', content: blocks }])
@@ -110,6 +189,19 @@ test('Codex counts ciphertext before the next billed response but does not doubl
   assert.equal(pressureRange(session, price, 100000, false).plan.selectionTokens, 10300)
   assert.equal(pressureRange(session, { ...price, baseline: { kind: 'usage' } }, 100000, false), null)
   assert.equal(pressureRange(session, { ...price, totalTokens: 79999 }, 100000, false), null)
+  // Spliced assistant/tool items contribute hidden tokens without double-counting retained user text.
+  const spliced = saved(checkpointBlock(route, [
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'u'.repeat(400) }] },
+    { ...checkpoint, encrypted_content: 'z'.repeat(1200) },
+    { type: 'function_call', call_id: 'c1', name: 'read', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'c1', output: 'o'.repeat(40000) },
+  ], 'sse'))
+  const splicedSession = { surface: { nodes: [0, 1] }, eventAt: i => [
+    { type: 'user/message', data: spliced },
+    { type: 'assistant/message', data: { message: { role: 'assistant', content: [] } } },
+  ][i], deriveEventMessage: ev => ev.data }
+  const splicedRange = pressureRange(splicedSession, { totalTokens: 80000, nodes: [{ seq: 0, tokens: 100 }, { seq: 1, tokens: 200 }] }, 100000, false)
+  assert.ok(splicedRange && splicedRange.plan.selectionTokens >= 10100 && splicedRange.plan.selectionTokens < 10600, JSON.stringify(splicedRange))
 })
 
 test('steering bills both responses but only the matched final window drives compaction', () => {

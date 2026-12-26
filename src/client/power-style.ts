@@ -31,7 +31,7 @@ body .dsh-claude-effort-popover:has(> .cw-power[data-surface="effort"]) > .dsh-c
 .cw-power svg { display:block; flex:none; pointer-events:none; }
 .cw-power .cw-title { font-size:14px; line-height:19px; font-weight:550; margin:0 28px;
   color:color-mix(in srgb,var(--cw-blue) 62%,var(--cw-ink)); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.cw-power .cw-title > span, .cw-power .cw-hint { display:block; animation:cw-level .16s ease-out; overflow:hidden; text-overflow:ellipsis }
+.cw-power .cw-title > span { display:block; animation:cw-level .16s ease-out; overflow:hidden; text-overflow:ellipsis }
 @keyframes cw-level { from { opacity:.5; transform:translateY(2px) } }
 .cw-power .cw-model { max-width:calc(100% - 38px); align-self:center; line-height:18px; min-height:18px; border-radius:5px;
   font-size:12px; display:flex; align-items:center; gap:2px; color:var(--cw-muted); padding:0 4px; }
@@ -94,10 +94,6 @@ body .dsh-claude-effort-popover:has(> .cw-power[data-surface="effort"]) > .dsh-c
   box-shadow:0 1px 3px var(--dsw-alias-border-l2),0 2px 6px var(--dsw-alias-border-l1) }
 @media (hover:hover) and (pointer:fine) {
   .cw-power:not([data-pull]) .cw-row:not([data-dragging]) .cw-infinity:hover:not(:disabled) { transform:scale(1.045) }
-  .cw-power:not([data-pull]) .cw-row:not([data-dragging]) .cw-infinity:hover:not(:disabled)::after {
-    content:attr(aria-label); position:absolute; bottom:calc(100% + 6px); right:-7px; white-space:nowrap; pointer-events:none;
-    color:var(--dsw-alias-label-primary-foreground); background:var(--cw-ink); border-radius:99px; padding:8px 12px;
-    box-shadow:0 3px 12px var(--cw-edge); animation:cw-level .16s .4s backwards }
 }
 .cw-power .cw-infinity:active:not(:disabled) { transform:scale(.93) }
 .cw-power .cw-infinity[aria-checked=true] svg { animation:cw-orbit .48s cubic-bezier(.22,.8,.22,1) }

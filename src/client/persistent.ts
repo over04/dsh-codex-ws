@@ -28,12 +28,6 @@ export const persistentStyles = `
 }
 li:has(option[value="openai-responses"]:not(:checked)) :is(.dsh-codex-model,[data-cw-video-setting]) { display:none }
 .dsh-codex-model .heading { display:flex; align-items:center; gap:6px; min-height:28px }
-.dsh-codex-model .help {
-  color:inherit; background:none; border:1px solid var(--dsw-alias-label-tertiary); border-radius:50%;
-  width:16px; height:16px; line-height:14px; font-size:11px; padding:0; cursor:help;
-}
-.dsh-codex-model .hint { display:none; overflow-wrap:anywhere }
-.dsh-codex-model:has(.help:is(:hover,:focus)) .hint, .dsh-codex-model .hint.open { display:block }
 .dsh-codex-model .toggle { margin-inline-start:auto; padding:3px 0 3px 12px; background:none; border:0; cursor:pointer }
 .dsh-codex-model [role=alert] { color:var(--dsw-alias-state-error-primary) }
 .dsh-codex-model button:focus-visible { outline:2px solid var(--dsw-alias-state-business-primary); outline-offset:-2px }
@@ -51,7 +45,7 @@ li:has(option[value="openai-responses"]:not(:checked)) :is(.dsh-codex-model,[dat
 export const modeKey = ({ sessionId, provider, model }: Choice) => new URLSearchParams({ sessionId, provider, model }).toString()
 
 export function createPersistentControls(React: typeof import('react'), chinese: () => boolean, portal: Portal) {
-  const { createElement: h, useState, useSyncExternalStore } = React
+  const { createElement: h, useSyncExternalStore } = React
   const Power = createPowerPanel(React, chinese)
   const ThemeBridge = createThemeBridge(React, portal, Option)
   // One stream per visible composer, shared with its portaled options. Until the host
@@ -75,19 +69,11 @@ export function createPersistentControls(React: typeof import('react'), chinese:
   function ModelSwitch({ checked, disabled, change, error }: {
     checked: boolean; disabled: boolean; change: () => void; error?: string
   }) {
-    const zh = chinese()
-    const [help, setHelp] = useState(false)
-    const id = React.useId()
-    const name = zh ? 'Persistent 模式' : 'Persistent mode'
-    const hint = zh ? '允许在会话中选择 Persistent 持续推理模式，需要上游模型支持。'
-      : 'Allow Persistent reasoning in the conversation menu. Requires upstream model support.'
+    const name = chinese() ? 'Persistent 模式' : 'Persistent mode'
     return h('div', { className: 'dsh-codex-model' },
       h('div', { className: 'heading' }, name,
-        h('button', { type: 'button', className: 'help', 'aria-label': zh ? 'Persistent 模式说明' : 'About Persistent mode',
-          'aria-describedby': id, onClick: () => setHelp(value => !value), onBlur: () => setHelp(false) }, '?'),
         h('button', { type: 'button', role: 'switch', className: 'toggle', 'aria-label': name, 'aria-checked': checked,
-          'aria-describedby': id, disabled, onClick: change }, h('span', { className: 'dsh-codex-toggle', 'aria-hidden': true }))),
-      h('div', { id, className: help ? 'hint open' : 'hint' }, hint),
+          disabled, onClick: change }, h('span', { className: 'dsh-codex-toggle', 'aria-hidden': true }))),
       error && h('div', { role: 'alert' }, error))
   }
 

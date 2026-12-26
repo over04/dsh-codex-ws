@@ -82,7 +82,7 @@ for (const provider of ['openai', 'alpha', 'beta']) {
 }
 const stateResponse = await state('GET')
 assert.deepEqual(stateResponse.providers, ['openai', 'alpha', 'beta'].map(provider => ({
-  provider, enabled: false, transport: 'sse', fast: 'fast', remoteCompact: false,
+  provider, enabled: false, transport: 'sse', fast: 'fast', remoteCompact: true, responsesLite: true,
 })))
 for (const { provider } of stateResponse.providers) {
   assert.equal(listener({ provider, model: 'test', messages: [] }, () => 'native'), 'native')

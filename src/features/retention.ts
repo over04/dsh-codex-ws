@@ -20,12 +20,35 @@ function partTokens(part: Fields) {
   return typeof part.text === 'string' ? textTokens(part.text) : 0
 }
 
-// Cost omitted by DSH’s text-only summary meter. Never charge the transport base64 as text.
+// Cost omitted by DSH’s text-only summary meter (which only sees retained user text).
+// Never charge transport base64 as text, and avoid double-counting user message text.
 export function hiddenTokens(items: readonly Fields[]) {
   let tokens = 0
   for (const item of items) {
-    if (item.type === 'compaction' && typeof item.encrypted_content === 'string') {
-      tokens += Math.ceil(Buffer.byteLength(item.encrypted_content) / 12)
+    if (item.type === 'compaction' || item.type === 'reasoning') {
+      if (typeof item.encrypted_content === 'string') tokens += Math.ceil(Buffer.byteLength(item.encrypted_content) / 12)
+      if (item.type === 'reasoning' && Array.isArray(item.summary)) {
+        for (const part of item.summary) tokens += partTokens(record(part))
+      }
+    } else if (item.type === 'message') {
+      const isUser = item.role === 'user'
+      if (Array.isArray(item.content)) {
+        for (const part of item.content) {
+          const entry = record(part)
+          if (entry.type === 'codex_image' || entry.type === 'input_image') tokens += IMAGE_TOKENS
+          else if (!isUser && typeof entry.text === 'string') tokens += textTokens(entry.text)
+        }
+      } else if (!isUser && typeof item.content === 'string') {
+        tokens += textTokens(item.content)
+      }
+    } else if (item.type === 'function_call') {
+      if (typeof item.name === 'string') tokens += textTokens(item.name)
+      if (typeof item.arguments === 'string') tokens += textTokens(item.arguments)
+    } else if (item.type === 'function_call_output') {
+      if (typeof item.output === 'string') tokens += textTokens(item.output)
+      else if (Array.isArray(item.output)) {
+        for (const part of item.output) tokens += partTokens(record(part))
+      }
     } else if (Array.isArray(item.content)) {
       for (const part of item.content) {
         if (part?.type === 'codex_image' || part?.type === 'input_image') tokens += IMAGE_TOKENS

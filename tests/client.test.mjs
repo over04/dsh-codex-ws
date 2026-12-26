@@ -4,8 +4,13 @@ import { test } from 'node:test'
 import vm from 'node:vm'
 import { createProviderStore } from '../src/client/adapter.ts'
 
-const primary = { provider: 'relay', enabled: true, transport: 'websocket', fast: 'disabled', remoteCompact: false }
-const second = { provider: 'other', enabled: true, transport: 'sse', fast: 'fast', remoteCompact: true }
+const primary = { provider: 'relay', enabled: true, transport: 'websocket', fast: 'disabled', remoteCompact: false, responsesLite: true }
+const second = { provider: 'other', enabled: true, transport: 'sse', fast: 'fast', remoteCompact: true, responsesLite: false }
+const third = { provider: 'prep', enabled: true, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true, asyncCompact: true,
+  postTurnCompactPercent: 72, asyncCompactPercent: 70 }
+const fourth = { provider: 'defaults', enabled: true, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true,
+  postTurnCompactPercent: 65, asyncCompact: true }
+const pristine = { provider: 'pristine', enabled: true, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true }
 const ok = providers => ({ ok: true, json: async () => ({ providers }) })
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -30,7 +35,7 @@ test('installed client registers the provider card and a read-only status before
       addEventListener: listen, removeEventListener: name => listeners.delete(name),
     },
     document: { documentElement: { lang: 'zh-CN' } },
-    URLSearchParams, fetch: async () => ok([primary, second, { ...primary, provider: 'disabled', enabled: false }]),
+    URLSearchParams, fetch: async () => ok([primary, second, third, fourth, pristine, { ...primary, provider: 'disabled', enabled: false }]),
   })
   plugin.apply({
     slots: {
@@ -76,24 +81,58 @@ test('installed client registers the provider card and a read-only status before
   assert.equal(view('relay', false), null)
   assert.equal(view('completions'), null)
   const panel = view('relay').children[0]
-  assert.equal(panel.children[1].props.role, 'switch')
-  assert.equal(panel.children[1].props['aria-checked'], true)
+  assert.equal(panel.children[1].props.className, 'bar')
+  assert.equal(panel.children[1].children[0].children[0], 'Codex 模式')
+  assert.equal(panel.children[1].children[1].children[0], '全部恢复默认')
+  assert.equal(panel.children[1].children[1].props.disabled, false)
+  assert.equal(panel.children[1].children[2].props.role, 'switch')
+  assert.equal(panel.children[1].children[2].props['aria-checked'], true)
+  assert.equal(view('pristine').children[0].children[1].children[1].props.disabled, true)
   assert.equal(panel.children.slice(3).some(Boolean), false, 'no extra hint below the settings')
   const controls = panel.children[2]
   assert.deepEqual(controls.children.filter(Boolean).map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
-    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', '启用'], ['禁用', 'Fast', 'Ultrafast'], ['禁用', '启用'], ['默认', '30 分钟', '12 小时'],
+    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', '启用'], ['禁用', 'Fast', 'Ultrafast'], ['启用', '禁用'], ['启用', '禁用'], ['默认', '30 分钟', '12 小时'],
   ])
   const optionGroup = (provider, name) => view(provider).children[0].children[2].children.find(group => group?.props?.['aria-label'] === name)
   const selected = (provider, name, position) => optionGroup(provider, name).children[1].children[0][position].props['aria-pressed']
-  assert.equal(selected('relay', '远程压缩', 0), true)
+  for (const name of ['relay', 'other', 'prep', 'defaults']) {
+    for (const group of view(name).children[0].children[2].children.filter(Boolean)) {
+      assert.equal(group.children.length, 2, `no inline hint in ${name}/${group.props['aria-label']}`)
+    }
+  }
+  assert.equal(selected('relay', 'Responses Lite', 0), true)
+  assert.equal(selected('relay', '远程压缩', 1), true)
   assert.equal(selected('relay', '实时追加指令', 0), true)
   assert.equal(optionGroup('relay', '异步预压缩'), undefined)
-  assert.equal(selected('other', '远程压缩', 1), true)
+  assert.equal(optionGroup('relay', '轮末自动压缩'), undefined)
+  assert.equal(optionGroup('relay', '轮末压缩阈值'), undefined)
+  assert.equal(optionGroup('relay', '预压缩阈值'), undefined)
+  assert.equal(selected('other', 'Responses Lite', 1), true)
+  assert.equal(selected('other', '远程压缩', 0), true)
+  assert.equal(selected('other', '轮末自动压缩', 0), true)
   assert.equal(selected('other', '异步预压缩', 0), true)
   assert.equal(optionGroup('other', '实时追加指令'), undefined)
-  const postTurn = optionGroup('other', '轮末自动压缩')
-  assert.equal(postTurn.props['aria-label'], '轮末自动压缩')
-  assert.equal(postTurn.children[1].children[0][0].props['aria-pressed'], true)
+  assert.equal(optionGroup('other', '轮末压缩阈值'), undefined)
+  assert.equal(optionGroup('other', '预压缩阈值'), undefined)
+  assert.equal(selected('prep', '轮末自动压缩', 1), true)
+  const prepPost = optionGroup('prep', '轮末压缩阈值')
+  assert.equal(prepPost.children[0].props.className, 'head')
+  assert.equal(prepPost.children[0].children[1].children[0], '恢复默认')
+  assert.equal(prepPost.children[0].children[1].props.disabled, false)
+  assert.equal(prepPost.children[1].props.className, 'field')
+  assert.equal(prepPost.children[1].children[0].props.inputMode, 'numeric')
+  assert.equal(prepPost.children[1].children[0].props.value, '72')
+  assert.equal(prepPost.children[1].children[1].children[0], '%')
+  const prepAsync = optionGroup('prep', '预压缩阈值')
+  assert.equal(prepAsync.children[0].children[1].props.disabled, false)
+  assert.equal(prepAsync.children[1].children[0].props.placeholder, '65')
+  assert.equal(prepAsync.children[1].children[0].props.value, '70')
+  const defPost = optionGroup('defaults', '轮末压缩阈值')
+  assert.equal(defPost.children[0].children[1].props.disabled, true)
+  assert.equal(defPost.children[1].children[0].props.value, '65')
+  const defAsync = optionGroup('defaults', '预压缩阈值')
+  assert.equal(defAsync.children[0].children[1].props.disabled, true)
+  assert.equal(defAsync.children[1].children[0].props.value, '65')
   for (const unsub of off) unsub()
   dispose()
   assert.equal(listeners.size, 0)

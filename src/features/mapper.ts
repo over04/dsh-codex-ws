@@ -20,6 +20,7 @@ interface Item {
   parts: Map<number, Block>
   callId?: string
   name?: string
+  namespace?: string
   argumentsDone?: boolean
   summary?: Map<number, string>
   signature?: string
@@ -179,11 +180,13 @@ export class ResponseStreamMapper {
   private toolEvent(item: Item, data: Fields, chunks: StreamChunk[], done: boolean) {
     const id = nonempty(data.call_id)
     const name = nonempty(data.name)
+    const namespace = nonempty(data.namespace)
     if ((id && item.callId && item.callId !== id) || (name && item.name && name !== item.name)) {
       this.invalid('Responses function identity changed during streaming')
     }
     item.callId ??= id
     item.name ??= name
+    item.namespace ??= namespace
     const block = this.open(item, 0, chunks)
     if (done) {
       if (typeof data.arguments === 'string' && data.arguments.length) {
@@ -293,6 +296,7 @@ export class ResponseStreamMapper {
           this.invalid('Completed function arguments must be a JSON object', 'INVALID_TOOL_ARGUMENTS')
         } else {
           ids.add(item.callId)
+          if (item.namespace) metadata.codexWsNamespace = item.namespace
           calls.push({ type: 'block-end', index: block.index, block: {
             type: 'tool-call', id: ToolCallId(item.callId), name: item.name, arguments: block.text,
           } })

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
 import { test, afterEach } from 'node:test'
+import { replayEnvelope } from '../src/features/replay.ts'
 import { closeIdleSockets, closeSession, mountSocketPool, prewarmSession, runTransport, sseEvents } from '../src/features/transport.ts'
 import { remoteSummary } from '../src/features/compact.ts'
-import { buildCreateBody, promptCacheKey } from '../src/features/responses.ts'
+import { buildCreateBody, projectOptions, promptCacheKey } from '../src/features/responses.ts'
 import { interceptedStream } from '../src/features/stream.ts'
 import { resolveSettings } from '../src/host/config.ts'
 import { prepareStartup } from '../src/host/prewarm.ts'
@@ -262,12 +265,13 @@ test('standalone compact keeps the chat prefix and cache route without duplicati
   for (const retention of ['default', 'none']) {
     const profile = { cacheRetention: retention }
     const { body } = buildCreateBody(config, chat, { transport: 'sse', profile })
+    const standard = buildCreateBody({ ...config, standardResponses: true }, chat, { transport: 'sse', profile }).body
     const requests = []
-    const window = [body.input[1], checkpoint, { type: 'message', role: 'developer', content: 'retained update' }]
+    const window = [body.input[2], checkpoint, { type: 'message', role: 'developer', content: 'retained update' }]
     globalThis.fetch = async (url, init) => {
       requests.push({ url, headers: init.headers, body: JSON.parse(init.body) })
       if (requests.length === 1) return Response.json({ error: { message: 'unsupported compaction_trigger' } }, { status: 400 })
-      return Response.json({ output: [{ ...body.input[0], id: 'returned' }, ...window],
+      return Response.json({ output: [{ ...standard.input[0], id: 'returned' }, ...window],
         usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 92 }, output_tokens: 2 } })
     }
     const { summary, usage } = await remoteSummary(config, { ...chat, purpose: 'compaction' }, { profile })
@@ -279,12 +283,14 @@ test('standalone compact keeps the chat prefix and cache route without duplicati
       assert.equal(request.headers['thread-id'], request.headers['session-id'])
       assert.equal(request.headers['x-client-request-id'], request.headers['session-id'])
       assert.equal(request.body.prompt_cache_key, body.prompt_cache_key)
-      assert.deepEqual(request.body.tools, body.tools)
-      assert.deepEqual(request.body.reasoning, body.reasoning)
       assert.equal(request.body.service_tier, body.service_tier)
     }
+    assert.deepEqual(v2.body.tools, body.tools)
+    assert.deepEqual(v2.body.reasoning, body.reasoning)
     assert.deepEqual(v2.body.input, [...body.input, { type: 'compaction_trigger' }])
-    assert.deepEqual(standalone.body.input, body.input)
+    assert.deepEqual(standalone.body.tools, standard.tools)
+    assert.deepEqual(standalone.body.reasoning, standard.reasoning)
+    assert.deepEqual(standalone.body.input, standard.input)
     for (const key of ['instructions', 'stream', 'previous_response_id', 'store', 'include', 'max_output_tokens', 'temperature']) {
       assert.ok(!(key in standalone.body), key)
     }
@@ -292,7 +298,7 @@ test('standalone compact keeps the chat prefix and cache route without duplicati
     assert.equal(summary[0].codexWs.requestPath, 'compact')
     const saved = { role: 'user', source: { kind: 'compact-checkpoint' }, content: JSON.parse(JSON.stringify(summary)) }
     const next = buildCreateBody(config, { ...chat, messages: [chat.messages[0], saved] }, { transport: 'sse', profile })
-    assert.deepEqual(next.body.input, [body.input[0], ...window])
+    assert.deepEqual(next.body.input, [body.input[0], body.input[1], ...window])
   }
 })
 
@@ -365,11 +371,12 @@ test('remote V2 continues the exact conversation prefix, then starts a new windo
   assert.equal(connections[0].headers['session-id'], key)
   assert.equal(connections[0].headers['thread-id'], key)
   assert.equal(compact.prompt_cache_key, key)
-  assert.deepEqual(compactPayload(compact), { ...before, previous_response_id: 'before', input: [{ type: 'compaction_trigger' }] })
+  const { client_metadata: _cm, ...base } = before
+  assert.deepEqual(compactPayload(compact), { ...base, previous_response_id: 'before', input: [{ type: 'compaction_trigger' }] })
   assert.equal(after.previous_response_id, undefined)
-  assert.deepEqual(after.input, [...summary[0].codexWs.output, ...before.input])
+  assert.deepEqual(after.input, [before.input[0], ...summary[0].codexWs.output, before.input[1]])
   assert.equal(last.previous_response_id, 'after')
-  assert.deepEqual(last.input, before.input)
+  assert.deepEqual(last.input, [before.input[1]])
 })
 
 test('manual V2 verifies the retained answer, retries a lost ID in full and keeps the checkpoint clean', async () => {
@@ -388,8 +395,9 @@ test('manual V2 verifies the retained answer, retries a lost ID in full and keep
   assert.equal(summary[0].codexWs.requestPath, 'ws-retry')
   assert.equal(connections.length, 2)
   const [before, delta, replay] = sent.map(x => x.body)
-  assert.deepEqual(compactPayload(delta), { ...before, previous_response_id: 'prior', input: [{ type: 'compaction_trigger' }] })
-  assert.deepEqual(compactPayload(replay), { ...before, input: [...before.input, ...output, { type: 'compaction_trigger' }] })
+  const { client_metadata: _cm, ...base } = before
+  assert.deepEqual(compactPayload(delta), { ...base, previous_response_id: 'prior', input: [{ type: 'compaction_trigger' }] })
+  assert.deepEqual(compactPayload(replay), { ...base, input: [...before.input, ...output, { type: 'compaction_trigger' }] })
   assert.deepEqual(summary[0].codexWs.output, [...before.input, checkpoint], 'retain user content, never copy the assistant into the checkpoint')
   const saved = { role: 'user', source: { kind: 'compact-checkpoint' }, content: structuredClone(summary) }
   const restore = tail => buildCreateBody(config, { ...chat, messages: [saved, tail] }, { transport: 'websocket' }).body.input
@@ -429,13 +437,13 @@ test('manual V2 after restart reconstructs the verified conversation without sen
     assert.equal(body.previous_response_id, undefined, variant)
     assert.equal(socket.headers['session-id'], promptCacheKey(selected.sessionId, undefined, selected.provider), variant)
     assert.equal(body.prompt_cache_key, variant === 'disabled' ? undefined : socket.headers['session-id'], variant)
-    assert.deepEqual(body.input, [...before.input, ...variant === 'exact' ? output : [], trigger], variant)
+    assert.deepEqual(body.input, [body.input[0], ...before.input.slice(1), ...variant === 'exact' ? output : [], trigger], variant)
     if (variant === 'exact') {
       assert.equal(summary[0].codexWs.requestPath, 'ws-restored')
       assert.equal(body.prompt_cache_key, before.prompt_cache_key)
       assert.equal(state.response.codexWsBinding.length, 64)
     }
-    assert.deepEqual(summary[0].codexWs.output, [...before.input, checkpoint])
+    assert.deepEqual(summary[0].codexWs.output, [...before.input.slice(1), checkpoint])
     assert.doesNotMatch(JSON.stringify(body), /codexWsBinding|test-only|new-key/)
   }
   assert.equal(sent.length, 11, 'no warmup or extra generation on restart')
@@ -912,7 +920,7 @@ test('the host warms scoped system instructions only, reuses the matching ID and
   const prefs = { enabled: true, transport: 'auto', cacheTtl: '30m' }
   const route = { provider: 'a', profile: {} }
   const state = { preferences: () => prefs, routes: () => [route], persistent: () => false }
-  const tools = [{ name: 'tool', parameters: { type: 'object' } }]
+  const tools = [{ name: 'tool', parameters: { type: 'object' } }, { name: 'deferred', parameters: { type: 'object' }, deferLoading: true }]
   const cfg = { ...settings, cacheTtl: prefs.cacheTtl }
   const config = { ...selection, maxTokens: 512 }
   const services = { systemPrompt: { assemble: async ({ scope, toolSet }) => {
@@ -936,14 +944,31 @@ test('the host warms scoped system instructions only, reuses the matching ID and
   assert.equal(released, 1)
   assert.equal(sent.length, 1)
   assert.equal(sent[0].body.generate, false)
-  assert.deepEqual(sent[0].body.input, [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'rules' }] }])
-  const built = buildCreateBody(cfg, { ...options, ...config, tools, system: 'rules' }, { transport: 'auto' })
+  assert.equal(sent[0].body.tools, undefined)
+  assert.deepEqual(sent[0].body.input[0].tools[0].tools.map(t => t.name), ['tool', 'deferred'], 'deferred tools must match projectOptions turn 1')
+  assert.equal(sent[0].body.input[1].role, 'developer')
+  assert.deepEqual(sent[0].body.input[1].content, [{ type: 'input_text', text: 'rules' }])
+  const projected = await projectOptions({ ...options, ...config, tools, system: 'rules' }, {
+    resolvePath: () => undefined, modelInfo: async () => ({}), readImage: async () => { throw Error('unused') }, imageLimits: () => ({}),
+  })
+  const built = buildCreateBody(cfg, projected, { transport: 'auto' })
   await Array.fromAsync(runTransport(cfg, 'auto', { ...req, ...built }))
   assert.equal(sent[1].body.previous_response_id, 'warmed')
-  for (const { body } of sent) {
-    assert.equal(body.prompt_cache_key, thread)
-    assert.deepEqual(body.prompt_cache_options, { ttl: '30m' })
-  }
+  // A fresh idle session can re-prewarm on model switch before Turn 1, closing the stale prewarm socket.
+  const autoCfg = { ...cfg, transport: 'auto' }
+  const switched = { ...selection, model: 'custom-v2', maxTokens: 512 }
+  const firstBuilt = buildCreateBody(autoCfg, { ...options, sessionId: 'switch-before-turn1', ...config, messages: [], tools: [], system: 'rules' }, { transport: 'auto' })
+  const secondBuilt = buildCreateBody(autoCfg, { ...options, sessionId: 'switch-before-turn1', ...switched, messages: [], tools: [], system: 'rules' }, { transport: 'auto' })
+  const beforeSwitch = sent.length
+  install(deliver(warmDone), deliver({ type: 'response.completed', response: { id: 'warmed-v2', output: [] } }), deliver(snapshot('done-v2', 'ok')))
+  await prewarmSession(autoCfg, { ...req, sessionId: 'switch-before-turn1', ...firstBuilt })
+  await prewarmSession(autoCfg, { ...req, sessionId: 'switch-before-turn1', ...secondBuilt })
+  assert.equal(sent.length, beforeSwitch + 2, 'switching model before Turn 1 triggers a fresh prewarm')
+  assert.equal(sent.at(-1).body.model, 'custom-v2')
+  const turnOnV2 = buildCreateBody(autoCfg, { ...options, sessionId: 'switch-before-turn1', ...switched, tools: [], system: 'rules',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }] }, { transport: 'auto' })
+  await Array.fromAsync(runTransport(autoCfg, 'auto', { ...req, sessionId: 'switch-before-turn1', ...turnOnV2 }))
+  assert.equal(sent.at(-1).body.previous_response_id, 'warmed-v2')
 })
 
 test('WS first: prewarm contains only the prefix; routing is scoped to the tool round, never the next user', async () => {
@@ -1310,4 +1335,106 @@ test('temporary fallback probes WS only on the next foreground request after coo
   assert.equal(connections.length, 2)
   assert.equal(sent[1].body.previous_response_id, undefined)
   assert.equal(sent[1].body.prompt_cache_key, thread)
+})
+
+test('idle prewarm outlives connectTimeoutMs while foreground claims remain bounded by connectTimeoutMs', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 })
+  const slow = { ...settings, connectTimeoutMs: 50, streamIdleTimeoutMs: 5000 }
+  let warmSocket
+  install(s => { warmSocket = s }, deliver(snapshot('ok', 'done')))
+  const starting = prewarmSession(slow, startupOnly)
+  await new Promise(setImmediate)
+  t.mock.timers.tick(120)
+  await new Promise(setImmediate)
+  assert.equal(warmSocket.readyState, 1, 'idle warmup must not abort at connectTimeoutMs')
+  warmSocket.message(warmDone)
+  await starting
+  await Array.fromAsync(runTransport(slow, 'auto', ready))
+  assert.equal(sent[1].body.previous_response_id, 'warmed')
+  // When foreground claims an in-flight warmup, wait is bounded by connectTimeoutMs from startup start.
+  closeIdleSockets()
+  let stalledSocket
+  install(s => { stalledSocket = s }, deliver(snapshot('fresh', 'ok')))
+  const stalled = prewarmSession(slow, startupOnly)
+  await new Promise(setImmediate)
+  const foreground = Array.fromAsync(runTransport(slow, 'auto', ready))
+  t.mock.timers.tick(55)
+  await Promise.all([stalled, foreground])
+  assert.equal(stalledSocket.readyState, 3)
+  assert.equal(sent.at(-1).body.previous_response_id, undefined)
+})
+
+test('Codex routing/exclusion headers and Responses Lite fallback negotiate once cleanly', async () => {
+  const posts = []
+  let remembered = false
+  const config = { ...settings, transport: 'sse', rememberStandardResponses: () => { remembered = true } }
+  globalThis.fetch = async (_, init) => {
+    const body = JSON.parse(init.body)
+    posts.push({ headers: init.headers, body })
+    if (body.input.some(i => i.type === 'additional_tools')) {
+      return Response.json({ error: { message: 'Unsupported input item type: additional_tools' } }, { status: 400 })
+    }
+    return new Response('data: ' + JSON.stringify(snapshot('std', 'ok')) + '\n\n')
+  }
+  const chunks = await Array.fromAsync(interceptedStream({
+    ...options, model: 'gpt-6.3-astra', tools: [{ name: 'sum', parameters: { type: 'object' } }],
+  }, async () => ({ settings: config, transport: 'sse' }), {}))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(remembered, true)
+  assert.equal(posts.length, 2)
+  assert.equal(posts[0].headers['x-codex-routing-hint'], 'model=gpt-6.3-astra')
+  assert.equal(posts[0].headers['x-codex-exclude'], 'tools')
+  assert.equal(posts[0].headers['x-codex-exclude-stream-fields'], 'delta.sequence_number,reasoning.added.encrypted_content')
+  assert.equal(posts[0].headers['x-openai-internal-codex-responses-lite'], 'true')
+  assert.equal(posts[1].headers['x-openai-internal-codex-responses-lite'], undefined)
+  assert.equal(posts[1].body.tools[0].name, 'sum')
+  assert.equal(posts[1].body.parallel_tool_calls, true)
+})
+
+test('header-only Lite rejection retries once over HTTP without putting a Unicode model in headers', async t => {
+  const posts = [], model = '模型-一'
+  const server = createServer(async (req, res) => {
+    let json = ''
+    for await (const chunk of req) json += chunk
+    posts.push({ headers: req.headers, body: JSON.parse(json) })
+    if (req.headers['x-openai-internal-codex-responses-lite']) {
+      res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: { message: 'Responses Lite is not supported' } }))
+    } else {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('data: ' + JSON.stringify(snapshot('std', 'ok')) + '\n\n')
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  let remembered = 0
+  const config = { ...resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port + '/v1', apiKey: 'test-only' }),
+    transport: 'sse', streamMaxRetries: 0, requestMaxRetries: 0, unboundedConnectionRetries: false,
+    rememberStandardResponses: () => { remembered++ } }
+  const profile = { models: [{ id: model, reasoningEfforts: false }] }
+  const chunks = await Array.fromAsync(interceptedStream({ ...options, model }, async () => ({ settings: config, transport: 'sse' }), { profile }))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  assert.equal(remembered, 1)
+  assert.deepEqual(posts.map(p => p.headers['x-openai-internal-codex-responses-lite']), ['true', undefined])
+  for (const { headers, body } of posts) {
+    assert.equal(headers['x-codex-routing-hint'], undefined)
+    assert.equal(body.model, model)
+    assert.equal(body.reasoning, undefined)
+    assert.equal(body.input.some(item => item.type === 'additional_tools'), false)
+  }
+})
+
+test('WS rejection of a historical namespace rebuilds paired calls without Lite fields', async () => {
+  const replayState = replayEnvelope({ ...settings, ...options }, [{ type: 'tool-call', codexWsNamespace: 'functions' }], 'r', true)
+  const messages = [...options.messages, { role: 'assistant', source: { provider: options.provider, model: options.model, replayState },
+    content: [{ type: 'tool-call', id: 'c1', name: 'sum', arguments: '{}' }] },
+  { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: '2' }] }]
+  install(deliver({ type: 'error', status: 400, error: { message: 'Unknown parameter: input[1].namespace' } }),
+    deliver(snapshot('std', 'ok')))
+  const chunks = await Array.fromAsync(interceptedStream({ ...options, messages },
+    async () => ({ settings, transport: 'websocket' }), { profile: { models: [{ id: options.model, reasoningEfforts: false }] } }))
+  assert.equal(chunks.at(-1).reason.kind, 'stop')
+  const calls = sent.map(({ body }) => body.input.find(item => item.type === 'function_call'))
+  assert.deepEqual(calls.map(item => item.namespace), ['functions', undefined])
+  assert.deepEqual(calls[0], { ...calls[1], namespace: 'functions' })
+  assert.equal(sent[1].body.input.at(-1).call_id, calls[1].call_id)
 })

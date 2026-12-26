@@ -5,6 +5,7 @@ import { eventError, eventUsage, failureStatus, hasResponseWork, isLifecycle, is
 import { isRecord, record, type ActiveTransport, type Fields, type RecoveryListener, type Transport } from '../shared/contracts.ts'
 import type { Settings } from '../host/config.ts'
 import { ClockRejected, clockRejected } from './persistent.ts'
+import { LiteRejected, liteRejected, RESPONSES_LITE_HEADER, WS_RESPONSES_LITE_METADATA_KEY } from './lite.ts'
 import { providerHeaders } from '../host/attribution.ts'
 import { isBoundary, steeringExchange, withPending, type QueuedSteer, type Steering } from './steer.ts'
 import { handshake, networkCode } from './handshake.ts'
@@ -17,9 +18,10 @@ export { TransportError } from './recovery.ts'
 declare const WebSocket: typeof import('undici-types').WebSocket
 type Socket = InstanceType<typeof WebSocket>
 export type RequestPath = 'ws-new' | 'ws-reused' | 'ws-delta' | 'ws-restored' | 'ws-retry' | 'sse'
-export type Ready = (transport: ActiveTransport, turn: TurnRoute) => void
+// Only routing data crosses into the speculative pool, including the actual cache affinity.
+export interface ReadyRoute { key: string; turn: TurnRoute; window: number; contextWindowId?: string }
 interface Request {
-  onReady?: Ready
+  onReady?: (route: ReadyRoute) => void
   // A consumer may restart in place only if it can discard the interrupted attempt.
   resetPartial?: () => boolean
   steering?: Steering
@@ -34,6 +36,8 @@ interface Request {
   turnKey?: string
   turn?: TurnRoute
   window?: number
+  contextWindowId?: string
+  responsesLite?: boolean
   onRecovery?: RecoveryListener
   bounded?: boolean
   signal?: AbortSignal
@@ -76,18 +80,26 @@ function reusable(entry: Lease) {
 function threadOf(request: Request) {
   return promptCacheKey(request.sessionId, request.purpose, request.provider)
 }
-export function requestHeaders(settings: Settings, request: Request) {
+export function requestHeaders(settings: Settings, request: Request, http = false) {
   const { body, turn, window } = request
   const session = threadOf(request)
   const requestId = session ?? request.requestId
+  const model = nonempty(body.model)
+  const tier = nonempty(body.service_tier)
+  // The model in the JSON body is authoritative. HTTP headers cannot carry arbitrary Unicode.
+  const hint = model && (tier ? `model=${model};tier=${tier}` : `model=${model}`)
   return {
     authorization: `Bearer ${settings.apiKey}`,
     ...providerHeaders(),
     originator: 'dsh-codex-ws',
     'x-codex-beta-features': 'remote_compaction_v2',
+    'x-codex-exclude': 'tools',
+    'x-codex-exclude-stream-fields': 'delta.sequence_number,reasoning.added.encrypted_content',
+    ...(hint && hint.length <= 8096 && /^[\x20-\x7e]+$/.test(hint) ? { 'x-codex-routing-hint': hint } : {}),
+    ...(http && request.responsesLite ? { [RESPONSES_LITE_HEADER]: 'true' } : {}),
     ...(session ? { 'session-id': session, 'thread-id': session } : {}),
     ...(requestId ? { 'x-client-request-id': requestId } : {}),
-    ...(session && turn ? turnMetadata(body, turn, session, window ?? 0, request.compactionPhase).headers : {}),
+    ...(session && turn ? turnMetadata(body, turn, session, window ?? 0, request.compactionPhase, request.contextWindowId).headers : {}),
   }
 }
 
@@ -96,7 +108,8 @@ export function requestHeaders(settings: Settings, request: Request) {
 // to a replacement in the same root. A permanent removal expires the handoff.
 interface SessionTransport extends SessionRoute {
   sessionId?: string; purpose?: string; provider?: string; http: boolean; retryWsAt?: number; initialized: boolean
-  startup?: { done: Promise<void>; controller: AbortController; claimed: boolean }
+  used?: boolean; prewarmConfig?: string
+  startup?: { done: Promise<void>; controller: AbortController; claimed: boolean; startedAt: number }
 }
 export interface SocketPool {
   owners: Map<string, WeakRef<object>>
@@ -499,13 +512,27 @@ export async function prewarmSession(settings: Settings, request: Request, idle:
   const pool = settings.socketPool ?? defaultPool
   const key = poolKey(settings, sessionId, provider, undefined, affinity)
   const session = sessionTransport(pool, key, false, provider, sessionId)
-  if (session.initialized || session.http) return
+  const nextConfig = configFingerprint(body)
+  if (session.used || session.http) return
+  if (session.initialized && session.prewarmConfig === nextConfig) return
+  if (session.startup) {
+    session.startup.controller.abort()
+    await session.startup.done
+    if (session.used || session.http || !idle()) return
+  }
+  for (const lease of pool.idle) if (lease.key === key) remove(lease, true)
   session.initialized = true
+  session.prewarmConfig = nextConfig
   const controller = new AbortController()
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(settings.connectTimeoutMs),
+  // Handshake uses settings.connectTimeoutMs inside connect(); allow idle warmup
+  // enough time to prefill large system prefixes while bounding foreground wait on claim.
+  const idleLimit = settings.streamIdleTimeoutMs > 0 ? settings.streamIdleTimeoutMs : 300_000
+  const warmupTimeoutMs = Math.min(idleLimit, Math.max(settings.connectTimeoutMs * 4, 60_000))
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(warmupTimeoutMs),
     ...(request.signal ? [request.signal] : [])])
   const turn: TurnRoute = { id: randomUUID() }
-  const warm = { ...request, signal, turn, body: { ...body, generate: false } }
+  const contextWindowId = (session.contextWindowId ??= randomUUID())
+  const warm = { ...request, signal, turn, contextWindowId, body: { ...body, generate: false } }
   const prepare = async () => {
     const { entry } = await acquire(settings, warm, false)
     let keep = false
@@ -517,24 +544,27 @@ export async function prewarmSession(settings: Settings, request: Request, idle:
       if (!id || signal.aborted) return
       // Only a completed, output-free warmup can seed a continuation. The normal
       // config and prefix checks still run when the foreground request arrives.
-      entry.continuation = { sessionId, responseId: id, fingerprint: configFingerprint(body),
+      entry.continuation = { sessionId, responseId: id, fingerprint: nextConfig,
         inputLength: body.input.length, prefix: body.input.map(fingerprint) }
       entry.warmState = turn.state
       keep = true
-    } finally { release(entry, keep && !signal.aborted) }
+    } finally {
+      if (!keep && !session.used && !session.http && session.prewarmConfig === nextConfig) session.prewarmConfig = undefined
+      release(entry, keep && !signal.aborted)
+    }
   }
   const done = prepare().catch((error: unknown) => {
     // A rejected speculative frame never consumes the user's stream retry budget.
     if (error instanceof TransportError && error.phase === 'connect' && error.status === 426) session.http = true
   }).finally(() => { session.startup = undefined })
-  session.startup = { done, controller, claimed: false }
+  session.startup = { done, controller, claimed: false, startedAt: Date.now() }
   await done
 }
 
 async function warmup(entry: Lease, settings: Settings, request: Request & { turn: TurnRoute }) {
   let id: string | undefined
   let output = false
-  const payload = wsPayload(request.body, request.turn, threadOf(request), 0)
+  const payload = wsPayload(request.body, request.turn, threadOf(request), 0, undefined, request.contextWindowId, request.responsesLite)
   for await (const event of exchange(entry, settings, payload, false, request.signal)) {
     if (isResponseMetadata(event.type)) captureMetadata(request.turn, event.headers)
     const terminal = terminalType(event)
@@ -542,10 +572,14 @@ async function warmup(entry: Lease, settings: Settings, request: Request & { tur
       const response = record(event.response)
       if (!output && (response.output === undefined || (Array.isArray(response.output) && !response.output.length))) id = nonempty(response.id)
     } else if (terminal) {
+      if (!output && !hasResponseWork(event) && terminal === 'failed' && request.responsesLite &&
+          liteRejected(request.body, eventError(event).message ?? event.message, failureStatus(event), eventError(event).param)) {
+        settings.rememberStandardResponses?.()
+      }
       // The actual prompt has not been sent. An unsupported generate:false must
       // not make ordinary Responses requests unusable on compatible relays.
       throw transientEvent(event) ?? new TransportError('WebSocket warmup rejected')
-    } else if (hasResponseWork(event) && !isLifecycle(event.type)) output = true
+    } else if (hasResponseWork(event)) output = true
   }
   return id
 }
@@ -579,15 +613,13 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
     request.onTransport?.('websocket', frame.previous_response_id ? 'ws-delta' : path)
     // Fixed WS also carries the host's turn; keep unscoped raw WS calls unchanged.
     const routed = auto || !!request.turnKey || !!request.compactionPhase
-    const payload = routed ? wsPayload(frame, request.turn, request.thread, request.window, request.compactionPhase) : frame
+    const payload = routed ? wsPayload(frame, request.turn, request.thread, request.window, request.compactionPhase, request.contextWindowId, request.responsesLite)
+      : request.responsesLite ? { ...frame, client_metadata: { ...record(frame.client_metadata), [WS_RESPONSES_LITE_METADATA_KEY]: 'true' } } : frame
     for await (const event of exchange(entry, settings, payload, fresh, request.signal, request.steering)) {
       continued ||= isBoundary(event)
       if (routed && isResponseMetadata(event.type)) captureMetadata(request.turn, event.headers)
-      if (request.onReady && (event.type === 'response.created' || event.type === 'response.in_progress' || event.type === 'response.output_item.added')) {
-        request.onReady('websocket', request.turn)
-        request.onReady = undefined
-      }
       const terminal = terminalType(event)
+      if (request.onReady && !terminal) notifyReady(request, entry.key, event)
       workStarted ||= hasResponseWork(event)
       if (!workStarted && terminal === 'failed') {
         const status = failureStatus(event)
@@ -704,12 +736,12 @@ async function* sseAttempt(settings: Settings, request: Request) {
   if (request.turn) {
     const thread = threadOf(request)
     if (thread) {
-      const meta = turnMetadata(body, request.turn, thread, request.window ?? 0, request.compactionPhase)
+      const meta = turnMetadata(body, request.turn, thread, request.window ?? 0, request.compactionPhase, request.contextWindowId)
       body.client_metadata = { ...record(body.client_metadata), ...meta.ids, ...meta.headers }
     }
   }
   const headers = {
-    ...requestHeaders(settings, request),
+    ...requestHeaders(settings, request, true),
     ...(request.turn?.state ? { [turnStateHeader]: request.turn.state } : {}),
     accept: 'text/event-stream',
     'content-type': 'application/json',
@@ -747,6 +779,7 @@ async function* sseAttempt(settings: Settings, request: Request) {
         phase: 'request', code: nonempty(detail.code) ?? response.status,
       })
       error.status = response.status
+      error.param = nonempty(detail.param)
       error.headers = Object.fromEntries(response.headers)
       error.workStarted = hasResponseWork({ ...envelope, type: 'error' })
       error.usage = eventUsage(envelope)
@@ -801,6 +834,13 @@ async function* sseAttempt(settings: Settings, request: Request) {
 
 interface Attempt extends Request { turn: TurnRoute; thread?: string; window: number }
 
+function notifyReady(request: Attempt, key: string, event: ResponseEvent) {
+  if (!isLifecycle(event.type) && !hasResponseWork(event)) return
+  const { turn, window, contextWindowId } = request
+  request.onReady?.({ key, turn, window, contextWindowId })
+  request.onReady = undefined
+}
+
 export async function* runTransport(settings: Settings, transport: Transport, request: Request) {
   try { yield* recoverStream(settings, transport, request) }
   finally { request.onRecovery?.(null) }
@@ -823,16 +863,21 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
     startup.claimed = true
     const abort = () => startup.controller.abort()
     signal?.addEventListener('abort', abort, { once: true })
+    // Match Codex startup_prewarm.rs: bound foreground wait by connectTimeoutMs from startup start.
+    const remaining = Math.max(0, settings.connectTimeoutMs - (Date.now() - startup.startedAt))
+    const waitTimer = setTimeout(abort, remaining)
+    waitTimer.unref?.()
     try { await startup.done }
-    finally { signal?.removeEventListener('abort', abort) }
+    finally { clearTimeout(waitTimer); signal?.removeEventListener('abort', abort) }
     checkAbort(signal)
   }
   const budget = new RetryBudget(settings.streamMaxRetries ?? 5, auto && session.http ? 'sse' : transport)
   const waitForNetwork = settings.unboundedConnectionRetries !== false && !purpose && !!sessionId && !request.bounded
   const turn = routeFor(session, request.turnKey, body, request.window)
   const prefix = auto && !session.initialized && !budget.http && !settings.persistent ? warmPrefix(request) : 0
-  const attempt: Attempt = { ...request, body, turn, thread: threadOf(request), window: session.window ?? 0 }
+  const attempt: Attempt = { ...request, body, turn, thread: threadOf(request), window: session.window ?? 0, contextWindowId: session.contextWindowId }
   session.initialized = true
+  session.used = true
   let fresh = false
   for (;;) {
     checkAbort(signal)
@@ -843,10 +888,7 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
     try {
       for await (const event of events) {
         const terminal = terminalType(event)
-        if (http && attempt.onReady && !terminal && (isLifecycle(event.type) || hasResponseWork(event))) {
-          attempt.onReady('sse', attempt.turn)
-          attempt.onReady = undefined
-        }
+        if (http && attempt.onReady && !terminal) notifyReady(attempt, key, event)
         if (!work) {
           work = hasResponseWork(event)
           if (work || terminal) attempt.onRecovery?.(null)
@@ -854,6 +896,10 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
         if (!work && terminal === 'failed' && settings.persistent &&
             clockRejected(body, eventError(event).message ?? event.message, failureStatus(event))) {
           throw new ClockRejected()
+        }
+        if (!work && terminal === 'failed' && request.responsesLite &&
+            liteRejected(body, eventError(event).message ?? event.message, failureStatus(event), eventError(event).param)) {
+          throw new LiteRejected()
         }
         if (auto && !work && terminal === 'failed') {
           const error = transientEvent(event)
@@ -870,6 +916,9 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
       if (work && (http || error.code !== 'STREAM_CLOSED')) throw error
       if (settings.persistent && error.phase === 'request' && clockRejected(body, error.message, error.status)) {
         throw new ClockRejected()
+      }
+      if (request.responsesLite && error.phase === 'request' && liteRejected(body, error.message, error.status, error.param)) {
+        throw new LiteRejected()
       }
       const preconnect = !fresh && prefix > 0 && error.phase === 'connect' && (error.status ?? 0) >= 500
       const delay = budget.decide(error, preconnect, waitForNetwork, attempt.onRecovery)

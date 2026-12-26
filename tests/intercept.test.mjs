@@ -108,7 +108,7 @@ const post = async (transport, enabled, extra = {}) => {
 
 const state = await get()
 assert.equal(state.status, 200)
-assert.deepEqual(state.body, { providers: [{ provider: 'openai', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false }] })
+assert.deepEqual(state.body, { providers: [{ provider: 'openai', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true }] })
 assert.equal(streamListener({ provider: 'openai', model: 'gpt-test', messages: [] }, next), nextMarker)
 assert.equal((await post('auto', true)).body.providers[0].enabled, true)
 

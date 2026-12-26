@@ -49,18 +49,34 @@ export function createRuntime(ctx: HostContext, config: unknown, socketPool?: So
 
   // Only the selected route resolves a credential, and only when making a request.
   const localClocks = new Set<string>()
-  const runtime = async (route: Route, { transport, fast, cacheTtl }: Preferences, persistent = false, model?: string) => {
+  const standardResponses = new Map<string, string>()
+  const remember = (set: Set<string>, key: string) => () => {
+    if (set.size >= 256) set.delete(set.values().next().value ?? '')
+    set.add(key)
+  }
+  const rememberStandard = (key: string, provider: string) => () => {
+    if (standardResponses.size >= 256) standardResponses.delete(standardResponses.keys().next().value ?? '')
+    standardResponses.set(key, provider)
+  }
+  const resetStandardResponses = (provider: string) => {
+    for (const [key, owner] of standardResponses) if (owner === provider) standardResponses.delete(key)
+  }
+  const runtime = async (route: Route, { transport, fast, cacheTtl, responsesLite }: Preferences, persistent = false, model?: string) => {
     const provider = hasOverride(config) ? {} : await inheritedProvider(route)
-    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, cacheTtl, persistent, socketPool }
-    if (!persistent || !model) return { settings, transport }
+    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, cacheTtl, responsesLite, persistent, socketPool }
+    if (!model) return { settings, transport }
     // Credential, endpoint, provider and model are all part of the capability key.
     const key = poolKey(settings, undefined, route.provider, undefined, model)
-    const rememberLocalClock = () => {
-      if (localClocks.size >= 256) localClocks.delete(localClocks.values().next().value ?? '')
-      localClocks.add(key)
+    return {
+      transport,
+      settings: {
+        ...settings,
+        standardResponses: standardResponses.has(key),
+        rememberStandardResponses: rememberStandard(key, route.provider),
+        ...(persistent ? { localClock: localClocks.has(key), rememberLocalClock: remember(localClocks, key) } : {}),
+      },
     }
-    return { transport, settings: { ...settings, localClock: localClocks.has(key), rememberLocalClock } }
   }
 
-  return { eligibleRoutes, runtime }
+  return { eligibleRoutes, runtime, resetStandardResponses }
 }

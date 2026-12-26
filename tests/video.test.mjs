@@ -150,14 +150,21 @@ test('only direct user attachments are video inputs; mixed order and hosted tool
   assert.equal(reads, 2)
   for (const transport of ['websocket', 'sse']) {
     const { body } = buildCreateBody({ verbosity: '', persistent: true }, projected, { transport })
-    assert.deepEqual(body.input[0].content.map(p => p.type), ['input_text', video.type, 'input_text', video.type])
-    assert.deepEqual(body.input[0].content[1], video)
-    assert.deepEqual(body.tools, [{ type: 'clock' }, { type: 'video_read', execution: 'server' }])
-    assert.match(body.input[1].output, /local/)
-    assert.match(body.input[2].content[0].text, /local/)
+    assert.equal(body.tools, undefined)
+    assert.deepEqual(body.input[0], { type: 'additional_tools', role: 'developer',
+      tools: [{ type: 'clock' }, { type: 'video_read', execution: 'server' }] })
+    assert.deepEqual(body.input[1].content.map(p => p.type), ['input_text', video.type, 'input_text', video.type])
+    assert.deepEqual(body.input[1].content[1], video)
+    assert.match(body.input[2].output, /local/)
+    assert.match(body.input[3].content[0].text, /local/)
+    const standard = buildCreateBody({ verbosity: '', persistent: true, standardResponses: true }, projected, { transport }).body
+    assert.deepEqual(standard.input[0].content.map(p => p.type), ['input_text', video.type, 'input_text', video.type])
+    assert.deepEqual(standard.tools, [{ type: 'clock' }, { type: 'video_read', execution: 'server' }])
   }
   const title = await projectOptions({ ...options, purpose: 'session-title' }, projection, settings)
-  assert.equal(buildCreateBody({ verbosity: '' }, title, { transport: 'sse' }).body.tools, undefined)
+  const titleBody = buildCreateBody({ verbosity: '' }, title, { transport: 'sse' }).body
+  assert.equal(titleBody.tools, undefined)
+  assert.equal(titleBody.input.some(item => item.type === 'additional_tools'), false)
   assert.equal(reads, 2)
   assert.equal(options.messages[0].content[1], file)
 })
@@ -169,7 +176,7 @@ test('the native sink keeps an unsupported video draft across a model switch wit
   const sent = []
   const sendSession = async (...args) => { sent.push(args); return { kind: 'success' } }
   const controller = { sendSession, resolveDraftAttachments: () => [{ kind: 'file', file: media }] }
-  const row = { provider, enabled: true, fast: 'disabled', transport: 'auto', remoteCompact: false, videoModels: { [model]: true } }
+  const row = { provider, enabled: true, fast: 'disabled', transport: 'auto', remoteCompact: false, responsesLite: true, videoModels: { [model]: true } }
   globalThis.fetch = async () => { reads++; return Response.json({ providers: [row] }) }
   t.after(() => { globalThis.fetch = original })
   let restore
@@ -196,8 +203,10 @@ test('workspace references are explicit, version-consistent and paged; playback 
   const refs = [{ source: 'reference', appearance: 'file', ref: '@"a b.webm"' }]
   assert.deepEqual(videoPaths([...refs, { ...refs[0], ref: '@local.txt' }, { ...refs[0], ref: '@hidden.mp4', invalid: true }]), ['a b.webm'])
   let versionChange = false
-  const ctx = { remote: { workspaceFiles: { async readBytes(id, path, { range: { offset } }) {
+  const ctx = { typert: { remotes: { get: () => ({ parameters: [{ wire: 'workspaceFileScopeId' }, { wire: 'path' }] }) } },
+    remote: { workspaceFiles: { async readBytes(id, path, { range: { offset } }) {
     assert.equal(id, 's')
+    assert.equal(path, 'a b.webm')
     return { ok: true, value: { offset, bytes: 2, eof: offset === 1, data: new Uint8Array([offset]),
       version: versionChange && offset ? 'second' : 'first' } }
   } } } }
@@ -211,4 +220,59 @@ test('workspace references are explicit, version-consistent and paged; playback 
   assert.deepEqual(byteRange('bytes=-3', 10), { start: 7, end: 9 })
   for (const range of ['bytes=10-', 'bytes=4-2', 'bytes=0-1,8-9', 'bytes=-0']) assert.equal(byteRange(range, 10), undefined)
   assert.equal(timeLabel(3692.8), '1:01:32')
+})
+
+test('WorkspaceLocation resolves local and remote video references once for all pages', async () => {
+  const locations = []
+  const signal = new AbortController().signal
+  let wire = 'location', host = null, cwd = '/local/workspace/', denied = false
+  const ctx = {
+    typert: { remotes: { get(endpoint) {
+      assert.equal(endpoint, 'workspaceFiles/readBytes')
+      return { parameters: [{ wire: 'workspaceFileScopeId' }, { wire }] }
+    } } },
+    sessions: { binding(id) {
+      assert.equal(id, 's')
+      return { session: { executionWorkingDirectory: () => cwd, projections: { faceOf(key) {
+        assert.equal(key, 'workingDirectoryHost')
+        return { getSnapshot: () => host }
+      } } } }
+    } },
+    remote: { workspaceFiles: { async readBytes(id, location, { range: { offset } }, passedSignal) {
+      assert.equal(id, 's')
+      assert.equal(passedSignal, signal)
+      locations.push(location)
+      if (denied) return { ok: false, error: { code: 'workspace-file/host-not-authorized' } }
+      if (host) host = { id: 'changed-host' }
+      return { ok: true, value: { offset, eof: offset === 1, data: new Uint8Array([offset]), version: 'v' } }
+    } } },
+  }
+  const read = path => readVideoReference(ctx, 's', path, signal)
+  for (const [reference, directory, executionHost, expected] of [
+    ['./dir/a b.webm', cwd, null, { path: '/local/workspace/dir/a b.webm' }],
+    ['dir/a b.webm', '/remote/workspace', { id: 'remote' }, { path: '/remote/workspace/dir/a b.webm', hostId: 'remote' }],
+    ['/absolute/a b.webm', undefined, { id: 'remote' }, { path: '/absolute/a b.webm', hostId: 'remote' }],
+    ['dir\\a b.webm', 'C:\\work\\', null, { path: 'C:\\work\\dir\\a b.webm' }],
+    ['\\\\server\\share\\a b.webm', undefined, null, { path: '\\\\server\\share\\a b.webm' }],
+  ]) {
+    host = executionHost
+    cwd = directory
+    const file = await read(reference)
+    assert.equal(file.name, 'a b.webm')
+    assert.deepEqual(locations.splice(0), [expected, expected])
+    assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], [0, 1])
+  }
+  cwd = undefined
+  await assert.rejects(read('relative.webm'), /unavailable/)
+  assert.deepEqual(locations, [])
+  denied = true
+  await assert.rejects(read('/absolute.webm'), /host-not-authorized/)
+  assert.deepEqual(locations.splice(0), [{ path: '/absolute.webm' }])
+  host = { id: 'remote' }
+  await assert.rejects(read('/absolute.webm'), /host-not-authorized/)
+  assert.deepEqual(locations.splice(0), [{ path: '/absolute.webm', hostId: 'remote' }],
+    'a rejected remote reference is never retried as local or with the legacy wire shape')
+  wire = 'unknown'
+  await assert.rejects(read('/absolute.webm'), /unavailable/)
+  assert.deepEqual(locations, [])
 })

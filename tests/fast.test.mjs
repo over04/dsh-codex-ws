@@ -39,7 +39,7 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
   process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-fast-'))
   const app = setup()
   const provider = 'openai'
-  assert.deepEqual((await app.request()).providers[0], { provider, enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false })
+  assert.deepEqual((await app.request()).providers[0], { provider, enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true })
   assert.equal(app.stream(), 'next', 'new providers are native by default')
   await app.request({ provider, fast: 'ultrafast' })
   await app.request({ provider, transport: 'sse' })
@@ -47,13 +47,14 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
   assert.equal(app.stream(), 'next', 'saving individual settings must not silently enable Codex')
   assert.equal((await app.request({ provider, enabled: true })).status, 200)
   const desired = [
-    { provider, enabled: true, transport: 'sse', fast: 'ultrafast', remoteCompact: true },
-    { provider: 'relay', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false },
+    { provider, enabled: true, transport: 'sse', fast: 'ultrafast', remoteCompact: true, responsesLite: true },
+    { provider: 'relay', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true },
   ]
   for (const body of [{}, null, [], { fast: true }, { transport: 'auto' }, { provider }, { provider, fast: true },
     { provider, fast: null }, { provider, fast: 'turbo', transport: 'auto' }, { provider, fast: 'fast', transport: 'bad' },
     { provider, enabled: 1 }, { provider, enabled: null }, { provider, enabled: 'false' },
     { provider, remoteCompact: 'true' }, { provider, remoteCompact: null },
+    { provider, responsesLite: 'true' }, { provider, responsesLite: null },
     { provider, model: 'one', fast: 'disabled' }, { provider: 5, fast: 'fast' }]) {
     assert.equal((await app.request(body)).status, 400)
   }
@@ -90,22 +91,24 @@ test('provider preferences survive restart, reject unscoped edits and ignore ina
   assert.deepEqual((await setup().request()).providers, desired)
   await app.request({ provider, fast: 'disabled' })
   assert.equal(typeof app.stream()[Symbol.asyncIterator], 'function', 'SSE handles remote compaction without fast mode')
-  await app.request({ provider, remoteCompact: false })
+  await app.request({ provider, remoteCompact: false, responsesLite: false })
   assert.equal(typeof app.stream()[Symbol.asyncIterator], 'function', 'enabled mode also handles plain SSE')
   assert.equal(app.stream('relay'), 'next', 'enabling one provider does not opt in another')
   assert.equal((await setup().request()).providers[0].fast, 'disabled')
+  assert.equal((await setup().request()).providers[0].remoteCompact, false, 'explicit remoteCompact opt-out persists')
+  assert.equal((await setup().request()).providers[0].responsesLite, false, 'explicit responsesLite opt-out persists')
 })
 
-test('existing per-provider transport survives the new remote opt-in', async () => {
+test('existing per-provider transport survives the Codex default remote compaction', async () => {
   process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-legacy-'))
   const dir = join(process.env.DSH_HOME, 'codex-ws')
   mkdirSync(dir)
   const row = { provider: 'relay', transport: 'websocket', fast: 'fast' }
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ providers: [row] }))
   const app = setup(['relay'])
-  assert.deepEqual((await app.request()).providers, [{ ...row, enabled: false, remoteCompact: false }])
+  assert.deepEqual((await app.request()).providers, [{ ...row, enabled: false, remoteCompact: true, responsesLite: true }])
   assert.equal(app.stream('relay'), 'next')
-  assert.deepEqual((await app.request({ provider: 'relay', enabled: true })).providers, [{ ...row, enabled: true, remoteCompact: false }])
+  assert.deepEqual((await app.request({ provider: 'relay', enabled: true })).providers, [{ ...row, enabled: true, remoteCompact: true, responsesLite: true }])
 })
 
 test('legacy global boolean is migrated once, never applied to a later provider', async () => {
@@ -113,10 +116,10 @@ test('legacy global boolean is migrated once, never applied to a later provider'
   const dir = join(process.env.DSH_HOME, 'codex-ws')
   mkdirSync(dir)
   writeFileSync(join(dir, 'state.json'), JSON.stringify({ transport: 'auto', fast: true }))
-  assert.deepEqual((await setup(['relay']).request()).providers, [{ provider: 'relay', enabled: false, transport: 'auto', fast: 'fast', remoteCompact: false }])
+  assert.deepEqual((await setup(['relay']).request()).providers, [{ provider: 'relay', enabled: false, transport: 'auto', fast: 'fast', remoteCompact: true, responsesLite: true }])
   assert.deepEqual((await setup().request()).providers, [
-    { provider: 'openai', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: false },
-    { provider: 'relay', enabled: false, transport: 'auto', fast: 'fast', remoteCompact: false },
+    { provider: 'openai', enabled: false, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true },
+    { provider: 'relay', enabled: false, transport: 'auto', fast: 'fast', remoteCompact: true, responsesLite: true },
   ])
 })
 
@@ -137,4 +140,28 @@ test('each speed has a distinct wire payload and continuation fingerprint on all
     assert.deepEqual(bodies.map(body => body.service_tier), [undefined, 'priority', 'ultrafast'])
     assert.equal(new Set(bodies.map(configFingerprint)).size, 3)
   }
+})
+
+test('Lite negotiation survives unrelated edits and resets only on a Lite toggle', async t => {
+  const home = process.env.DSH_HOME
+  process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'codex-lite-'))
+  t.after(() => { if (home === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = home })
+  const app = setup(), provider = 'openai', attempts = []
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const lite = !!init.headers['x-openai-internal-codex-responses-lite']
+    attempts.push(lite)
+    if (lite) return Response.json({ error: { message: 'Unknown parameter: reasoning.context' } }, { status: 400 })
+    return new Response('data: ' + JSON.stringify({ type: 'response.completed', response: { id: 'ok', output: [] } }) + '\n\n')
+  })
+  const verify = async (patch, expected) => {
+    assert.equal((await app.request({ provider, ...patch })).status, 200)
+    const chunks = await Array.fromAsync(app.stream(provider, 'a'))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    assert.deepEqual(attempts.splice(0), expected)
+  }
+  await verify({ enabled: true, transport: 'sse' }, [true, false])
+  await verify({ model: 'b', allowVideo: true }, [false])
+  await verify({ fast: 'fast' }, [false])
+  await verify({ responsesLite: false }, [false])
+  await verify({ responsesLite: true }, [true, false])
 })

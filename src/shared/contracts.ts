@@ -36,13 +36,19 @@ export interface Preferences {
   transport: Transport
   fast: FastMode
   remoteCompact: boolean
+  responsesLite: boolean
   asyncCompact?: boolean
+  asyncCompactPercent?: number
   steering?: boolean
-  postTurnCompactPercent?: 0 | 65 | 80
+  postTurnCompactPercent?: number
 }
 
-export function isPostTurnPercent(value: unknown): value is 0 | 65 | 80 {
-  return value === 0 || value === 65 || value === 80
+export function isPostTurnPercent(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 100
+}
+
+export function isAsyncCompactPercent(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100
 }
 
 export interface ProviderState extends Preferences {
@@ -100,6 +106,7 @@ export function isProviderState(value: unknown): value is ProviderState {
   return isRecord(value) && typeof value.provider === 'string' && value.provider.trim() !== '' &&
     typeof value.enabled === 'boolean' &&
     (value.asyncCompact === undefined || typeof value.asyncCompact === 'boolean') &&
+    (value.asyncCompactPercent === undefined || isAsyncCompactPercent(value.asyncCompactPercent)) &&
     (value.steering === undefined || typeof value.steering === 'boolean') &&
     (value.postTurnCompactPercent === undefined || isPostTurnPercent(value.postTurnCompactPercent)) &&
     (value.cacheTtl === undefined || isCacheTtl(value.cacheTtl)) &&
@@ -108,5 +115,6 @@ export function isProviderState(value: unknown): value is ProviderState {
     (value.videoModels === undefined || (isRecord(value.videoModels) &&
       Object.entries(value.videoModels).every(([key, flag]) => validId(key) && typeof flag === 'boolean'))) &&
     (value.persistentModels === undefined || (Array.isArray(value.persistentModels) && value.persistentModels.every(validId))) &&
-    isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean'
+    isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean' &&
+    typeof value.responsesLite === 'boolean'
 }
