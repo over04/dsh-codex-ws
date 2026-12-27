@@ -19,8 +19,7 @@ export function videoCheckbox(React: typeof import('react'), inputs: HTMLElement
 /** Decorate the option only; leave the trigger, existing badges and custom labels intact. */
 export function videoBadgeStyle(rows: ProviderState[]) {
   const selectors = rows.flatMap(row => {
-    const models = new Set(['gpt-6.3-astra', ...Object.keys(row.videoModels ?? {})])
-    return [...models].filter(model => allowsVideo(row, model)).map(model =>
+    return Object.keys(row.videoModels ?? {}).filter(model => allowsVideo(row, model)).map(model =>
       `[role="menuitemradio"] [data-provider-id="${CSS.escape(row.provider)}"][data-model-id="${CSS.escape(model)}"]::after`)
   })
   if (!selectors.length) return ''

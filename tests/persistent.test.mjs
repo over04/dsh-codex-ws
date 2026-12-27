@@ -13,7 +13,7 @@ import { interceptedStream } from '../src/features/stream.ts'
 import { createRuntime } from '../src/host/runtime.ts'
 
 const provider = 'custom', model = 'company/demo', sessionId = 'session'
-const route = { provider, model, baseURL: 'https://test.invalid/v1', source: 'dsh', persistent: true, verbosity: '' }
+const route = { provider, model, baseURL: 'https://test.invalid/v1', source: 'dsh', persistent: true, responsesLite: true, verbosity: '' }
 const profile = { models: [{ id: model, reasoningEfforts: { high: 'mapped' } }, { id: 'gpt-6.3-astra' }] }
 const scope = { provider, model, sessionId }
 const task = { role: 'user', content: [{ type: 'text', text: 'task' }] }
@@ -25,6 +25,7 @@ const reasoning = { type: 'reasoning', summary: [], encrypted_content: 'opaque' 
 const call = { type: 'function_call', call_id: 'c', name: 'add', arguments: '{}' }
 const result = { role: 'tool', toolCallId: 'c', content: [{ type: 'text', text: '3' }] }
 const completed = output => ({ type: 'response.completed', response: { id: 'response', output } })
+const doneEvents = output => output.map((item, output_index) => ({ type: 'response.output_item.done', output_index, item }))
 const create = (messages, persistent = true, overrides = {}, transport = 'websocket') => buildCreateBody(
   { ...route, persistent }, { ...scope, messages, reasoningEffort: 'high', tools: [{ name: 'add' }], ...overrides },
   { transport, profile }).body
@@ -149,8 +150,8 @@ function assemble(events) {
 
 test('clock events never invoke local tools and survive WS suffix validation, reconnect and SSE', () => {
   const output = [deadline, reminder, reasoning, ...clock, call]
-  const done = output.map((item, output_index) => ({ type: 'response.output_item.done', output_index, item }))
-  for (const events of [[completed(output)], [...done, completed(output)], [...done, completed([])]]) {
+  const done = doneEvents(output)
+  for (const events of [[...done, completed(output)], [...done, completed([])]]) {
     const assembler = assemble(events)
     assert.equal(assembler.finish.kind, 'tool-calls')
     assert.deepEqual(assembler.blocks().map(b => b.type), ['reasoning', 'tool-call'])
@@ -173,7 +174,7 @@ test('a checkpoint keeps the clock cutoff while disabled mode filters it out', a
   const original = globalThis.fetch
   t.after(() => { globalThis.fetch = original })
   const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
-  const input = assemble([completed([deadline, call])])
+  const input = assemble([...doneEvents([deadline, call]), completed([deadline, call])])
   const answer = input.message({ provider, model, replayState: input.replayState })
   globalThis.fetch = async (_, init) => {
     const request = JSON.parse(init.body)
@@ -218,7 +219,7 @@ test('clock HTTP rejection negotiates once per provider, model and endpoint, wit
     requests.push(payload)
     if (hasClock(payload)) return Response.json({ error: { message: 'Unsupported tool type: clock' } }, { status: 400 })
     const output = payload.input.at(-1).type === 'compaction_trigger' ? [checkpoint] : [call]
-    return new Response('data: ' + JSON.stringify(completed(output)) + '\n\n')
+    return new Response([...doneEvents(output), completed(output)].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''))
   }
   const first = await send([task])
   assert.equal(first.finish.kind, 'tool-calls')
@@ -276,13 +277,17 @@ test('unrelated, ambiguous and metered failures never negotiate a clock retry', 
   const original = globalThis.fetch
   t.after(() => { globalThis.fetch = original })
   const rejection = { error: { message: 'Unsupported tool type: clock' } }
-  const settings = { ...route, transport: 'sse', sseUrl: route.baseURL + '/responses', apiKey: 'test', streamIdleTimeoutMs: 3000 }
+  const settings = { ...route, transport: 'sse', sseUrl: route.baseURL + '/responses', apiKey: 'test', streamIdleTimeoutMs: 3000, streamMaxRetries: 1 }
   for (const [status, data] of [[400, { ...rejection, usage: { input_tokens: 1 } }], [403, rejection],
     [400, { error: { message: 'Unsupported tool type: video_read' } }], [400, { ...rejection, output: [call] }]]) {
     let calls = 0
-    globalThis.fetch = async () => { calls++; return Response.json(data, { status }) }
+    globalThis.fetch = async (_, init) => {
+      assert.ok(JSON.parse(init.body).input.some(item => item.tools?.some(tool => tool.type === 'clock')))
+      calls++
+      return Response.json(data, { status, headers: { 'retry-after': '0' } })
+    }
     const chunks = await Array.fromAsync(interceptedStream({ ...scope, messages: [task] }, async () => ({ settings, transport: 'sse' }), {}))
     assert.equal(chunks.at(-1).reason.kind, 'error')
-    assert.equal(calls, 1)
+    assert.equal(calls, status === 403 ? 2 : 1, 'unclassified 403 consumes a stream retry without changing tools')
   }
 })

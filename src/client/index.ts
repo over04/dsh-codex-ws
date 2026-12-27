@@ -1,7 +1,8 @@
 import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
 import { createPersistentControls, modelSeats, modeKey, persistentStyles, type ModelSeat } from './persistent.ts'
+import { createPresetControl, presetStyles } from './model-preset.ts'
 import { registerProgress } from './progress.ts'
-import { allowsPersistent, allowsVideo, CACHE_TTLS, FAST_MODES, TRANSPORTS, isVideoRead, record, validId,
+import { allowsPersistent, allowsVideo, CACHE_TTLS, FAST_MODES, TRANSPORTS, isVideoRead, modelPreset, record, validId,
   type ActiveTransport, type PreferencePatch, type VideoRead } from '../shared/contracts.ts'
 import { videoBadgeStyle, videoCheckbox } from './video-setting.ts'
 import { registerVideoSubmit } from './video-submit.ts'
@@ -120,6 +121,7 @@ window.__ModuleLoader__?.load({
     const useProviders = () => useSyncExternalStore(store.subscribe, store.getSnapshot)
     const chinese = () => document.documentElement.lang.toLowerCase().startsWith('zh')
     const controls = createPersistentControls(React, chinese, (node, target) => require('react-dom').createPortal(node, target))
+    const PresetControl = createPresetControl(React)
 
     // The provider-card seat is outside the form. Portal into this row's native
     // fold body, so DSH owns folding, keyboard handling and editor lifetime.
@@ -156,7 +158,7 @@ window.__ModuleLoader__?.load({
       }, [enabled])
       return h(React.Fragment, null, h('span', { ref: anchor, hidden: true }),
         target && require('react-dom').createPortal(children, target),
-        enabled && h('style', null, persistentStyles),
+        enabled && h('style', null, persistentStyles + presetStyles),
         renderModel && seats.map(seat => require('react-dom').createPortal(renderModel(seat), seat.target, seat.key)))
     }
 
@@ -222,6 +224,8 @@ window.__ModuleLoader__?.load({
         return h(React.Fragment, null,
           inputs && require('react-dom').createPortal(videoCheckbox(React, inputs, zh, video, pending || disabled,
             () => save({ model, allowVideo: !video })), inputs),
+          h(PresetControl, { zh, value: modelPreset(row, model), disabled: pending || disabled,
+            change: preset => save({ model, modelPreset: preset }) }),
           h(controls.ModelSwitch, { checked, disabled: pending || disabled,
             change: () => save({ model, allowPersistent: !checked }), error: errorModel === model ? error : undefined }))
       }
@@ -276,12 +280,12 @@ window.__ModuleLoader__?.load({
           ...(fieldError ? [h('div', { role: 'alert', className: 'invalid' }, fieldError)] : []))
       }
       const name = zh ? 'Codex 模式' : 'Codex mode'
-      const allDefault = !hasDraft &&
-        row.transport === 'auto' && !row.steering && row.fast === 'disabled' &&
-        row.responsesLite && row.remoteCompact && (!row.cacheTtl || row.cacheTtl === 'default') &&
+      const allDefault = !hasDraft && !row.modelPresets &&
+        row.transport === 'sse' && !row.steering && row.fast === 'disabled' &&
+        row.responsesLite === 'auto' && !row.remoteCompact && (!row.cacheTtl || row.cacheTtl === 'default') &&
         !row.postTurnCompactPercent && !row.asyncCompact && (!row.asyncCompactPercent || row.asyncCompactPercent === defaultPercent)
       const resetAll = () => save({
-        transport: 'auto', steering: false, fast: 'disabled', responsesLite: true, remoteCompact: true,
+        transport: 'sse', steering: false, fast: 'disabled', responsesLite: 'auto', remoteCompact: false, resetModelPresets: true,
         cacheTtl: 'default', postTurnCompactPercent: 0, asyncCompact: false, asyncCompactPercent: defaultPercent,
       })
       return h(AdvancedMount, { renderModel: row.enabled ? renderModel : undefined, onClose: clearLocal }, h('div', { className: 'dsh-codex-ws', 'aria-busy': pending },
@@ -306,9 +310,10 @@ window.__ModuleLoader__?.load({
           group(zh ? '加速模式' : 'Speed', FAST_MODES, {
             disabled: zh ? '禁用' : 'Off', fast: 'Fast', ultrafast: 'Ultrafast',
           }, row.fast, fast => save({ fast })),
-          group('Responses Lite', ['on', 'off'] as const, {
-            on: zh ? '启用' : 'On', off: zh ? '禁用' : 'Off',
-          }, row.responsesLite ? 'on' : 'off', value => save({ responsesLite: value === 'on' })),
+          group('Responses Lite', ['auto', 'on', 'off'] as const, {
+            auto: zh ? '跟随预设' : 'Follow preset', on: zh ? '启用' : 'On', off: zh ? '禁用' : 'Off',
+          }, row.responsesLite === 'auto' ? 'auto' : row.responsesLite ? 'on' : 'off',
+          value => save({ responsesLite: value === 'auto' ? 'auto' : value === 'on' })),
           group(zh ? '远程压缩' : 'Remote compaction', ['on', 'off'] as const, {
             on: zh ? '启用' : 'On', off: zh ? '禁用' : 'Off',
           }, row.remoteCompact ? 'on' : 'off', value => save({ remoteCompact: value === 'on' })),
@@ -334,13 +339,44 @@ window.__ModuleLoader__?.load({
         error && !errorModel && h('div', { role: 'alert' }, error)))
     }
 
+    function speedLabel(data: unknown) {
+      const { firstMs, outputTokens, elapsedMs, generationMs } = record(data)
+      const zh = chinese()
+      const format = (ms: number) => (ms / 1000).toFixed(2) + (zh ? ' 秒' : ' s')
+      const parts = []
+      if (typeof firstMs === 'number') parts.push((zh ? '首个输出 ' : 'First output ') + format(firstMs))
+      if (typeof outputTokens === 'number' && outputTokens > 0) {
+        const rate = (ms: number) => (outputTokens * 1000 / ms).toFixed(1) + ' tok/s'
+        if (typeof elapsedMs === 'number' && elapsedMs > 0) parts.push((zh ? '全程平均 ' : 'End to end ') + rate(elapsedMs))
+        if (typeof generationMs === 'number' && generationMs > 0) parts.push((zh ? '引擎生成 ' : 'Engine ') + rate(generationMs))
+      }
+      return parts.join(' · ')
+    }
+
     function LiveStatus({ query, fixed, modes, video }: { query: string; fixed?: ActiveTransport; modes: boolean; video: boolean }) {
       const [active, setActive] = useState<ActiveTransport>(fixed ?? 'websocket')
       const [read, setRead] = useState<VideoRead | null>(null)
+      const [notice, setNotice] = useState('')
+      const [timing, setTiming] = useState('')
       const persistent = controls.useMode(query)
       useEffect(() => {
-        const stream = new EventSource(STATE_ROUTE + '?' + query + (modes ? '&persistent=1' : '') + (video ? '&video=1' : ''))
-        setRead(null)
+        const stream = new EventSource(STATE_ROUTE + '?' + query + '&recovery=1' + (modes ? '&persistent=1' : '') + (video ? '&video=1' : ''))
+        setRead(null); setNotice(''); setTiming('')
+        stream.addEventListener('recovery', event => {
+          try {
+            const info = record(JSON.parse(event.data))
+            const zh = chinese()
+            if (info.kind === 'buffering') setNotice(zh ? '服务端正在缓冲' : 'Server buffering')
+            else if (info.kind === 'network') setNotice(zh ? '等待网络恢复' : 'Waiting for network')
+            else if (info.kind === 'fallback') setNotice(zh ? '正在切换到 SSE' : 'Switching to SSE')
+            else if (info.kind === 'retry' && Number.isInteger(info.attempt) && Number.isInteger(info.limit)) {
+              setNotice((zh ? '正在重连 ' : 'Reconnecting ') + info.attempt + '/' + info.limit)
+            } else setNotice('')
+          } catch { setNotice('') }
+        })
+        stream.addEventListener('timing', event => {
+          try { setTiming(speedLabel(JSON.parse(event.data))) } catch { setTiming('') }
+        })
         stream.addEventListener('video', event => {
           try {
             const value: unknown = JSON.parse(event.data)
@@ -352,12 +388,13 @@ window.__ModuleLoader__?.load({
           if (data === 'websocket' || data === 'sse') setActive(data)
         }
         stream.onerror = () => {
-          setRead(null)
+          setRead(null); setNotice(''); setTiming('')
           if (stream.readyState === EventSource.CLOSED) void store.refresh()
         }
         return () => { stream.close(); controls.update(query) }
       }, [query, modes, video, fixed])
-      return h(React.Fragment, null, h(Badge, { active: fixed ?? active, auto: !fixed, persistent }),
+      return h(React.Fragment, null, h(Badge, { active: fixed ?? active, auto: !fixed, persistent, timing }),
+        notice && h('span', { role: 'status', className: 'cw-video-reads' }, notice),
         read && h('span', { role: 'status', className: 'cw-video-reads', title: read.name },
           (chinese() ? '正在查看视频 ' : 'Reading video ') + timeLabel(read.start) + ' – ' + timeLabel(read.end)),
         persistent && h('style', null, `
@@ -365,10 +402,10 @@ window.__ModuleLoader__?.load({
         `))
     }
 
-    function Badge({ active, auto, persistent }: { active: ActiveTransport; auto?: boolean; persistent?: boolean }) {
+    function Badge({ active, auto, persistent, timing }: { active: ActiveTransport; auto?: boolean; persistent?: boolean; timing?: string }) {
       const label = active === 'sse' ? 'SSE' : 'WS'
       const title = (active === 'sse' ? 'SSE' : 'WebSocket') +
-        (auto ? (chinese() ? ' · WS 优先' : ' · WS first') : '')
+        (auto ? (chinese() ? ' · WS 优先' : ' · WS first') : '') + (timing ? '\n' + timing : '')
       return h('span', {
         className: 'dsh-codex-ws-status', role: 'status', title,
         style: {
@@ -398,8 +435,7 @@ window.__ModuleLoader__?.load({
       const video = allowsVideo(row, choice.model)
       const query = modeKey(choice)
       return h(React.Fragment, null,
-        fixed && !allowPersistent && !video ? h(Badge, { active: fixed })
-          : h(LiveStatus, { key: query, query, modes: allowPersistent, video, fixed }),
+        h(LiveStatus, { key: query, query, modes: allowPersistent, video, fixed }),
         h('style', null, videoBadgeStyle([row])),
         h(controls.ThemeBridge, { key: 'panel:' + query, choice, snapshot, allowPersistent, selectEffort: props.selectEffort, locked: false }))
     }

@@ -37,7 +37,7 @@ const options = {
   ],
   tools: [{ name: 'run', parameters: {}, deferLoading: true }],
 }
-const toBody = async (opts, svc = services) => buildCreateBody({ verbosity: '' }, await projectOptions(opts, svc), { transport: 'websocket' }).body
+const toBody = async (opts, svc = services) => buildCreateBody({ verbosity: '', responsesLite: true }, await projectOptions(opts, svc), { transport: 'websocket' }).body
 const body = await toBody(options)
 assert.deepEqual(reads, [png, jpeg])
 assert.equal(lookups, 1)

@@ -13,6 +13,7 @@ import { nonempty } from './wire.ts'
 import { replayCheckpoint } from './checkpoint.ts'
 import { fingerprint } from './continuation.ts'
 import { additionalToolsItem, idByContent, usesResponsesLite } from './lite.ts'
+import { modelInfo } from './model-info.ts'
 import { clockMessage, codexClockBody, readClock, type TurnClock } from './persistent.ts'
 
 export { ResponseStreamMapper } from './mapper.ts'
@@ -50,6 +51,7 @@ export { promptCacheKey } from './routing.ts'
 export function wireEffort(effort: unknown, mapping?: unknown) {
   if (mapping === false || effort === undefined || effort === null || effort === '') return
   const mapped = typeof effort === 'string' ? record(mapping)[effort] : undefined
+  if (mapped === null) return
   if (typeof mapped === 'string' && mapped) return mapped
   if (effort === 'off') return
   if (typeof effort === 'string' && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) return effort
@@ -85,7 +87,7 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
  * Keeping this full body available permits safe reconstruction after connection loss.
  */
 export function buildCreateBody(
-  settings: Pick<Settings, 'verbosity' | 'fast' | 'persistent' | 'localClock' | 'cacheTtl' | 'responsesLite' | 'standardResponses'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
+  settings: Pick<Settings, 'modelPreset' | 'verbosity' | 'fast' | 'persistent' | 'localClock' | 'cacheTtl' | 'responsesLite' | 'standardResponses'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
   options: ProjectedOptions,
   { transport, profile = {}, userItems }: { transport: Transport; profile?: Fields; userItems?: Fields[] },
 ) {
@@ -96,7 +98,10 @@ export function buildCreateBody(
   const persistent = settings.persistent === true && !options.purpose
   const local = persistent && settings.localClock
   const thread = promptCacheKey(options.sessionId, options.purpose, options.provider)
-  const lite = usesResponsesLite(settings)
+  const capability = modelInfo(options.model, profile, settings.modelPreset)
+  const { compat, effortMapping } = capability
+  const developerRole = compat.supportsDeveloperRole === false ? 'system' : 'developer'
+  const lite = usesResponsesLite(settings, capability.lite)
   let previousClock: TurnClock | undefined
   const instructions = []
   let index = 0
@@ -170,7 +175,7 @@ export function buildCreateBody(
         const toolsItem = added && additionalToolsItem(thread, added)
         if (toolsItem) items.push(toolsItem)
         const text = joinText(message.content)
-        if (text.length > 0) items.push(messageItem('developer', text))
+        if (text.length > 0) items.push(messageItem(developerRole, text))
         break
       }
       case 'user': {
@@ -269,16 +274,20 @@ export function buildCreateBody(
         break
     }
   }
-  const declared = Array.isArray(profile.models) ? profile.models.find(model => record(model).id === options.model) : undefined
-  const modelProfile = declared ?? record(profile.modelOverrides)[options.model]
-  // The public Responses API takes a deadline instead of a fixed effort. Never
-  // override the user's mapping or mutate the model's ordinary tool definitions.
-  const effortMapping = record(modelProfile).reasoningEfforts
-  const effort = persistent ? undefined : wireEffort(options.reasoningEffort ?? profile.reasoning, effortMapping)
+  const requested = options.reasoningEffort ?? profile.reasoning ?? capability.effort
+  const effort = persistent ? undefined : wireEffort(requested, effortMapping)
+  const disabled = effortMapping === false || (!effort && requested != null)
+  const summary = disabled || persistent || effort === 'none' ? undefined : capability.summary
   const reasoning = persistent ? { experimental: { persistent: { deadline: '24h' } } }
-    : effort === undefined ? (lite && effortMapping !== false ? { context: 'all_turns' } : undefined)
-      : effort === 'none' ? { effort, ...(lite ? { context: 'all_turns' } : {}) }
-        : { effort, summary: 'auto', ...(lite ? { context: 'all_turns' } : {}) }
+    : disabled ? undefined : { ...(effort ? { effort } : {}), ...(summary ? { summary } : {}),
+      ...(lite ? { context: 'all_turns' } : {}) }
+  const openAI = /^https:\/\/api\.openai\.com(?:\/|$)/i.test(settings.baseURL ?? '')
+  const cutoff = summary && openAI && compat.concurrentReasoningSummaries !== false
+  const verbosity = compat.supportsVerbosity === false ? undefined : settings.verbosity || capability.verbosity
+  const tier = settings.fast === 'fast' ? 'priority' : settings.fast === 'ultrafast' ? 'ultrafast' : undefined
+  // A relay may explicitly offer additional tiers for its own model aliases.
+  const allowTier = Array.isArray(compat.serviceTiers) ? compat.serviceTiers.includes(tier)
+    : capability.effort ? capability.priority && tier === 'priority' : !openAI
   const hostedTools: Fields[] = persistent && !local ? [{ type: 'clock' }] : []
   if (items.some(item => item.role === 'user' && Array.isArray(item.content) &&
     item.content.some(part => record(part).type === 'input_video_reference'))) {
@@ -289,48 +298,50 @@ export function buildCreateBody(
   if (lite) {
     const initialTools = additionalToolsItem(thread, [...tools.filter(tool => !deferredNames.has(tool.name)), ...hostedTools])
     if (initialTools) prefix.push(initialTools)
-    // Top-level instructions bypass prompt caching on GPT-6.2+ and aren't carried by previous_response_id.
+    // Top-level instructions can bypass prompt caching on Lite routes and aren't carried by previous_response_id.
     if (instructions.length > 0) {
       const text = instructions.join('\n\n')
       prefix.push({
         type: 'message',
         ...(thread ? { id: idByContent(thread, 'msg', text) } : {}),
-        role: 'developer',
+        role: developerRole,
         content: [{ type: 'input_text', text }],
       })
     }
   } else if (instructions.length > 0) {
-    prefix.push(messageItem('developer', instructions.join('\n\n')))
+    prefix.push(messageItem(developerRole, instructions.join('\n\n')))
   }
   if (prefix.length > 0) items.unshift(...prefix)
   if (items.length === 0) items.push(messageItem('user', '(empty request)'))
 
-  const cacheMode = record(record(modelProfile).compat).promptCacheKeyMode ?? record(profile.compat).promptCacheKeyMode
+  const cacheMode = compat.promptCacheKeyMode
   const body: CreateBody = {
     model: options.model,
-    ...(settings.fast === 'fast' ? { service_tier: 'priority' } : {}),
-    ...(settings.fast === 'ultrafast' ? { service_tier: 'ultrafast' } : {}),
+    ...(tier && allowTier ? { service_tier: tier } : {}),
     store: false,
     input: items,
     tools: !lite && declarations.length > 0 ? declarations : undefined,
-    tool_choice: declarations.length > 0 ? 'auto' : undefined,
-    parallel_tool_calls: !lite,
+    tool_choice: 'auto',
+    parallel_tool_calls: !lite && compat.supportsParallelToolCalls !== false,
+    ...(cutoff ? { stream_options: { reasoning_summary_delivery: 'sequential_cutoff' } } : {}),
     include: ['reasoning.encrypted_content'],
     ...(thread && profile.cacheRetention !== 'none' && cacheMode !== 'disabled' ? {
       prompt_cache_key: thread,
       ...(settings.cacheTtl && settings.cacheTtl !== 'default' && !options.purpose
         ? { prompt_cache_options: { ttl: settings.cacheTtl } } : {}),
     } : {}),
-    ...(options.maxTokens !== undefined ? { max_output_tokens: Math.max(16, Math.floor(options.maxTokens)) } : {}),
-    ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
-    ...(settings.verbosity.length > 0 ? { text: { verbosity: settings.verbosity } } : {}),
-    ...(reasoning ? { reasoning } : {}),
+    // Output controls are DSH extensions, not implicit Codex model defaults.
+    ...(compat.supportsMaxOutputTokens === true && options.maxTokens !== undefined
+      ? { max_output_tokens: Math.max(16, Math.floor(options.maxTokens)) } : {}),
+    ...(compat.supportsTemperature === true && options.temperature !== undefined ? { temperature: options.temperature } : {}),
+    ...(verbosity ? { text: { verbosity } } : {}),
+    ...(reasoning && Object.keys(reasoning).length ? { reasoning } : {}),
   }
   if (transport === 'sse') body.stream = true
   return { body: local ? codexClockBody(body) : body, requestId: thread ?? randomUUID(), window: windowNumber, precedingResponseId, previousClock, responsesLite: lite }
 }
 
-function messageItem(role: 'developer' | 'user', text: string) {
+function messageItem(role: 'system' | 'developer' | 'user', text: string) {
   return { type: 'message', role, content: [{ type: 'input_text', text }] }
 }
 

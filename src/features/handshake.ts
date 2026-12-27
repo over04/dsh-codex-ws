@@ -6,7 +6,7 @@ const received = channel('undici:request:headers')
 const failed = channel('undici:request:error')
 const opened = channel('undici:websocket:open')
 const sizeHeader = 'x-codex-websocket-max-message-bytes'
-const allowed = new Set(['retry-after', 'retry-after-ms', 'x-request-id', 'request-id'])
+const allowed = new Set(['retry-after', 'x-error-json', 'x-request-id', 'request-id'])
 
 // WebSocket ErrorEvent.message is often empty. Only follow the exact Undici request
 // synchronously created by this constructor, never other traffic in the shared host.

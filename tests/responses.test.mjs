@@ -5,6 +5,8 @@ import { buildCreateBody, promptCacheKey, ResponseStreamMapper } from '../src/fe
 import { checkpointBlock } from '../src/features/checkpoint.ts'
 import { commitContinuation, continuationBody } from '../src/features/continuation.ts'
 import { usageOf } from '../src/features/failure.ts'
+import { shouldFollowUp } from '../src/features/mapper.ts'
+import { followUpBoundary, steeringExchange } from '../src/features/steer.ts'
 
 const route = { provider: 'demo', model: 'test', baseURL: 'https://demo.invalid/v1', source: 'dsh' }
 const added = (output_index, item) => ({ type: 'response.output_item.added', output_index, item })
@@ -18,10 +20,13 @@ const user = (value) => ({ role: 'user', content: [{ type: 'text', text: value }
 const request = (messages, overrides = {}) => buildCreateBody({ verbosity: '', ...route, ...overrides },
   { ...route, sessionId: 's', messages, ...overrides }, { transport: 'websocket' }).body
 function assemble(...events) {
-  const mapper = new ResponseStreamMapper(route, 'test-key')
+  return assembleWith(new ResponseStreamMapper(route, 'test-key'), events)
+}
+function assembleWith(mapper, events) {
   const assembler = new BlockAssembler()
   const accumulator = new AssistantStreamAccumulator()
-  const chunks = events.flatMap(event => mapper.handleEvent(event))
+  const batches = events.map(event => mapper.handleEvent(event))
+  const chunks = batches.flat()
   assert.equal(mapper.completed, true)
   assert.deepEqual(mapper.handleEvent(end([message('late', text('late'))])), [])
   assert.deepEqual(mapper.handleEvent({ type: 'response.output_text.delta', delta: 'late' }), [])
@@ -29,7 +34,7 @@ function assemble(...events) {
   assert.equal(chunks.at(-1).type, 'finish')
   for (const [time, chunk] of chunks.entries()) assembler.push(accumulator.push({ time, chunk }).chunk)
   const { finish, replayState, usage } = assembler
-  return { chunks, blocks: assembler.blocks(), finish, replayState, usage, assembler }
+  return { batches, chunks, blocks: assembler.blocks(), finish, replayState, usage, assembler }
 }
 
 test('remote checkpoints show only retained user text and replay even without text', () => {
@@ -62,6 +67,107 @@ test('refusal, partial and terminal-only content assemble identically without du
   assert.deepEqual(assemble({ type: 'response.done', response: { status: 'completed', output: [m] } }).blocks, result.blocks)
 })
 
+test('unnumbered deltas stream immediately on the active item and never reopen completed items', () => {
+  for (const ids of [['a', 'b'], [undefined, undefined]]) {
+    const [a, b] = ids
+    const first = message(a, text('one')), second = message(b, text('two'))
+    const delta = value => ({ type: 'response.output_text.delta', delta: value })
+    const { batches, blocks, finish } = assemble(
+      added(undefined, message(a)), delta('o'), delta('ne'), done(undefined, first), delta('late'),
+      added(undefined, message(b)), delta('t'), delta('wo'), done(undefined, second), end([first, second]))
+    assert.equal(finish.kind, 'stop')
+    assert.deepEqual(batches.map(batch => batch.filter(c => c.type === 'text-delta').map(c => [c.index, c.text])),
+      [[], [[0, 'o']], [[0, 'ne']], [], [], [], [[1, 't']], [[1, 'wo']], [], []])
+    assert.deepEqual(blocks.map(block => block.text), ['one', 'two'])
+  }
+  const events = [added(0, message('a')), added(1, message('b')),
+    { type: 'response.output_text.delta', delta: 'b' },
+    { type: 'response.output_text.delta', item_id: 'a', delta: 'a' },
+    done(1, message('b', text('b'))), done(0, message('a', text('a'))), end()]
+  const interleaved = assemble(...events)
+  assert.equal(interleaved.finish.kind, 'stop')
+  assert.deepEqual(interleaved.blocks.map(b => b.text), ['b', 'a'])
+})
+
+test('summary and raw reasoning deltas remain independent and replay one encrypted item', () => {
+  const summary = ['one', 'two'].map(text => ({ type: 'summary_text', text }))
+  const step = { id: 'r', type: 'reasoning', summary, encrypted_content: 'opaque' }
+  const result = assemble(added(undefined, { id: 'r', type: 'reasoning' }),
+    { type: 'response.reasoning_summary_text.delta', summary_index: 0, delta: 'one' },
+    { type: 'response.reasoning_text.delta', content_index: 0, delta: 'raw' },
+    { type: 'response.reasoning_summary_text.done', item_id: 'r', summary_index: 0, text: 'one extra' },
+    { type: 'response.reasoning_summary_part.added', summary_index: 1 },
+    { type: 'response.reasoning_summary_text.delta', summary_index: 1, delta: 'two' },
+    { type: 'response.reasoning_text.delta', content_index: 0, delta: ' text' },
+    { type: 'response.reasoning_summary_part.done', summary_index: 1, part: { type: 'summary_text', text: 'ignored' } },
+    done(undefined, step), end([step]))
+  assert.equal(result.finish.kind, 'stop')
+  assert.deepEqual(result.batches[3], [])
+  assert.deepEqual(result.batches[7], [])
+  assert.deepEqual(result.chunks.filter(c => c.type === 'reasoning-delta').map(c => [c.index, c.text]),
+    [[0, 'one'], [1, 'raw'], [0, '\n\n'], [0, 'two'], [1, ' text']])
+  assert.deepEqual(result.blocks, [{ type: 'reasoning', text: 'one\n\ntwo' }, { type: 'reasoning', text: 'raw text' }])
+  assert.equal(result.replayState.blocks.filter(b => b.thinkingSignature).length, 1)
+  const assistant = result.assembler.message({ provider: route.provider, model: route.model, replayState: result.replayState })
+  assert.deepEqual(request([assistant]).input, [{ type: 'reasoning', summary, encrypted_content: 'opaque' }])
+  assert.deepEqual(assemble(end([step])).blocks, [result.blocks[0]])
+})
+
+test('sequential_cutoff delivers each matching summary.done once and still streams raw reasoning', () => {
+  const summary = (item_id, summary_index, text) => ({ type: 'response.reasoning_summary_text.done', item_id, summary_index, text })
+  const item = { id: 'r', type: 'reasoning' }
+  const result = assembleWith(new ResponseStreamMapper(route, undefined, true), [
+    summary('r', 0, 'before'), added(0, item), summary('other', 0, 'foreign'), summary(undefined, 0, 'missing'),
+    { type: 'response.reasoning_summary_text.delta', item_id: 'r', summary_index: 0, delta: 'early' },
+    summary('r', 0, 'one'), summary('r', 0, 'duplicate'),
+    { type: 'response.reasoning_text.delta', content_index: 0, delta: 'raw' },
+    { type: 'response.reasoning_summary_part.added', summary_index: 1 }, summary('r', 1, 'two'),
+    done(0, item), summary('r', 2, 'late'), end([item]),
+  ])
+  assert.equal(result.finish.kind, 'stop')
+  assert.deepEqual(result.batches.map(batch => batch.filter(c => c.type === 'reasoning-delta').map(c => c.text).join('')),
+    ['', '', '', '', '', 'one', '', 'raw', '', '\n\ntwo', '', '', ''])
+  assert.deepEqual(result.blocks.map(block => block.text), ['one\n\ntwo', 'raw'])
+})
+
+test('follow-up requires a valid terminal without a completed tool or a steering handoff', () => {
+  const more = end([], { end_turn: false })
+  const interrupted = { type: 'response.incomplete', response: { id: 'r', status: 'incomplete', incomplete_details: { reason: 'interrupted' } } }
+  assert.equal(shouldFollowUp(more), true)
+  assert.equal(shouldFollowUp(interrupted), true)
+  for (const event of [end(), end([], { end_turn: true }), end([], { end_turn: 0 }), end([], { id: '', end_turn: false }),
+    end({}, { end_turn: false }), end([null], { end_turn: false }), end([call(1)], { end_turn: false }),
+    end([], { error: {}, end_turn: false }), end([], { status: 'cancelled', end_turn: false }),
+    { ...interrupted, error: {} }, { ...interrupted, response: { ...interrupted.response, status: 'failed' } },
+    { type: 'response.incomplete', response: { id: 'r', incomplete_details: { reason: 'steered' } } },
+    followUpBoundary(more)]) assert.equal(shouldFollowUp(event), false)
+  const exchange = steeringExchange({ listen(offer) { offer({ id: 'm', text: 'change', commit() {} }); return () => {} } }, () => true)
+  exchange.handle({ type: 'response.created', response: { id: 'resp_a' } })
+  exchange.handle({ type: 'response.steer.accepted', steer: { previous_response_id: 'resp_a', id: 's' } })
+  assert.deepEqual(exchange.handle(more), [])
+  assert.equal(shouldFollowUp(exchange.queuedFallback()), false)
+  for (const event of [end([], { end_turn: false }), interrupted]) {
+    const mapper = new ResponseStreamMapper(route)
+    mapper.handleEvent(done(0, call(1)))
+    assert.equal(mapper.shouldFollowUp(event), false)
+    const result = assembleWith(mapper, [event])
+    assert.equal(result.finish.kind, 'tool-calls')
+    assert.deepEqual(result.blocks.map(block => block.id), ['c1'])
+  }
+  const mapper = new ResponseStreamMapper(route)
+  mapper.handleEvent(added(0, call(1, '{')))
+  assert.equal(mapper.hasPendingTool, true)
+  assert.equal(mapper.shouldFollowUp(interrupted), true)
+  assert.equal(mapper.shouldFollowUp(end([], { end_turn: false })), false)
+  const partial = { ...interrupted, response: { ...interrupted.response, output: [{ ...call(1, '{'), status: 'incomplete' }] } }
+  assert.equal(mapper.shouldFollowUp(partial), true)
+  assert.deepEqual(mapper.handleEvent(followUpBoundary(partial)), [])
+  assert.equal(mapper.hasPendingTool, false)
+  const result = assembleWith(mapper, [done(0, message('new', text('ok'))), end()])
+  assert.deepEqual(result.blocks, [{ type: 'text', text: 'ok' }])
+  assert.equal(result.finish.kind, 'stop')
+})
+
 test('empty and reasoning-only completions stop normally and preserve usage and replay state', () => {
   assert.deepEqual(assemble(end()).finish, { kind: 'stop' })
   const usage = { input_tokens: 21, output_tokens: 3 }
@@ -85,11 +191,12 @@ test('parallel functions retain independent indices, raw arguments and a single 
     { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"n":' },
     { type: 'response.function_call_arguments.delta', item_id: 'fc_1', delta: '{"n":1}' },
     { type: 'response.function_call_arguments.done', item_id: 'fc_2', arguments: '{"n": 2}' },
-    done(1, b), done(0, call(1)), end([call(1), call(2, '{"n": 2}')]))
+    done(1, call(2, '{"n": 2}')), done(0, call(1)), end([call(1), call(2, '{"n": 2}')]))
   assert.equal(result.finish.kind, 'tool-calls')
   assert.deepEqual(result.blocks.map(({ id, arguments: args }) => [id, args]), [['c1', '{"n":1}'], ['c2', '{"n": 2}']])
   assert.equal(result.chunks.filter(c => c.type === 'block-end').length, 2)
-  assert.deepEqual(assemble(end([call(1)])).blocks, result.blocks.slice(0, 1))
+  assert.ok(!result.chunks.some(c => c.type === 'tool-call-delta'))
+  assert.deepEqual(assemble(done(0, call(1)), done(0, call(1)), end()).blocks, result.blocks.slice(0, 1))
 })
 
 test('partial, invalid and failed tool streams never finish as actionable tool calls', () => {
@@ -108,6 +215,10 @@ test('partial, invalid and failed tool streams never finish as actionable tool c
     [end([call(1, '{"incomplete"')])], [end([{ ...call(1), call_id: '' }])],
     [end([call(1), { ...call(2), call_id: 'c1' }])], [end([{ ...call(1), status: 'incomplete' }])],
     [added(0, call(1)), done(0, call(2)), end()], [done(0, call(1)), end([call(1, '{}')])],
+    [done(0, call(1)), done(1, { ...call(2), call_id: 'c1' }), end()],
+    [done(0, { ...call(1), status: 'incomplete' }), end()], [done(0, call(1, '[]')), end()],
+    [added(0, call(1)), done(0, { ...call(1), name: '' }), end()],
+    [added(0, call(1)), done(0, { ...call(1), call_id: '' }), end()],
     [done(0, call(1)), { type: 'error', message: 'failed' }],
   ]) {
     const { finish, chunks, replayState } = assemble(...events)
@@ -125,7 +236,7 @@ test('reasoning summaries and phase survive a stateless full replay on the origi
     { type: 'response.reasoning_summary_text.delta', item_id: 'rs_1', summary_index: 0, delta: 'one' },
     { type: 'response.reasoning_summary_text.done', item_id: 'rs_1', summary_index: 0, text: 'one' },
     { type: 'response.reasoning_summary_part.done', item_id: 'rs_1', summary_index: 1, part: step.summary[1] },
-    done(0, step), end(outputs))
+    done(0, step), done(1, outputs[1]), done(2, outputs[2]), done(3, outputs[3]), end(outputs))
   assert.equal(result.blocks[0].text, 'one\n\ntwo')
   assert.equal(result.chunks.filter(c => c.type === 'reasoning-delta').map(c => c.text).join(''), 'one\n\ntwo')
   assert.equal(result.replayState.blocks.length, result.blocks.length)
@@ -172,8 +283,11 @@ test('usage is disjoint and malformed counters cannot corrupt DSH accounting', (
 
 test('Codex wrapped errors preserve DSH request id, retry hints and provider codes without echoing the key', () => {
   const failure = assemble({ type: 'error', status: 429, headers: { 'X-Request-ID': 'req_a' },
-    error: { headers: { 'Retry-After': '1.5' }, message: 'limit for test-key' } }).finish.failure
-  assert.deepEqual(failure, { code: 'RATE_LIMIT', message: 'limit for [redacted]', status: 429, requestId: 'req_a', providerRetryAfterMs: 1500 })
+    error: { headers: { 'Retry-After': '2' }, message: 'limit for test-key' } }).finish.failure
+  assert.deepEqual(failure, { code: 'RATE_LIMIT', message: 'limit for [redacted]', status: 429, requestId: 'req_a', providerRetryAfterMs: 2000 })
+  for (const headers of [{ 'retry-after-ms': '1500' }, { 'Retry-After': '1.5' }]) {
+    assert.equal(assemble({ type: 'error', status: 429, headers }).finish.failure.providerRetryAfterMs, undefined)
+  }
   for (const [code, expected] of [['context_length_exceeded', 'CONTEXT_WINDOW_EXCEEDED'], ['insufficient_quota', 'QUOTA'],
     ['invalid_api_key', 'AUTH'], ['server_error', 'SERVER']]) {
     assert.equal(assemble({ type: 'response.failed', response: { error: { code } } }).finish.failure.code, expected)
@@ -184,30 +298,37 @@ test('provider honors exact model reasoning labels and cache policy', () => {
   const body = (profile, reasoningEffort) => buildCreateBody({ verbosity: '' }, { ...route, sessionId: 's', messages: [user('test')], reasoningEffort },
     { transport: 'websocket', profile }).body
   assert.deepEqual(body({ models: [{ id: 'test', reasoningEfforts: { high: 'custom-high' } }] }, 'high').reasoning,
-    { effort: 'custom-high', summary: 'auto', context: 'all_turns' })
-  assert.deepEqual(body({ modelOverrides: { test: { reasoningEfforts: { off: 'none' } } } }, 'off').reasoning, { effort: 'none', context: 'all_turns' })
+    { effort: 'custom-high', summary: 'auto' })
+  assert.deepEqual(body({ modelOverrides: { test: { reasoningEfforts: { off: 'none' } } } }, 'off').reasoning, { effort: 'none' })
   assert.equal(body({ cacheRetention: 'none' }).prompt_cache_key, undefined)
   assert.equal(body({ models: [{ id: 'test', reasoningEfforts: false }] }, 'high').reasoning, undefined)
-  assert.deepEqual(body({}, undefined).reasoning, { context: 'all_turns' })
+  assert.deepEqual(body({}, undefined).reasoning, { summary: 'auto' })
   assert.equal(body({}, 'minimal').reasoning.effort, 'minimal')
   assert.throws(() => body({}, 'unrecognized'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
 })
 
-test('arguments.done plus completed confirms a call, a delta alone or a malformed terminal never does', () => {
+test('only output_item.done can authorize a function, not arguments.done or a terminal snapshot', () => {
   const addedCall = added(0, call(1, ''))
   const args = { type: 'response.function_call_arguments.done', output_index: 0, arguments: '{}' }
-  assert.equal(assemble(addedCall, args, end()).finish.kind, 'tool-calls')
   const delta = { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{}' }
-  assert.equal(assemble(addedCall, delta, end()).finish.kind, 'error')
-  assert.equal(assemble(addedCall, args, { type: 'response.completed' }).finish.kind, 'error')
+  for (const events of [[addedCall, args, end()], [addedCall, delta, end()], [addedCall, args, end([call(1)])],
+    [end([call(1)])], [addedCall, args, done(0, call(1, '')), end()], [addedCall, args, { type: 'response.completed' }]]) {
+    const result = assemble(...events)
+    assert.equal(result.finish.kind, 'error')
+    assert.deepEqual(result.blocks, [])
+  }
+  const verified = assemble(addedCall, delta, args, done(0, call(1)), end())
+  assert.equal(verified.finish.kind, 'tool-calls')
+  assert.equal(verified.blocks[0].arguments, call(1).arguments)
+  assert.deepEqual(verified.batches.slice(0, 3), [[], [], []])
 })
 
-test('Codex Responses Lite applies to any model name by default and emits AdditionalTools, all_turns reasoning, stable IDs and incremental tool additions', () => {
+test('explicit Responses Lite emits AdditionalTools, all_turns reasoning, stable IDs and incremental tool additions', () => {
   const custom = { ...route, model: 'company/custom-alias' }
   const sum = { name: 'sum', description: 'add', parameters: { type: 'object', properties: {} } }
   const extra = { name: 'extra', description: 'late', parameters: { type: 'object', properties: {} } }
   const build = (messages, tools, overrides = {}) => buildCreateBody(
-    { verbosity: '', ...custom, ...overrides },
+    { verbosity: '', ...custom, responsesLite: true, ...overrides },
     { ...custom, sessionId: 's', reasoningEffort: 'high', messages, tools, ...overrides },
     { transport: 'websocket' },
   )

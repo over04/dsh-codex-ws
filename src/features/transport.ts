@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { poolKey, continuationBody, commitContinuation, configFingerprint, fingerprint, matchesCompactPrefix, missingPreviousResponse } from './continuation.ts'
+import { poolKey, continuationBody, commitContinuation, completedSegment, configFingerprint, fingerprint, matchesCompactPrefix, missingPreviousResponse } from './continuation.ts'
 import { eventError, eventUsage, failureStatus, hasResponseWork, isLifecycle, isRateLimit, isResponseMetadata, nonempty, parseEvent,
-  terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
+  serializeRequest, terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
 import { isRecord, record, type ActiveTransport, type Fields, type RecoveryListener, type Transport } from '../shared/contracts.ts'
 import type { Settings } from '../host/config.ts'
 import { ClockRejected, clockRejected } from './persistent.ts'
@@ -9,7 +9,7 @@ import { LiteRejected, liteRejected, RESPONSES_LITE_HEADER, WS_RESPONSES_LITE_ME
 import { providerHeaders } from '../host/attribution.ts'
 import { failedSteerPredecessor, isBoundary, steerFallback, steeringExchange, withPending, type QueuedSteer, type Steering } from './steer.ts'
 import { handshake, networkCode } from './handshake.ts'
-import { RetryBudget, TransportError, checkAbort, httpFailure, requestRetryDelay, resetError, transientEvent, waitForRetry } from './recovery.ts'
+import { RetryBudget, TransportError, checkAbort, httpFailure, httpResponseError, requestRetryDelay, resetError, transientEvent, waitForRetry } from './recovery.ts'
 import { captureMetadata, promptCacheKey, rememberRoute, routeFor, turnMetadata, turnStateHeader, wsPayload,
   type CompactionKind, type SessionRoute, type TurnRoute } from './routing.ts'
 export { TransportError } from './recovery.ts'
@@ -24,6 +24,7 @@ interface Request {
   onReady?: (route: ReadyRoute) => void
   // A consumer may restart in place only if it can discard the interrupted attempt.
   resetPartial?: () => boolean
+  budget?: RetryBudget
   steering?: Steering
   body: CreateBody
   requestId: string
@@ -375,9 +376,8 @@ function connect(settings: Settings, request: Request): Promise<{ socket: Socket
   })
 }
 function decodeText(data: unknown) {
-  if (typeof data === 'string') return data
-  if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return new TextDecoder('utf-8', { fatal: true }).decode(data)
-  throw new Error('unsupported WebSocket message type')
+  if (typeof data !== 'string') throw new Error('unsupported WebSocket message type')
+  return data
 }
 
 /** A single attempt. Only the outer transaction decides whether it can be retried. */
@@ -442,14 +442,16 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
       return
     }
     try {
-      const text = decodeText(event.data)
+      if (typeof event.data !== 'string') { connectionLost('Unexpected binary WebSocket message'); return }
+      const text = event.data
       receivedFrame = true
       const bytes = Buffer.byteLength(text)
       if (pending + bytes > MAX_PENDING_BYTES || queue.length >= MAX_PENDING_EVENTS) {
         fail('WebSocket response queue limit exceeded', 'MALFORMED_RESPONSE')
         return
       }
-      const data = parseEvent(text)
+      let data: ResponseEvent
+      try { data = parseEvent(text) } catch { resetTimer(); return }
       if (data.stream_id != null && data.stream_id !== body.stream_id) {
         fail('Unexpected Responses stream id', 'MALFORMED_RESPONSE')
         return
@@ -483,7 +485,7 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
   try {
     checkAbort(signal)
     if (socket.readyState !== 1) throw new TransportError('WebSocket closed before send', { phase: fresh ? 'stream' : 'connect' })
-    const frame = JSON.stringify({ type: 'response.create', model: body.model, service_tier: body.service_tier, previous_response_id: body.previous_response_id, ...body })
+    const frame = serializeRequest(body, true)
     if (entry.maxMessageBytes !== undefined && Buffer.byteLength(frame) > entry.maxMessageBytes) {
       throw new TransportError('WebSocket frame exceeds the negotiated size limit', { code: 'websocket_message_too_large' })
     }
@@ -618,10 +620,9 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
   entry.continuation = null
   entry.window = request.window
   let keep = false, workStarted = false, started = false
-  const buffered: ResponseEvent[] = []
-  // Rust accepts ordered done-only events with no output_index; call_id is the
-  // durable identity on function items. Do not mix this form with indexed frames.
-  const announced: string[] = []
+  // A missing item ID inherits the added ID or a local position, like the Rust
+  // client. Positional identities never enter replay or the wire payload.
+  const announced: { id?: string; type: unknown }[] = []
   let implicitOrder: boolean | undefined
   const finished: Fields[] = []
   const finishedIds = new Set<string>()
@@ -650,10 +651,6 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
         }
       }
       started ||= isLifecycle(event.type)
-      if (!workStarted && !terminal) {
-        if (buffered.length < 8) buffered.push(event)
-        continue
-      }
       if (typeof event.output_index === 'number') {
         implicitOrder ??= false
         if (implicitOrder) consistent = false
@@ -665,33 +662,37 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
         const implicit = event.output_index === undefined
         implicitOrder ??= implicit
         const i = implicit ? (added ? announced.length : finished.length) : event.output_index
-        const id = nonempty(item.id) ?? (item.type === 'function_call' && nonempty(item.call_id) ? `call:${item.call_id}` : undefined)
-        if (implicit !== implicitOrder || typeof i !== 'number' || !Number.isSafeInteger(i) || i < 0 || !id) consistent = false
+        const id = nonempty(item.id)
+        if (implicit !== implicitOrder || typeof i !== 'number' || !Number.isSafeInteger(i) || i < 0) consistent = false
         else if (added) {
           if (i !== announced.length) consistent = false
-          else announced.push(id)
-        } else if (finishedIds.has(id) || finished[i] || (announced.length ? announced[i] !== id : i !== finished.length)) {
-          consistent = false
+          else announced.push({ id, type: item.type })
         } else {
-          finished[i] = item
-          finishedIds.add(id)
+          const prior = announced[i]
+          const key = id ?? prior?.id
+          const call = item.type === 'function_call' && nonempty(item.call_id)
+          const identity = key ? `id:${key}` : call ? `call:${call}` : `slot:${i}`
+          if (finishedIds.has(identity) || finished[i] || (announced.length ? !prior : i !== finished.length) ||
+              (prior && (prior.type !== item.type || (id && prior.id && id !== prior.id)))) consistent = false
+          else {
+            finished[i] = item
+            finishedIds.add(identity)
+          }
         }
         if (implicit) observed = Math.max(observed, announced.length, finished.length)
       }
-      for (const previous of buffered.splice(0)) yield previous
       yield event
-      if (terminal === 'completed' && !steerFallback(event)) {
+      if (!terminal || steerFallback(event)) continue
+      const interrupted = terminal === 'incomplete' && record(record(event.response).incomplete_details).reason === 'interrupted'
+      const response = completedSegment(event, finished.filter(Boolean))
+      if (response) {
         checkAbort(request.signal)
-        let response = record(event.response)
-        if ((response.output === undefined || (Array.isArray(response.output) && response.output.length === 0)) &&
-            consistent && finished.length && observed === finishedIds.size && (!announced.length || announced.length === finishedIds.size)) {
-          response = { ...response, output: finished }
-        }
-        // A steered reply spans multiple response IDs; never bind it as a single delta baseline.
-        if (!continued && Array.isArray(response.output) && response.output.length >= observed) {
+        // A steered reply spans multiple response IDs; never bind it as one baseline.
+        // Interrupted work may have an unfinished active item: it is not in items_added.
+        if (!continued && consistent && (interrupted || !observed || observed === finishedIds.size)) {
           entry.continuation = commitContinuation(full, response, request.sessionId)
         }
-        if (entry.continuation && Array.isArray(response.output) && response.output.some(item => record(item).type === 'function_call')) {
+        if (entry.continuation && Array.isArray(response.output) && response.output.some((item: unknown) => record(item).type === 'function_call')) {
           entry.turn = request.turn
         }
         keep = true
@@ -748,6 +749,24 @@ export async function* sseEvents(settings: Settings, request: Request) {
   }
 }
 
+// Like Codex, deliver completion immediately. Give chunked HTTP/1.1 a bounded
+// chance to consume the trailing terminator and return the socket to the pool.
+async function drainFinalChunk(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  let remaining = Buffer.byteLength('data: [DONE]\r\n\r\n')
+  const timer = setTimeout(() => { void reader.cancel().catch(() => {}) }, 100)
+  timer.unref?.()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      if (!value.length || value.length > remaining) break
+      remaining -= value.length
+    }
+    await reader.cancel()
+  } catch { /* Response delivery already completed. */ }
+  finally { clearTimeout(timer) }
+}
+
 async function* sseAttempt(settings: Settings, request: Request) {
   const { signal } = request
   checkAbort(signal)
@@ -786,35 +805,29 @@ async function* sseAttempt(settings: Settings, request: Request) {
     arm()
     request.onTransport?.('sse', 'sse')
     const response = await fetch(settings.sseUrl, {
-      method: 'POST', redirect: 'error', headers, body: JSON.stringify({ ...body, stream: true }), signal: controller.signal,
+      method: 'POST', redirect: 'error', headers, body: serializeRequest(body, false), signal: controller.signal,
     })
     receivedHeaders = true
     if (response.ok) rememberRoute(request.turn, response.headers.get(turnStateHeader))
     if (!response.ok) {
+      const receivedAt = performance.now()
       const text = await response.text().catch(() => '')
       let envelope: Fields = {}
       try { envelope = record(JSON.parse(text)) } catch { /* HTTP status is sufficient */ }
-      const detail = record(envelope.error)
-      const error = new TransportError(nonempty(detail.message) ?? 'HTTP ' + response.status, {
-        phase: 'request', code: nonempty(detail.code) ?? response.status,
-      })
-      error.status = response.status
-      error.param = nonempty(detail.param)
-      error.headers = Object.fromEntries(response.headers)
-      error.workStarted = hasResponseWork({ ...envelope, type: 'error' })
-      error.usage = eventUsage(envelope)
-      throw error
+      throw httpResponseError(response.status, Object.fromEntries(response.headers), envelope, text, receivedAt)
     }
     if (!response.body) throw new TransportError('SSE response has no body', { code: 'STREAM_CLOSED' })
-    reader = response.body.getReader()
+    const incoming = response.body.getReader()
+    reader = incoming
     const decoder = new TextDecoder()
+    const chunked = response.headers.get('transfer-encoding')?.toLowerCase() === 'chunked'
     let buffer = ''
     let skipLF = false
+    let responseId: string | undefined
+    arm()
     while (true) {
       checkAbort(signal)
-      arm()
-      const result = await reader.read()
-      clearTimeout(timer)
+      const result = await incoming.read()
       checkAbort(signal)
       if (timedOut) throw new TransportError('SSE idle timeout')
       let chunk = result.done ? decoder.decode() : decoder.decode(result.value, { stream: true })
@@ -822,7 +835,6 @@ async function* sseAttempt(settings: Settings, request: Request) {
       if (skipLF && chunk.startsWith('\n')) chunk = chunk.slice(1)
       if (chunk) skipLF = chunk.endsWith('\r')
       buffer += chunk.replace(/\r\n?/g, '\n')
-      if (result.done && buffer.trim()) buffer += '\n\n'
       let index
       while ((index = buffer.indexOf('\n\n')) !== -1) {
         const frame = buffer.slice(0, index)
@@ -830,13 +842,23 @@ async function* sseAttempt(settings: Settings, request: Request) {
         const data = frame.split('\n').filter(line => line.startsWith('data:'))
           .map(line => line.slice(5).trimStart()).join('\n').trim()
         if (!data) continue
-        if (data === '[DONE]') return
+        // Only a complete SSE data event advances the idle deadline.
+        arm()
         let event
-        try { event = parseEvent(data) }
-        catch { throw new TransportError('Invalid SSE JSON event', { code: 'MALFORMED_RESPONSE' }) }
+        try { event = parseEvent(data) } catch { continue }
+        const id = nonempty(record(event.response).id) ?? nonempty(event.response_id)
+        if (id && responseId && id !== responseId) throw new TransportError('Responses id changed during streaming', { code: 'MALFORMED_RESPONSE' })
+        responseId ??= id
         checkAbort(signal)
+        clearTimeout(timer)
+        const terminal = terminalType(event)
+        if (chunked && (terminal === 'completed' || terminal === 'incomplete')) {
+          void drainFinalChunk(incoming)
+          reader = undefined
+        }
         yield event
-        if (terminalType(event)) return
+        if (terminal) return
+        arm()
       }
       if (buffer.length > MAX_PENDING_BYTES) throw new TransportError('SSE frame limit exceeded', { code: 'STREAM_CLOSED' })
       if (result.done) return
@@ -848,7 +870,7 @@ async function* sseAttempt(settings: Settings, request: Request) {
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', cancel)
-    cancel()
+    if (reader || !receivedHeaders) cancel()
   }
 }
 
@@ -877,7 +899,7 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
   const pool = settings.socketPool ?? defaultPool
   const key = poolKey(settings, sessionId, provider, purpose, nonempty(body.prompt_cache_key))
   const auto = transport === 'auto'
-  const session = sessionTransport(pool, key, auto && !purpose, provider, sessionId, purpose)
+  const session = sessionTransport(pool, key, auto && !purpose && !request.budget?.http, provider, sessionId, purpose)
   const startup = session.startup
   if (startup) {
     startup.claimed = true
@@ -891,7 +913,7 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
     finally { clearTimeout(waitTimer); signal?.removeEventListener('abort', abort) }
     checkAbort(signal)
   }
-  const budget = new RetryBudget(settings.streamMaxRetries ?? 5, auto && session.http ? 'sse' : transport)
+  const budget = request.budget ?? new RetryBudget(settings.streamMaxRetries ?? 5, auto && session.http ? 'sse' : transport)
   const waitForNetwork = settings.unboundedConnectionRetries !== false && !purpose && !!sessionId && !request.bounded
   const turn = routeFor(session, request.turnKey, body, request.window)
   const prefix = auto && !session.initialized && !budget.http && !settings.persistent ? warmPrefix(request) : 0
@@ -921,7 +943,7 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
             liteRejected(body, eventError(event).message ?? event.message, failureStatus(event), eventError(event).param)) {
           throw new LiteRejected()
         }
-        if (auto && !work && terminal === 'failed') {
+        if (!work && (terminal === 'failed' || terminal === 'incomplete')) {
           const error = transientEvent(event)
           if (error) throw error
         }
@@ -933,7 +955,7 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
     } catch (error) {
       checkAbort(signal)
       if (!(error instanceof TransportError) || error.workStarted || ended) throw error
-      if (work && (http || error.code !== 'STREAM_CLOSED')) throw error
+      if (work && error.code !== 'STREAM_CLOSED') throw error
       if (settings.persistent && error.phase === 'request' && clockRejected(body, error.message, error.status)) {
         throw new ClockRejected()
       }
@@ -941,7 +963,11 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
         throw new LiteRejected()
       }
       const preconnect = !fresh && prefix > 0 && error.phase === 'connect' && (error.status ?? 0) >= 500
-      const delay = budget.decide(error, preconnect, waitForNetwork, attempt.onRecovery)
+      let fallback = false
+      const delay = budget.decide(error, preconnect, waitForNetwork, notice => {
+        if (notice?.kind === 'fallback') fallback = true
+        else attempt.onRecovery?.(notice)
+      })
       if (!http && budget.http) {
         const permanent = error.phase === 'connect' && error.status === 426
         const active = pool.sessions.get(key)
@@ -951,11 +977,13 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
           for (const lease of pool.idle) if (lease.key === key) remove(lease, true)
         }
       }
-      if (work && !attempt.resetPartial?.()) {
+      const handoff = work && !attempt.resetPartial?.()
+      await waitForRetry(delay, signal)
+      if (fallback) attempt.onRecovery?.({ kind: 'fallback' })
+      if (handoff) {
         error.retryAtHost = true
         throw error
       }
-      await waitForRetry(delay, signal)
       fresh = true
     }
   }

@@ -19,6 +19,8 @@ const powerOnly = process.argv[3] === '--power'
 const videoOnly = process.argv[2] === '--video'
 const postOnly = process.argv[2] === '--post-turn'
 const recoveryOnly = process.argv[2] === '--recovery'
+const presetOnly = process.argv[2] === '--preset'
+const streamOnly = process.argv[2] === '--stream'
 const liveOnly = process.argv[2] === '--live' || recoveryOnly
 const ordinarySteering = liveOnly && process.argv.includes('--busy-steering')
 const compacted = Promise.withResolvers()
@@ -41,8 +43,45 @@ for (const plugin of [spec, skin].filter(Boolean)) {
 const { WebSocketServer } = createRequire(cli)('ws')
 const sockets = new WebSocketServer({ noServer: true })
 const requests = []
-let allowWS = liveOnly
+let allowWS = liveOnly || streamOnly
 let handshakes = 0
+let releaseFrame
+function gatedReply(method, body, write, finish) {
+  if (!streamOnly || !body.input.some(item => item.content?.some?.(p => p.text === 'Check streaming ' + method))) return false
+  requests.push({ method, body })
+  const id = 'gate-' + method
+  const thinking = { id: 'r', type: 'reasoning', summary: [] }
+  const answer = { id: 'm', type: 'message', role: 'assistant', content: [] }
+  const summary = { type: 'response.reasoning_summary_text.delta', output_index: 0, item_id: 'r', summary_index: 0 }
+  const text = { type: 'response.output_text.delta', output_index: 1, item_id: 'm', content_index: 0 }
+  // No timers: the next frame cannot be sent until WebKit has painted its predecessor.
+  function* send() {
+    write({ type: 'response.created', response: { id } })
+    write({ type: 'response.output_item.added', item: thinking, output_index: 0 })
+    write({ ...summary, delta: method + ' preview' })
+    yield
+    write({ ...summary, delta: ' updated' })
+    yield
+    thinking.summary.push({ type: 'summary_text', text: method + ' preview updated' })
+    write({ type: 'response.output_item.done', item: thinking, output_index: 0 })
+    write({ type: 'response.output_item.added', item: answer, output_index: 1 })
+    write({ ...text, delta: method + ' first' })
+    yield
+    write({ ...text, delta: ' second' })
+    yield
+    answer.content.push({ type: 'output_text', text: method + ' first second' })
+    write({ type: 'response.output_item.done', item: answer, output_index: 1 })
+    if (method === 'WS') write({ type: 'responsesapi.websocket_timing', timing_metrics: { response_id: id,
+      critical_path: { scope: 'response', num_engine_calls: 1, engine_iapi_total_ms: 1100, sampling_and_stream_total_ms: 1000 } } })
+    write({ type: 'response.completed', response: { id, status: 'completed', output: [thinking, answer],
+      usage: { input_tokens: 100, output_tokens: 8 } } })
+    finish?.()
+  }
+  const frames = send()
+  releaseFrame = () => frames.next()
+  releaseFrame()
+  return true
+}
 function liveReply(ws, body) {
   const send = (...events) => events.forEach(e => ws.send(JSON.stringify(e)))
   const output = text => [{ type: 'message', role: 'assistant', id: 'msg', content: [{ type: 'output_text', text }] }]
@@ -119,13 +158,16 @@ const relay = createServer(async (req, res) => {
   let body = ''
   for await (const chunk of req) body += chunk
   res.writeHead(200, { 'content-type': 'text/event-stream' })
-  res.end('data: ' + reply('SSE', JSON.parse(body)) + '\n\n')
+  const parsed = JSON.parse(body)
+  if (gatedReply('SSE', parsed, event => res.write('data: ' + JSON.stringify(event) + '\n\n'), () => res.end())) return
+  res.end('data: ' + reply('SSE', parsed) + '\n\n')
 })
 relay.on('upgrade', (req, socket, head) => {
   handshakes++
   if (!allowWS) return socket.end('HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\n\r\n')
   sockets.handleUpgrade(req, socket, head, ws => ws.on('message', frame => {
     const body = JSON.parse(frame)
+    if (gatedReply('WS', body, event => ws.send(JSON.stringify(event)))) return
     if (liveOnly) liveReply(ws, body)
     else ws.send(reply('WS', body))
   }))
@@ -194,7 +236,7 @@ try {
   browser = await webkit.launch()
   const mobile = process.argv.includes('--mobile')
   const viewports = ordinarySteering || (skin && !videoLayout) ? [mobile ? 'mobile' : 'desktop']
-    : postOnly || liveOnly ? ['desktop'] : ['desktop', 'mobile']
+    : postOnly || liveOnly || streamOnly ? ['desktop'] : ['desktop', 'mobile']
   for (const mode of viewports) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
@@ -301,7 +343,7 @@ try {
       await selected(name)
     }
     const save = async (target, name) => {
-      if (!process.argv[2] || postOnly) return
+      if (!process.argv[2] || postOnly || presetOnly) return
       await target.evaluate(node => node.scrollIntoView({ block: 'center', behavior: 'instant' }))
       await target.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
     }
@@ -320,6 +362,36 @@ try {
         await welcome.click()
         await welcome.waitFor({ state: 'hidden' })
       } else await page.addLocatorHandler(welcome, () => welcome.click(), { times: 1 })
+      if (streamOnly) {
+        for (const method of ['SSE', 'WS']) {
+          await openSettings()
+          if (method === 'SSE') await setMode(true)
+          else await change('WebSocket')
+          await closeSettings()
+          await status(method)
+          await input.fill('Check streaming ' + method)
+          // DSH keeps the reasoning section collapsed until the reader opens it.
+          const thinking = button('思考')
+          const prior = await thinking.count()
+          await click(button('发送消息'))
+          await click(thinking.nth(prior))
+          for (const part of ['preview', 'preview updated', 'first', 'first second']) {
+            await page.getByText(method + ' ' + part, { exact: true }).first().waitFor()
+            assert.equal(releaseFrame().done, part === 'first second')
+          }
+          await page.locator('.dsh-codex-ws-status[title*="全程平均"]').waitFor()
+          const title = await badge.getAttribute('title')
+          assert.match(title, /首个输出/)
+          if (method === 'WS') assert.match(title, /引擎生成 8[.]0 tok/)
+          else assert.doesNotMatch(title, /引擎生成/)
+          const samples = requests.filter(r => r.method === method && r.body.input.some(i => i.content?.some?.(p => p.text === 'Check streaming ' + method)))
+          assert.equal(samples.length, 1)
+          assert.equal(samples[0].body.stream, true)
+          console.log(method, 'reasoning and text each painted twice before completion; timing and request count passed')
+        }
+        assert.deepEqual(errors, [])
+        continue
+      }
       if (liveOnly) {
         if (ordinarySteering) {
           if (mode === 'mobile') await click(page.locator('[data-sidebar-opener]:visible'))
@@ -785,7 +857,46 @@ try {
       await expandModel(1)
       assert.equal(await permitted.count(), 0)
       await setMode(true)
+      const resetAllButton = panel.getByRole('button', { name: '全部恢复默认', exact: true })
+      if (presetOnly) {
+        const picker = settings.getByRole('combobox', { name: 'Codex 预设', exact: true }).first()
+        const info = settings.getByRole('button', { name: '预设说明', exact: true }).first()
+        const help = settings.locator('[data-cw-preset-help]').first()
+        await selected('SSE')
+        await selected('禁用')
+        await section('Responses Lite').getByRole('button', { name: '跟随预设', pressed: true }).waitFor()
+        await picker.waitFor()
+        assert.equal(await picker.inputValue(), 'third-party')
+        assert.equal(await picker.locator('option').count(), 6)
+        assert.equal(await info.locator('svg circle').count(), 2)
+        assert.equal(await help.isVisible(), false)
+        await click(info)
+        await help.waitFor()
+        assert.match(await help.innerText(), /GPT-6.3 Astra/)
+        assert.ok(await help.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+        await click(info)
+        const saved = () => page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
+        await Promise.all([saved(), picker.selectOption('lite-low')])
+        await panel.locator('.reset:not(:disabled)').waitFor()
+        await closeSettings()
+        await openSettings()
+        await expandModel(1)
+        await picker.waitFor()
+        assert.equal(await picker.inputValue(), 'lite-low')
+        await Promise.all([saved(), click(resetAllButton)])
+        await panel.locator('.reset:disabled').waitFor()
+        assert.equal(await picker.inputValue(), 'third-party')
+        await setMode(false)
+        await closeSettings()
+        assert.deepEqual(errors, [])
+        console.log(mode, 'preset selection, guide, persistence and restore passed')
+        continue
+      }
       if (mode === 'desktop') {
+        await selected('SSE')
+        assert.equal(await resetAllButton.isDisabled(), true)
+        await change('WS 优先')
+        await change('启用')
         await permitted.waitFor()
         assert.equal(await permitted.getAttribute('aria-checked'), 'false')
         await permission(true)
@@ -800,7 +911,7 @@ try {
       await click(modelOption(1))
       assert.deepEqual(await panel.locator('.choices .label,.choices button').allTextContents(), [
         '传输方式', 'WS 优先', 'WebSocket', 'SSE', '实时追加指令', '禁用', '启用',
-        '加速模式', '禁用', 'Fast', 'Ultrafast', 'Responses Lite', '启用', '禁用',
+        '加速模式', '禁用', 'Fast', 'Ultrafast', 'Responses Lite', '跟随预设', '启用', '禁用',
         '远程压缩', '启用', '禁用', '提示缓存时长', '默认', '30 分钟', '12 小时',
         ...(mode === 'desktop' ? ['轮末自动压缩', '禁用', '启用', '异步预压缩', '禁用', '启用'] : []),
       ])
@@ -811,8 +922,6 @@ try {
       await click(advanced)
       await panel.waitFor()
       await selected('WS 优先')
-      const resetAllButton = panel.getByRole('button', { name: '全部恢复默认', exact: true })
-      if (mode === 'desktop') assert.equal(await resetAllButton.isDisabled(), true)
       const feature = async (label, enabled) => {
         const button = section(label).getByRole('button', { name: enabled ? '启用' : '禁用', exact: true })
         if (await button.getAttribute('aria-pressed') !== 'true') await click(button)
@@ -839,7 +948,7 @@ try {
         await section(label).locator('input:not(:disabled)').waitFor()
       }
       await feature('实时追加指令', true)
-      await section('Responses Lite').getByRole('button', { name: '启用', pressed: true }).waitFor()
+      await section('Responses Lite').getByRole('button', { name: mode === 'desktop' ? '跟随预设' : '启用', pressed: true }).waitFor()
       await feature('Responses Lite', false)
       await feature('Responses Lite', true)
       if (mode === 'desktop') await selected('启用')
@@ -1031,11 +1140,11 @@ try {
         const resetResponse = page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
         await click(resetAllButton)
         await resetResponse
-        await selected('WS 优先')
-        await section('Responses Lite').getByRole('button', { name: '启用', pressed: true }).waitFor()
-        await section('远程压缩').getByRole('button', { name: '启用', pressed: true }).waitFor()
-        await section('轮末自动压缩').getByRole('button', { name: '禁用', pressed: true }).waitFor()
-        await section('异步预压缩').getByRole('button', { name: '禁用', pressed: true }).waitFor()
+        await selected('SSE')
+        await section('Responses Lite').getByRole('button', { name: '跟随预设', pressed: true }).waitFor()
+        await selected('禁用')
+        assert.equal(await section('轮末自动压缩').count(), 0)
+        assert.equal(await section('异步预压缩').count(), 0)
         await selected('默认')
         assert.equal(await resetAllButton.isDisabled(), true)
       }

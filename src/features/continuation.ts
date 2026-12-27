@@ -1,6 +1,6 @@
 import type { Settings } from '../host/config.ts'
-import { isRecord, type Fields } from '../shared/contracts.ts'
-import { eventError, failureStatus, nonempty, type CreateBody, type ResponseEvent } from './wire.ts'
+import { isRecord, record, type Fields } from '../shared/contracts.ts'
+import { eventError, failureStatus, nonempty, terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
 import { assistantText, isTimingItem, reasoningItem, timingItem, validArguments } from './replay.ts'
 import { createHash, createHmac } from 'node:crypto'
 
@@ -39,6 +39,16 @@ export function answerBinding(settings: Settings, provider: string, body: Create
   return mac.digest('hex')
 }
 
+// Only confirmed items belong to an interrupted response. Never replay an
+// incomplete tool or unconfirmed output from its final snapshot.
+export function completedSegment(event: ResponseEvent, done: Fields[]) {
+  const response = record(event.response)
+  const interrupted = terminalType(event) === 'incomplete' && record(response.incomplete_details).reason === 'interrupted'
+  if (response.error || (!interrupted && terminalType(event) !== 'completed')) return
+  const output = interrupted || done.length ? done : response.output ?? []
+  return { ...response, id: nonempty(response.id), status: 'completed', output }
+}
+
 export function projectCompletedOutput(response: unknown) {
   if (!isRecord(response) || !Array.isArray(response.output) || response.error ||
       (response.status !== undefined && response.status !== 'completed')) return null
@@ -67,14 +77,14 @@ export function projectCompletedOutput(response: unknown) {
       result.push({ type: 'function_call', call_id: id, name: item.name, ...(namespace ? { namespace } : {}), arguments: item.arguments })
     } else return null
   }
-  return result.some(item => item.type === 'message' || item.type === 'function_call') ? result : null
+  return result
 }
 
 export function commitContinuation(body: CreateBody, response: unknown, sessionId?: string) {
   if (!sessionId || !isRecord(response) || typeof response.id !== 'string' || !response.id.trim() || !Array.isArray(body.input)) return null
   if (body.input.at(-1)?.type === 'compaction_trigger') return null
   const output = projectCompletedOutput(response)
-  if (output === null || output.length === 0) return null
+  if (output === null) return null
   return { sessionId, responseId: response.id, fingerprint: configFingerprint(body),
     inputLength: body.input.length, prefix: [...body.input, ...output].map(fingerprint) }
 }
@@ -93,7 +103,7 @@ export function continuationBody(body: CreateBody, state: ReturnType<typeof comm
   // trigger may consume a chat baseline but can never create one (see above).
   if (!sessionId || state?.sessionId !== sessionId || !Array.isArray(body.input) ||
       (body.input.at(-1)?.type === 'compaction_trigger' && !body.prompt_cache_key) ||
-      body.input.length <= state.prefix.length || configFingerprint(body) !== state.fingerprint) return body
+      body.input.length < state.prefix.length || configFingerprint(body) !== state.fingerprint) return body
   if (!state.prefix.every((item, i) => fingerprint(body.input[i]) === item)) return body
   // A new checkpoint starts a window even if the retained prefix happens to match.
   if (body.input.slice(state.prefix.length).some(item => item.type === 'compaction')) return body

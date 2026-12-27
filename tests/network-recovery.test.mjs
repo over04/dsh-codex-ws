@@ -63,9 +63,9 @@ test('request, network and stream retry counters do not consume each other', () 
     assert.equal(httpFailure(code, false, false).phase, 'connect')
   }
   const server = new TransportError('busy', { phase: 'request' })
-  server.headers = { 'retry-after-ms': 4321 }
+  server.headers = { 'retry-after': '4' }
   server.status = 503
-  assert.equal(requestRetryDelay(server, 0, 4), 4321)
+  assert.equal(requestRetryDelay(server, 0, 4), 4000)
   server.workStarted = true
   assert.equal(requestRetryDelay(server, 0, 4), undefined)
 })

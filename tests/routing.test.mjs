@@ -24,7 +24,7 @@ test('WS defaults and limits follow the stream policy, not the outer DSH retry b
   assert.equal(budget.http, false)
   assert.equal(budget.decide(error, false), 2000)
   assert.equal(budget.http, true)
-  error.headers = { 'retry-after-ms': '0' }
+  error.headers = { 'retry-after': '0' }
   assert.equal(budget.decide(error, false), 0)
   assert.equal(budget.decide(error, false), 0)
   assert.throws(() => budget.decide(error, false), e => e.exhausted)
@@ -43,6 +43,7 @@ test('a checkpoint advances the window, while only a different turn changes its 
   captureMetadata(turn, { 'X-Codex-Turn-State': 'turn-value' })
   assert.equal(routeFor(session, key, body), turn)
   const packet = wsPayload(body, turn, 'thread', 0, undefined, session.contextWindowId, true)
+  assert.equal(packet.stream, true)
   assert.equal(packet.client_metadata['x-codex-turn-state'], 'turn-value')
   assert.equal(packet.client_metadata.ws_request_header_x_openai_internal_codex_responses_lite, 'true')
   const firstWindowId = session.contextWindowId

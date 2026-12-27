@@ -70,11 +70,12 @@ export function pressureRange(session: Session, price: Price, capacity: number, 
   if (end < first || open.size) return null
   const anchored = price.baseline?.kind === 'usage'
   let measured = price.totalTokens
-  // Billing sums every steered response. Only the last response sizes the live window.
+  // All completed segments are billed; only the final segment sizes the live window.
   if (anchored && lastAssistant?.role === 'assistant') {
     const source = record(lastAssistant.source), response = record(record(source.replayState).response)
-    const { total, priorTokens } = record(response.codexWsSteerUsage)
-    if (response.codexWsSteered === true && total === price.baseline?.tokens && typeof total === 'number' &&
+    const { total, priorTokens } = record(response.codexWsSegmentUsage ?? response.codexWsSteerUsage)
+    if ((response.codexWsSteered === true || response.codexWsFollowUp === true) &&
+        total === price.baseline?.tokens && typeof total === 'number' &&
         typeof priorTokens === 'number' && Number.isSafeInteger(priorTokens) && priorTokens > 0 && priorTokens < total &&
         source.provider === session.requestHeader()?.config.provider) {
       measured = Math.max(price.surfaceTokens ?? 0, measured - priorTokens)

@@ -7,7 +7,7 @@
  * Explicit plugin overrides must supply their own endpoint and credential pair.
  */
 
-import { TRANSPORTS, isTransport, record, type CacheTtl, type FastMode, type Transport } from '../shared/contracts.ts'
+import { type ModelPreset, isTransport, record, type CacheTtl, type FastMode, type Transport } from '../shared/contracts.ts'
 import type { SocketPool } from '../features/transport.ts'
 import { readFileSync } from 'node:fs'
 
@@ -92,6 +92,7 @@ export const Config = {
 
 export const TARGET_PROVIDER = 'openai'
 export type Settings = ReturnType<typeof resolveSettings> & {
+  modelPreset?: ModelPreset
   fast: FastMode; persistent?: boolean; cacheTtl?: CacheTtl; responsesLite?: boolean; socketPool?: SocketPool
   localClock?: boolean; rememberLocalClock?(): void
   standardResponses?: boolean; rememberStandardResponses?(): void
@@ -141,7 +142,7 @@ export function hasOverride(config: unknown) {
 // Read the previous plugin default for existing installations. New choices belong to providers.
 export function configuredTransport(config: unknown): Transport {
   const value = text(record(config).transport).toLowerCase()
-  return isTransport(value) ? value : TRANSPORTS[0]
+  return isTransport(value) ? value : 'sse'
 }
 
 /** Resolve one request without mixing endpoint and credentials from different sources.

@@ -3,10 +3,59 @@ import { ProviderRequestId } from '@deepseek-ai/dsh-llm/brand'
 import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { eventError, failureStatus, nonempty } from './wire.ts'
 
+// codex-api/{error,api_bridge}.rs and protocol/error.rs distinguish typed denials
+// from an unexpected HTTP status. A bare 401/403 is not a runtime denial.
+const spendLimits = new Set(['api_key_spend_limit_exceeded', 'project_spend_limit_exceeded', 'organization_spend_limit_exceeded'])
+const runtimeDenials = new Set(['runtime_assertion_invalid', 'runtime_instance_paused', 'runtime_instance_revoked', 'invalid_agent_instance_assertion'])
+const workspaceDenials = new Set(['invalid_workspace_selected', 'codex_workspace_access_denied', 'daybreak_red_strong_session_required', 'access_program_not_enabled'])
+const invalidInputs = new Set(['invalid_prompt', 'invalid_access_program', 'unsupported_access_program', 'audio_too_large',
+  'audio_too_short', 'invalid_audio', 'invalid_audio_data', 'invalid_audio_format', 'missing_audio_sample_rate'])
+const refusals = new Set(['cyber_policy', 'bio_policy', 'misalignment_policy_violation', 'content_policy_violation'])
+
+function identityCode(headers: Fields) {
+  const value = normalizedHeaders(headers)['x-error-json']
+  if (typeof value !== 'string' || !/^[a-zA-Z0-9+/]+={0,2}$/.test(value) || value.length % 4) return
+  try {
+    const body = record(JSON.parse(Buffer.from(value, 'base64').toString('utf8')))
+    return nonempty(record(body.error).code)
+  } catch { return }
+}
+
+// A returned code stops stream retries and preserves a non-retryable DSH diagnosis.
+export function terminalProviderCode(status: number | undefined, code: string | undefined, type?: string, headers: Fields = {}, detailCode?: string) {
+  if (status === 401 || status === 403) {
+    const identity = identityCode(headers)
+    if (runtimeDenials.has(code ?? '') || runtimeDenials.has(identity ?? '')) return 'AUTH'
+    if (status === 403 && workspaceDenials.has(detailCode ?? code ?? identity ?? '')) return 'AUTH'
+  }
+  if (status === 429 && (type === 'usage_limit_reached' || type === 'usage_not_included' || type === 'insufficient_quota' ||
+      code === 'organization_usage_limit_exceeded')) return 'QUOTA'
+  if (!code) return
+  if (status === undefined || status === 429) {
+    if (spendLimits.has(code) || code === 'credit_balance_exhausted' || code === 'insufficient_quota') return 'QUOTA'
+    if (code === 'flex_unavailable') return 'PROVIDER_ERROR'
+  }
+  if ((status === undefined || status === 403) && code === 'inference_hook_denied') return 'AUTH'
+  if ((status === undefined || status === 400 || status === 403 || status === 404) && code === 'model_not_found') return 'INVALID_REQUEST'
+  if (status === 403 && code === 'misalignment_policy_violation') return 'CONTENT_REFUSED'
+  if (status === undefined || status === 400) {
+    if (code === 'context_length_exceeded') return 'CONTEXT_WINDOW_EXCEEDED'
+    if (code === 'budget_reached') return 'QUOTA'
+    if (invalidInputs.has(code)) return 'INVALID_REQUEST'
+    if (refusals.has(code)) return 'CONTENT_REFUSED'
+  }
+  if (status === undefined) {
+    if (code === 'usage_not_included') return 'QUOTA'
+    if (code === 'daybreak_red_strong_session_required' || code === 'access_program_not_enabled') return 'AUTH'
+  }
+}
+
 /** Use DSH's failure codes so its provider policy owns retry and compaction. */
 export function classifyFailure(message: unknown, code: unknown, status?: number) {
   const text = [code, message].filter(value => typeof value === 'string' || typeof value === 'number').join(' ')
   if (status === 401 || status === 403 || /invalid[_ ]api[_ ]key|unauthorized|forbidden/i.test(text)) return 'AUTH'
+  if (code === 'slow_down' || code === 'rate_limit_exceeded') return 'RATE_LIMIT'
+  if (code === 'server_is_overloaded' || code === 'policy_capacity_unavailable') return 'SERVER'
   if (/insufficient[_ ]quota|quota[_ ]exceeded|balance|usage_limit_reached/i.test(text)) return 'QUOTA'
   if (/context.*(length|window|exceed)|maximum context/i.test(text)) return 'CONTEXT_WINDOW_EXCEEDED'
   if (/content_filter|content_policy_violation/i.test(text)) return 'CONTENT_REFUSED'
@@ -28,29 +77,59 @@ export function safeMessage(value: unknown, secret?: string): string {
   return masked.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0, 500)
 }
 
-export function retryDelay(headers: Fields) {
-  const ms = headers['retry-after-ms']
-  if ((typeof ms === 'number' || typeof ms === 'string') && /^\d+(?:\.\d+)?$/.test(String(ms)) && Number.isFinite(Number(ms))) {
-    return Math.ceil(Number(ms))
+// JSON event headers, like real HTTP headers, are case-insensitive. Ignore invalid
+// values rather than letting a malformed nested header mask valid outer advice.
+function normalizedHeaders(value: unknown) {
+  const headers: Fields = Object.create(null)
+  for (const [name, raw] of Object.entries(record(value))) {
+    if ((typeof raw === 'number' || typeof raw === 'string') && /^[\t\x20-\x7e]*$/.test(String(raw))) {
+      headers[name.toLowerCase()] = String(raw)
+    }
   }
-  const raw = headers['retry-after']
-  if (typeof raw !== 'string' && typeof raw !== 'number') return
-  const value = String(raw).trim()
-  const delay = /^\d+(?:\.\d+)?$/.test(value) ? Number(value) * 1000 : /[A-Za-z]/.test(value) ? Date.parse(value) - Date.now() : NaN
-  if (Number.isFinite(delay)) return Math.max(0, Math.ceil(delay))
+  return headers
+}
+
+// http-client/src/retry_after.rs accepts integer seconds or HTTP dates, not
+// decimal seconds, vendor-specific millisecond headers, or generic JS dates.
+export function retryDelay(headers: Fields, receivedAt?: number) {
+  const value = nonempty(normalizedHeaders(headers)['retry-after'])?.trim()
+  if (!value) return
+  if (/^\d+$/.test(value)) {
+    const ms = Number(value) * 1000
+    if (!Number.isSafeInteger(ms)) return
+    return Math.max(0, ms - (receivedAt === undefined ? 0 : Math.floor(performance.now() - receivedAt)))
+  }
+  if (!/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value) &&
+      !/^[A-Za-z]+, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT$/.test(value) &&
+      !/^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(value)) return
+  const when = Date.parse(value.endsWith(' GMT') ? value : value + ' GMT')
+  if (Number.isFinite(when)) return Math.max(0, when - Date.now())
+}
+
+function rateLimitDelay(code: unknown, message: string) {
+  if (code !== 'rate_limit_exceeded' && code !== 'slow_down') return
+  const match = /try again in\s*(\d+(?:\.\d+)?)\s*(seconds?|ms|s)/i.exec(message)
+  if (!match) return
+  const delay = match[2].toLowerCase() === 'ms' ? Math.floor(Number(match[1])) : Math.ceil(Number(match[1]) * 1000)
+  if (Number.isSafeInteger(delay)) return delay
 }
 
 export function providerFailure(event: Fields, secret?: string): LlmFailure {
   const error = eventError(event)
-  const headers = Object.fromEntries(Object.entries({ ...record(event.headers), ...record(error.headers) })
-    .map(([key, value]) => [key.toLowerCase(), value]))
+  const inner = normalizedHeaders(error.headers)
+  const outer = normalizedHeaders(event.headers)
+  const headers = { ...outer, ...inner }
   const status = failureStatus(event)
   const code = error.code ?? event.code ?? error.type
   const message = nonempty(error.message) ?? nonempty(event.message) ?? nonempty(code) ?? 'response failed'
-  const requestId = nonempty(headers['x-request-id'] ?? headers['request-id'] ?? event.request_id ?? error.request_id)
-  const delay = retryDelay(headers)
+  const requestId = nonempty(headers['x-request-id'] ?? headers['x-oai-request-id'] ?? headers['x-openai-request-id'] ??
+    headers['x-ms-request-id'] ?? headers['request-id'] ?? event.request_id ?? error.request_id)
+  const failed = event.type === 'response.failed'
+  const delay = retryDelay(inner) ?? (failed ? rateLimitDelay(error.code, message) : retryDelay(outer))
+  const terminal = terminalProviderCode(failed ? undefined : status, nonempty(error.code ?? event.code),
+    nonempty(error.type), outer, nonempty(record(event.detail).code))
   return {
-    code: classifyFailure(message, code, status),
+    code: terminal ?? classifyFailure(message, code, status),
     message: safeMessage(message, secret),
     ...(status ? { status } : {}),
     ...(delay !== undefined ? { providerRetryAfterMs: delay } : {}),
@@ -79,8 +158,11 @@ export function errorFinish(error: unknown, { aborted = false, secret = '' } = {
   if (aborted) return abortedFinish()
   const fields = record(error)
   const message = safeMessage(error instanceof Error ? error.message : error, secret)
-  const failure = providerFailure({ type: 'error', message, code: fields.code, headers: fields.headers, status: fields.status }, secret)
-  if (fields.exhausted === true) {
+  const failure = { ...providerFailure({ type: 'error', error: { code: fields.code, type: fields.errorType, message },
+    headers: fields.headers, status: fields.status }, secret),
+    ...(typeof fields.retryAt === 'number' ? { providerRetryAfterMs: Math.max(0, Math.ceil(fields.retryAt - performance.now())) } : {}),
+  }
+  if (fields.exhausted === true && failure.code !== 'AUTH') {
     return { type: 'finish', reason: { kind: 'error', failure: { ...failure, code: 'CODEX_RETRY_EXHAUSTED' } } }
   }
   const localCode = nonempty(fields.code)
@@ -92,6 +174,24 @@ export function errorFinish(error: unknown, { aborted = false, secret = '' } = {
 }
 
 const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
+
+// Snapshots within ONE response are cumulative. A partial terminal report must
+// not turn an already reported output count into zero, or add the same tokens twice.
+export function mergeUsage(previous: unknown, update: unknown): unknown {
+  if (!isRecord(update)) return previous
+  if (!isRecord(previous)) return update
+  const input = count(update.input_tokens ?? update.prompt_tokens)
+  const output = count(update.output_tokens ?? update.completion_tokens)
+  return {
+    input_tokens: input ?? previous.input_tokens ?? previous.prompt_tokens,
+    output_tokens: output ?? previous.output_tokens ?? previous.completion_tokens,
+    total_tokens: count(update.total_tokens) ?? (input == null && output == null ? previous.total_tokens : undefined),
+    input_tokens_details: { ...record(previous.input_tokens_details ?? previous.prompt_tokens_details),
+      ...record(update.input_tokens_details ?? update.prompt_tokens_details) },
+    output_tokens_details: { ...record(previous.output_tokens_details ?? previous.completion_tokens_details),
+      ...record(update.output_tokens_details ?? update.completion_tokens_details) },
+  }
+}
 
 /** Responses includes both cache counters in input_tokens. DSH requires disjoint counters. */
 export function usageOf(usage: unknown): TokenUsage | undefined {

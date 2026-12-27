@@ -6,13 +6,8 @@ import type { CreateBody } from './wire.ts'
 export const RESPONSES_LITE_HEADER = 'x-openai-internal-codex-responses-lite'
 export const WS_RESPONSES_LITE_METADATA_KEY = 'ws_request_header_x_openai_internal_codex_responses_lite'
 
-/**
- * Defaults to the latest GPT Codex protocol (Responses Lite, e.g. gpt-6.3-astra)
- * for every model on the provider unless explicitly disabled in provider settings
- * or automatically downgraded after a pre-work protocol rejection.
- */
-export function usesResponsesLite(settings: Pick<Settings, 'responsesLite' | 'standardResponses'>) {
-  return settings.responsesLite !== false && !settings.standardResponses
+export function usesResponsesLite(settings: Pick<Settings, 'responsesLite' | 'standardResponses'>, modelDefault: boolean) {
+  return !settings.standardResponses && (settings.responsesLite ?? modelDefault)
 }
 
 /** Deterministic RFC 4122 UUIDv5 scoped to the thread, matching Codex thread-context-ids. */

@@ -1,9 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { allowsPersistent, allowsVideo, type ActiveTransport, type ProviderState, type RecoveryNotice, type VideoRead } from '../shared/contracts.ts'
+import { allowsPersistent, allowsVideo, type ActiveTransport, type ProviderState, type RecoveryNotice, type ResponseTiming, type VideoRead } from '../shared/contracts.ts'
 
 const keyOf = (sessionId: string, provider: string, model: string) => JSON.stringify([sessionId, provider, model])
 type Selection = { provider: string; model: string }
-type Reading = { sessionId: string; provider: string; transport: ActiveTransport; notice: RecoveryNotice | null }
+type Reading = { sessionId: string; provider: string; transport: ActiveTransport; timing?: ResponseTiming | null; notice: RecoveryNotice | null }
+const writeTiming = (res: ServerResponse, timing: ResponseTiming | null) =>
+  res.write('event: timing\ndata: ' + JSON.stringify(timing) + '\n\n')
 const writeNotice = (res: ServerResponse, notice: RecoveryNotice | null) =>
   res.write('event: recovery\ndata: ' + JSON.stringify(notice) + '\n\n')
 
@@ -81,7 +83,7 @@ export function createTransportStatus() {
     const model = query.get('model')
     const modes = !!model && query.get('persistent') === '1' && allowsPersistent(row, model)
     const video = !!model && query.get('video') === '1' && allowsVideo(row, model)
-    const recovery = row?.transport === 'sse' && query.get('recovery') === '1'
+    const recovery = query.get('recovery') === '1'
     if (!sessionId || !provider || !model || !row || (!video && !modes && !recovery && row.transport !== 'auto')) {
       res.statusCode = 204
       res.end()
@@ -91,6 +93,8 @@ export function createTransportStatus() {
     openStream(res, row.transport === 'auto' ? recent.get(key)?.transport ?? 'websocket' : row.transport)
     const notice = recent.get(key)?.notice
     if (notice) writeNotice(res, notice)
+    const timing = recent.get(key)?.timing
+    if (timing) writeTiming(res, timing)
     if (modes) notifyMode(res, sessionId, provider, model)
     viewers.set(res, { key, provider, model, sessionId, modes, video })
     res.once('close', () => viewers.delete(res))
@@ -122,18 +126,27 @@ export function createTransportStatus() {
       for (const [res, target] of viewers) if (target.key === key) writeNotice(res, notice)
     }
     recovery(null)
+    const timing = (value: ResponseTiming | null) => {
+      if (recent.get(key) !== current) return
+      current.timing = value
+      for (const [res, target] of viewers) if (target.key === key) writeTiming(res, value)
+    }
+    if (last?.timing) timing(null)
     return Object.assign((transport: ActiveTransport) => {
       if (recent.get(key) !== current || current.transport === transport) return
       current.transport = transport
       publish(key, transport)
-    }, { recovery })
+    }, { recovery, timing })
   }
 
   function resetSession(sessionId: string) {
     for (const [key, value] of recent) {
       if (value.sessionId !== sessionId) continue
       recent.delete(key)
-      for (const [res, target] of viewers) if (target.key === key) writeNotice(res, null)
+      for (const [res, target] of viewers) if (target.key === key) {
+        writeNotice(res, null)
+        if (value.timing) writeTiming(res, null)
+      }
       publish(key, 'websocket')
     }
   }

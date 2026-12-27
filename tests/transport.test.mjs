@@ -10,7 +10,7 @@ import { interceptedStream } from '../src/features/stream.ts'
 import { resolveSettings } from '../src/host/config.ts'
 import { prepareStartup } from '../src/host/prewarm.ts'
 
-const settings = { ...resolveSettings({ baseURL: 'https://relay.invalid/v1', apiKey: 'test-only' }),
+const settings = { ...resolveSettings({ baseURL: 'https://relay.invalid/v1', apiKey: 'test-only', transport: 'auto' }),
   fast: 'disabled', connectTimeoutMs: 80, streamIdleTimeoutMs: 100 }
 const req = { sessionId: 'same', requestId: 'r', provider: 'a', body: { input: [{ role: 'user', content: 'A' }] } }
 const options = { provider: 'a', model: 'custom', sessionId: 'same', messages: [{ role: 'user', content: [{ type: 'text', text: 'A' }] }] }
@@ -174,9 +174,9 @@ test('branch selection, provider and purpose isolation, and WS-only fields', asy
 
 const checkpoint = { type: 'compaction', encrypted_content: 'opaque' }
 const compacted = { type: 'response.completed', response: { id: 'compact', output: [checkpoint] } }
-function compactPayload({ client_metadata, stream, ...payload }) {
+function compactPayload({ client_metadata, ...payload }) {
   const meta = JSON.parse(client_metadata['x-codex-turn-metadata'])
-  assert.equal(stream, true)
+  assert.equal(payload.stream, true)
   assert.equal(meta.request_kind, 'compaction')
   assert.equal(meta.compaction.implementation, 'responses_compaction_v2')
   return payload
@@ -258,7 +258,7 @@ test('recompaction preserves legacy wire history without promoting its unattribu
 })
 
 test('standalone compact keeps the chat prefix and cache route without duplicating the protected system head', async () => {
-  const config = { ...settings, fast: 'fast', transport: 'sse' }
+  const config = { ...settings, responsesLite: true, fast: 'fast', transport: 'sse' }
   const chat = { ...options, sessionId: 'thread/one', reasoningEffort: 'high', maxTokens: 4096, temperature: 0.1,
     tools: [{ name: 'lookup', description: 'stable tool' }],
     messages: [{ role: 'system', content: [{ type: 'text', text: 'stable header' }] }, ...options.messages] }
@@ -354,7 +354,7 @@ test('a failed trigger with partial output in its terminal snapshot cannot run c
 })
 
 test('remote V2 continues the exact conversation prefix, then starts a new window', async () => {
-  const config = { ...settings, fast: 'fast', transport: 'websocket' }
+  const config = { ...settings, responsesLite: true, fast: 'fast', transport: 'websocket' }
   const chat = { ...options, sessionId: 'thread/one', reasoningEffort: 'xhigh', tools: [{ name: 'lookup' }] }
   const generate = messages => Array.fromAsync(interceptedStream({ ...chat, messages }, async () => ({ settings: config, transport: config.transport }), {}))
   const assistant = text => ({ role: 'assistant', content: [{ type: 'text', text }] })
@@ -406,7 +406,7 @@ test('manual V2 verifies the retained answer, retries a lost ID in full and keep
 })
 
 test('manual V2 after restart reconstructs the verified conversation without sending a stale ID', async () => {
-  const config = { ...settings, transport: 'websocket' }
+  const config = { ...settings, responsesLite: true, transport: 'websocket' }
   const chat = { ...options, sessionId: 'resume/one', reasoningEffort: 'high', tools: [{ name: 'lookup' }] }
   const output = [{ type: 'reasoning', summary: [], encrypted_content: 'opaque' },
     { ...snapshot('old', 'answer').response.output[0], phase: 'final_answer' }]
@@ -451,10 +451,11 @@ test('manual V2 after restart reconstructs the verified conversation without sen
 
 test('manual V2 falls back to just the selected range on any stale tail, branch or configuration', async () => {
   const config = { ...settings, transport: 'websocket' }
+  const projection = { profile: { compat: { supportsMaxOutputTokens: true, supportsTemperature: true } } }
   for (const changed of ['text', 'extra', 'id', 'endpoint', 'prefix', 'limit', 'temperature', 'missing', 'reload']) {
     const chat = { ...options, sessionId: changed, maxTokens: 128000, temperature: 0.2 }
     install(deliver(snapshot('prior', 'answer')), deliver(compacted))
-    const chunks = await Array.fromAsync(interceptedStream(chat, async () => ({ settings: config, transport: 'websocket' }), {}))
+    const chunks = await Array.fromAsync(interceptedStream(chat, async () => ({ settings: config, transport: 'websocket' }), projection))
     const replayState = chunks.at(-1).replayState
     if (changed === 'id') replayState.response.responseId = 'other'
     if (changed === 'endpoint') replayState.response.endpoint = 'other'
@@ -469,10 +470,10 @@ test('manual V2 falls back to just the selected range on any stale tail, branch 
     if (changed === 'prefix') selected.messages = [{ role: 'user', content: [{ type: 'text', text: 'different' }] }]
     if (changed === 'limit') selected.maxTokens = 8192
     if (changed === 'temperature') selected.temperature = 0.5
-    await remoteSummary(config, selected, {}, changed === 'missing' ? undefined : answer)
+    await remoteSummary(config, selected, projection, changed === 'missing' ? undefined : answer)
     const body = sent.at(-1).body
     assert.equal(body.previous_response_id, undefined, changed)
-    assert.deepEqual(body.input, [...buildCreateBody(config, selected, { transport: 'websocket' }).body.input,
+    assert.deepEqual(body.input, [...buildCreateBody(config, selected, { ...projection, transport: 'websocket' }).body.input,
       { type: 'compaction_trigger' }], changed)
   }
 })
@@ -543,7 +544,11 @@ test('consecutive done-only relay events can seed V2, incomplete streams cannot'
   const config = { ...settings, transport: 'websocket' }
   const done = { type: 'response.output_item.done', output_index: 0, item: { ...snapshot('x', 'ok').response.output[0], id: 'm' } }
   const thin = { type: 'response.completed', response: { id: 'warm', output: [] } }
-  for (const [events, expected] of [[[done], 'warm'], [[{ ...done, output_index: 1 }], undefined], [[done, done], undefined],
+  const anonymous = { ...done, item: snapshot('x', 'ok').response.output[0] }
+  const added = { ...done, type: 'response.output_item.added' }
+  for (const [events, expected] of [[[done], 'warm'], [[anonymous], 'warm'], [[added, anonymous], 'warm'],
+    [[added, { ...done, item: { ...done.item, id: 'unexpected' } }], undefined],
+    [[{ ...done, output_index: 1 }], undefined], [[done, done], undefined],
     [[done, { ...done, output_index: 1, item: { ...done.item, type: 'reasoning' } }], undefined]]) {
     install(deliver(...events, thin), deliver(compacted))
     await run({ ...req, ...buildCreateBody(config, options, { transport: 'websocket' }) })
@@ -569,11 +574,32 @@ test('expiry uses the WS retry budget, never a stale ID on reconnect', async () 
   assert.equal(sent.length, 6)
 })
 
-test('invalid frames and mismatched ids retire the socket even with a queued completion', async () => {
+test('WS forwards lifecycle events before output, ignores malformed JSON and always requests streaming', async () => {
+  const created = { type: 'response.created', response: { id: 'r2' } }
+  const progress = { type: 'response.in_progress', response: { id: 'r2' } }
   const ok = snapshot('r2', 'ok')
-  install(deliver('{', ok), deliver({ type: 'response.created', response: { id: 'r1' } }, ok),
+  install(deliver('{', created))
+  const events = runTransport({ ...settings, streamMaxRetries: 0 }, 'websocket', req)
+  assert.deepEqual((await events.next()).value, created)
+  assert.equal(sent[0].body.stream, true)
+  connections[0].message(progress)
+  assert.deepEqual((await events.next()).value, progress)
+  connections[0].message(ok)
+  assert.deepEqual(await Array.fromAsync(events), [ok])
+  assert.equal(sent.length, 1)
+  assert.equal(connections[0].readyState, 1)
+})
+
+test('binary frames and mismatched ids retire the socket even with a queued completion', async () => {
+  const ok = snapshot('r2', 'ok')
+  install(socket => {
+    const data = new TextEncoder().encode(JSON.stringify(ok)).buffer
+    socket.dispatchEvent(new MessageEvent('message', { data }))
+    socket.message(ok)
+  }, deliver({ type: 'response.created', response: { id: 'r1' } }, ok),
     deliver({ ...ok, stream_id: 'unexpected' }))
-  for (const error of [/Invalid WebSocket JSON/, /id changed/, /stream id/]) await assert.rejects(run(), error)
+  const send = () => Array.fromAsync(runTransport({ ...settings, streamMaxRetries: 0 }, 'websocket', req))
+  for (const error of [/binary/, /id changed/, /stream id/]) await assert.rejects(send(), error)
   assert.equal(connections.length, 3)
   assert.ok(connections.every(socket => socket.readyState === 3))
 })
@@ -609,7 +635,7 @@ test('abort during handshake never falls back or sends a request', async () => {
   assert.equal(closed, true)
 })
 
-test('a header-only proxy prelude is not output; an unaccepted stale ID recovers once with exact input', async () => {
+test('a header-only proxy prelude streams immediately and still permits an exact stale-ID replay', async () => {
   const previous = { type: 'error', status: 400, error: { type: 'invalid_request_error',
     code: 'previous_response_not_found', message: 'Previous response was not found. Retrying the full request.' } }
   for (const type of ['codex.response.metadata', 'response.metadata']) {
@@ -617,7 +643,7 @@ test('a header-only proxy prelude is not output; an unaccepted stale ID recovers
     install(deliver(snapshot('r1', 'first')), deliver(meta, previous), deliver(snapshot('ok', 'next')))
     await run()
     const next = extend('r1', 'first')
-    assert.deepEqual(await run(next), [snapshot('ok', 'next')])
+    assert.deepEqual(await run(next), [meta, snapshot('ok', 'next')])
     assert.equal(sent.at(-2).body.previous_response_id, 'r1')
     assert.equal(sent.at(-1).body.previous_response_id, undefined)
     assert.deepEqual(sent.at(-1).body.input, next.body.input)
@@ -682,12 +708,15 @@ test('charged V2 rejection or partial events never cause a second compact reques
 
 test('a metered or partially generated failure is outside DSH default automatic retry codes', async () => {
   const usage = { input_tokens: 70000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 1 }
-  const failure = { type: 'error', status: 503, error: { code: 'server_error', message: 'unavailable' } }
+  const failure = { type: 'error', status: 503, headers: { 'retry-after': '0' }, error: { code: 'server_error', message: 'unavailable' } }
   const generate = transport => Array.fromAsync(interceptedStream(options, async () => ({ settings, transport }), {}))
-  install(deliver(failure), deliver({ ...failure, usage }),
+  install(deliver(failure), deliver(snapshot('recovered', 'ok')), deliver({ ...failure, usage }),
     deliver({ type: 'response.output_text.delta', delta: 'some' }, failure),
     deliver({ type: 'response.completed', response: { output: [], usage } }))
-  assert.equal((await generate('websocket')).at(-1).reason.failure.code, 'SERVER')
+  const recovered = await generate('websocket')
+  assert.equal(recovered.at(-1).reason.kind, 'stop')
+  assert.deepEqual(recovered.filter(c => c.type === 'block-end').map(c => c.block.text), ['ok'])
+  assert.equal(sent.length, 2)
   const metered = await generate('websocket')
   assert.equal(metered.at(-2).usage.cacheReadTokens, 0)
   assert.equal(metered.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
@@ -697,11 +726,19 @@ test('a metered or partially generated failure is outside DSH default automatic 
   assert.deepEqual(empty.map(c => c.type), ['usage', 'finish'])
   assert.equal(empty.at(-1).reason.kind, 'stop')
   assert.equal(empty[0].usage.inputTokens, 70000)
-  assert.equal(sent.length, 4)
+  assert.equal(sent.length, 5)
   globalThis.fetch = async () => Response.json({ error: failure.error, usage }, { status: 503 })
   const http = await generate('sse')
   assert.equal(http.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
   assert.equal(http.at(-2).usage.inputTokens, 70000)
+})
+
+test('partial terminal usage keeps previously reported output and timing without double billing', async () => {
+  const early = { type: 'response.in_progress', response: { usage: { output_tokens: 23 } } }
+  install(deliver(early, { ...snapshot('partial', 'ok'), usage: { input_tokens: 41 } }))
+  const chunks = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport: 'websocket' }), {}))
+  assert.deepEqual(chunks.filter(c => c.type === 'usage').map(c => c.usage), [{ inputTokens: 41, outputTokens: 23, totalTokens: 64 }])
+  assert.equal(chunks.at(-1).replayState.response.codexWsTiming.outputTokens, 23)
 })
 
 test('early usage is recovered once, terminal cumulative totals win, and regular misses are not retried', async () => {
@@ -750,9 +787,51 @@ test('errors after provider output do not cause a second attempt', async () => {
   assert.equal(sent.length, 2)
 })
 
+test('WS and local HTTP release reasoning and text deltas before the next upstream frame', async t => {
+  const reason = { type: 'response.reasoning_summary_text.delta', output_index: 0, summary_index: 0, delta: 'early' }
+  const text = { type: 'response.output_text.delta', output_index: 1, content_index: 0, delta: 'visible' }
+  const end = { type: 'response.completed', response: { id: 'done', output: [] } }
+  let send, body
+  const server = createServer(async (request, response) => {
+    let json = ''
+    for await (const chunk of request) json += chunk
+    body = JSON.parse(json)
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    send = event => {
+      response.write('data: ' + JSON.stringify(event) + '\n\n')
+      if (event === end) response.end()
+    }
+    send(reason)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => { server.closeAllConnections(); server.close() })
+  const cfg = { ...resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test' }),
+    streamMaxRetries: 0, requestMaxRetries: 0, streamIdleTimeoutMs: 1000, unboundedConnectionRetries: false }
+  for (const transport of ['sse', 'websocket']) {
+    if (transport === 'websocket') install(socket => {
+      body = sent[0].body
+      send = event => socket.message(event)
+      send(reason)
+    })
+    const stream = interceptedStream({ ...options, signal: AbortSignal.timeout(3000) }, async () => ({ settings: cfg, transport }), {})
+    const next = async () => (await stream.next()).value
+    assert.equal((await next()).blockType, 'reasoning')
+    assert.equal(body.stream, true)
+    assert.deepEqual(await next(), { type: 'reasoning-delta', index: 0, text: 'early' })
+    send(text)
+    assert.equal((await next()).blockType, 'text')
+    assert.deepEqual(await next(), { type: 'text-delta', index: 1, text: 'visible' })
+    send(end)
+    const rest = await Array.fromAsync(stream)
+    assert.deepEqual(rest.map(c => c.type), ['block-end', 'block-end', 'finish'])
+    assert.equal(rest.at(-1).reason.kind, 'stop')
+  }
+})
+
 test('SSE fallback handles split CRLF, UTF-8, multiple data lines and stops on the terminal frame', async () => {
   const terminal = snapshot('r', '中文')
-  const lines = ': keep-alive\r\n\r\ndata: {"type":"response.created",\r\ndata: "response":{"id":"r"}}\r\n\r\n' +
+  const lines = ': keep-alive\r\n\r\ndata: broken\r\n\r\ndata: {"type":"response.created",\r\ndata: "response":{"id":"r"}}\r\n\r\n' +
     'data: ' + JSON.stringify(terminal) + '\r\n\r\ndata: broken\r\n\r\n'
   let cancelled = false
   globalThis.WebSocket = class { constructor() { throw Error('no ws') } }
@@ -771,12 +850,13 @@ test('SSE fallback handles split CRLF, UTF-8, multiple data lines and stops on t
   assert.ok(cancelled)
 })
 
-test('HTTP fallback retains error facts and rejects a stalled or nonterminal SSE stream', async () => {
+test('HTTP fallback retains error facts and rejects a stalled or nonterminal SSE stream', async t => {
+  t.mock.method(performance, 'now', () => 0)
   const stream = () => Array.fromAsync(interceptedStream(options, async () => ({ settings: { ...settings, streamMaxRetries: 0 }, transport: 'sse' }), {}))
   globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'invalid key test-only' } }),
-    { status: 401, headers: { 'x-request-id': 'a', 'retry-after-ms': '12' } })
+    { status: 401, headers: { 'x-request-id': 'a', 'retry-after': '12' } })
   assert.deepEqual((await stream())[0].reason.failure, {
-    code: 'AUTH', status: 401, message: 'invalid key [redacted]', requestId: 'a', providerRetryAfterMs: 12,
+    code: 'AUTH', status: 401, message: 'invalid key [redacted]', requestId: 'a', providerRetryAfterMs: 12000,
   })
   globalThis.fetch = async () => new Response('data: [DONE]\n\n')
   assert.equal((await stream())[0].reason.failure.code, 'CODEX_RETRY_EXHAUSTED')
@@ -921,7 +1001,7 @@ test('the host warms scoped system instructions only, reuses the matching ID and
   const route = { provider: 'a', profile: {} }
   const state = { preferences: () => prefs, routes: () => [route], persistent: () => false }
   const tools = [{ name: 'tool', parameters: { type: 'object' } }, { name: 'deferred', parameters: { type: 'object' }, deferLoading: true }]
-  const cfg = { ...settings, cacheTtl: prefs.cacheTtl }
+  const cfg = { ...settings, responsesLite: true, cacheTtl: prefs.cacheTtl }
   const config = { ...selection, maxTokens: 512 }
   const services = { systemPrompt: { assemble: async ({ scope, toolSet }) => {
     assert.equal(scope, agent)
@@ -979,10 +1059,11 @@ test('WS first: prewarm contains only the prefix; routing is scoped to the tool 
   const call = { type: 'function_call', call_id: 'call', name: 'sum', arguments: '{}' }
   const result = { type: 'function_call_output', call_id: 'call', output: '42' }
   const answer = snapshot('answer', 'ok')
-  install(deliver(meta('route-A'), done('warm', [])), deliver(meta('ignored'), done('r1', [call])),
+  const confirmed = { type: 'response.output_item.done', item: call }
+  install(deliver(meta('route-A'), done('warm', [])), deliver(meta('ignored'), confirmed, done('r1', [call])),
     deliver(answer), deliver(snapshot('next', 'fine')))
   await prewarmSession(settings, { ...first, body: { ...first.body, input: [developer] } })
-  assert.deepEqual(await run(first), [meta('ignored'), done('r1', [call])])
+  assert.deepEqual(await run(first), [meta('ignored'), confirmed, done('r1', [call])])
   const follow = { ...first.body, input: [...first.body.input, call, result] }
   await run({ ...first, body: follow })
   await run({ ...first, body: { ...follow, input: [...follow.input, ...answer.response.output, ...req.body.input] } })
@@ -1010,11 +1091,12 @@ test('a recoverable stale socket reconnects with full input; the next turn conti
   const seen = []
   const first = snapshot('old', 'first')
   const second = snapshot('fresh', 'second')
-  install(deliver(first), s => { s.message({ type: 'response.created', response: { id: 'lost' } }); s.close() },
+  const created = { type: 'response.created', response: { id: 'lost' } }
+  install(deliver(first), s => { s.message(created); s.close() },
     deliver(second), deliver(snapshot('third', 'ok')))
   await run()
   const next = extend('old', 'first')
-  assert.deepEqual(await run({ ...next, onTransport: (_, path) => seen.push(path) }), [second])
+  assert.deepEqual(await run({ ...next, onTransport: (_, path) => seen.push(path) }), [created, second])
   assert.deepEqual(seen, ['ws-delta', 'ws-retry'])
   assert.equal(connections[0].readyState, 3)
   assert.deepEqual(sent[2].body.input, next.body.input)
@@ -1056,7 +1138,7 @@ test('fallback is sticky per session and route, carries turn state once and clea
 
 test('a stream idle timeout can reconnect, but an abort during retry-after never opens another socket', async () => {
   const control = new AbortController()
-  const limited = { type: 'error', status: 429, headers: { 'retry-after-ms': '60000' }, error: { code: 'rate_limit_exceeded' } }
+  const limited = { type: 'error', status: 429, headers: { 'retry-after': '60' }, error: { code: 'rate_limit_exceeded' } }
   install(() => {}, deliver(snapshot('fresh', 'ok')), s => { s.message(limited); setImmediate(() => control.abort()) })
   assert.deepEqual(await Array.fromAsync(runTransport({ ...settings, streamIdleTimeoutMs: 8 }, 'auto', req)), [snapshot('fresh', 'ok')])
   await assert.rejects(run({ ...req, signal: control.signal }), /aborted/)
@@ -1065,12 +1147,12 @@ test('a stream idle timeout can reconnect, but an abort during retry-after never
 })
 
 test('auto owns the complete retry budget; a terminal failure cannot start the DSH normal loop again', async () => {
-  const error = { type: 'error', status: 503, error: { code: 'server_error', message: 'offline' }, headers: { 'retry-after-ms': '1' } }
+  const error = { type: 'error', status: 503, error: { code: 'server_error', message: 'offline' }, headers: { 'retry-after': '0' } }
   install(...Array.from({ length: 6 }, () => deliver(error)))
   let posts = 0
   globalThis.fetch = async () => {
     posts++
-    return Response.json({ error: error.error }, { status: 503, headers: { 'retry-after-ms': '1', 'x-request-id': 'final' } })
+    return Response.json({ error: error.error }, { status: 503, headers: { 'retry-after': '0', 'x-request-id': 'final' } })
   }
   const chunks = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport: 'auto' }), {}))
   const failure = chunks.at(-1).reason.failure
@@ -1130,11 +1212,12 @@ test('a WS disconnect drops staged V2 items and usage before retrying the same t
 
 test('only a 1009 before the first WS frame switches auto directly to SSE', async () => {
   const tooLarge = s => s.dispatchEvent(Object.assign(new Event('close'), { code: 1009 }))
-  install(s => { s.message({ type: 'response.created', response: { id: 'gone' } }); tooLarge(s) },
+  const created = { type: 'response.created', response: { id: 'gone' } }
+  install(s => { s.message(created); tooLarge(s) },
     deliver(snapshot('reconnected', 'ok')), tooLarge)
   let posts = 0
   globalThis.fetch = async () => { posts++; return new Response('data: ' + JSON.stringify(snapshot('sse', 'ok')) + '\n\n') }
-  assert.deepEqual(await run(), [snapshot('reconnected', 'ok')])
+  assert.deepEqual(await run(), [created, snapshot('reconnected', 'ok')])
   assert.equal(posts, 0)
   assert.deepEqual(await run(), [snapshot('sse', 'ok')])
   assert.equal(posts, 1)
@@ -1403,6 +1486,24 @@ test('WS first: a compact retry and HTTP switch keep the exact trigger and set t
   assert.equal(sent.length, 3)
 })
 
+test('a terminal snapshot alone cannot authorize a tool on either stream transport', async () => {
+  const item = { type: 'function_call', call_id: 'c', name: 'sum', arguments: '{}' }
+  const end = { type: 'response.completed', response: { id: 'tool', output: [item] } }
+  for (const transport of ['websocket', 'sse']) {
+    for (const confirmed of [false, true]) {
+      const events = confirmed ? [{ type: 'response.output_item.done', item }, end] : [end]
+      if (transport === 'websocket') install(deliver(...events))
+      else globalThis.fetch = async () => new Response(events.map(e => 'data: ' + JSON.stringify(e) + '\n\n').join(''))
+      const chunks = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport }), {}))
+      const reason = chunks.at(-1).reason
+      const calls = chunks.filter(c => c.type === 'block-end' && c.block.type === 'tool-call')
+      assert.deepEqual(calls.map(c => c.block.id), confirmed ? ['c'] : [])
+      if (confirmed) assert.equal(reason.kind, 'tool-calls')
+      else assert.equal(reason.failure.code, 'MALFORMED_RESPONSE')
+    }
+  }
+})
+
 test('Codex thin completion keeps unindexed tool call IDs and partial_answer on the original socket', async () => {
   const tool = call_id => ({ type: 'function_call', call_id, name: 'lookup', arguments: '{}' })
   const partial = { ...snapshot('x', 'progress').response.output[0], id: 'x', phase: 'partial_answer' }
@@ -1527,10 +1628,34 @@ test('idle prewarm outlives connectTimeoutMs while foreground claims remain boun
   assert.equal(sent.at(-1).body.previous_response_id, undefined)
 })
 
+test('unconfigured model aliases stream over standard SSE without inferred request controls', async () => {
+  const config = resolveSettings({ baseURL: 'https://relay.invalid/v1', apiKey: 'test-only' })
+  assert.equal(config.transport, 'sse')
+  const posts = []
+  globalThis.fetch = async (_, init) => {
+    posts.push({ headers: init.headers, body: JSON.parse(init.body) })
+    return new Response('data: ' + JSON.stringify(snapshot('std', 'ok')) + '\n\n')
+  }
+  for (const model of ['custom', 'gpt-6.3-astra']) {
+    const chunks = await Array.fromAsync(interceptedStream({ ...options, model, maxTokens: 512, temperature: 0.1,
+      tools: [{ name: 'sum', parameters: { type: 'object' } }] }, async () => ({ settings: config, transport: config.transport }), {}))
+    assert.equal(chunks.at(-1).reason.kind, 'stop')
+    const { body, headers } = posts.at(-1)
+    assert.equal(body.model, model)
+    assert.equal(body.stream, true)
+    assert.deepEqual(body.reasoning, { summary: 'auto' })
+    assert.equal(body.tools[0].name, 'sum')
+    assert.equal(body.input.some(item => item.type === 'additional_tools'), false)
+    assert.equal(headers['x-openai-internal-codex-responses-lite'], undefined)
+    for (const key of ['max_output_tokens', 'temperature', 'text', 'stream_options']) assert.ok(!(key in body), key)
+  }
+  assert.equal(posts.length, 2)
+})
+
 test('Codex routing/exclusion headers and Responses Lite fallback negotiate once cleanly', async () => {
   const posts = []
   let remembered = false
-  const config = { ...settings, transport: 'sse', rememberStandardResponses: () => { remembered = true } }
+  const config = { ...settings, responsesLite: true, transport: 'sse', rememberStandardResponses: () => { remembered = true } }
   globalThis.fetch = async (_, init) => {
     const body = JSON.parse(init.body)
     posts.push({ headers: init.headers, body })
@@ -1571,7 +1696,7 @@ test('header-only Lite rejection retries once over HTTP without putting a Unicod
   t.after(() => server.close())
   let remembered = 0
   const config = { ...resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port + '/v1', apiKey: 'test-only' }),
-    transport: 'sse', streamMaxRetries: 0, requestMaxRetries: 0, unboundedConnectionRetries: false,
+    transport: 'sse', responsesLite: true, streamMaxRetries: 0, requestMaxRetries: 0, unboundedConnectionRetries: false,
     rememberStandardResponses: () => { remembered++ } }
   const profile = { models: [{ id: model, reasoningEfforts: false }] }
   const chunks = await Array.fromAsync(interceptedStream({ ...options, model }, async () => ({ settings: config, transport: 'sse' }), { profile }))
@@ -1594,7 +1719,7 @@ test('WS rejection of a historical namespace rebuilds paired calls without Lite 
   install(deliver({ type: 'error', status: 400, error: { message: 'Unknown parameter: input[1].namespace' } }),
     deliver(snapshot('std', 'ok')))
   const chunks = await Array.fromAsync(interceptedStream({ ...options, messages },
-    async () => ({ settings, transport: 'websocket' }), { profile: { models: [{ id: options.model, reasoningEfforts: false }] } }))
+    async () => ({ settings: { ...settings, responsesLite: true }, transport: 'websocket' }), { profile: { models: [{ id: options.model, reasoningEfforts: false }] } }))
   assert.equal(chunks.at(-1).reason.kind, 'stop')
   const calls = sent.map(({ body }) => body.input.find(item => item.type === 'function_call'))
   assert.deepEqual(calls.map(item => item.namespace), ['functions', undefined])

@@ -3,7 +3,7 @@ import type { SocketPool } from '../features/transport.ts'
 import { poolKey } from '../features/continuation.ts'
 import { resolveSettings, hasOverride } from './config.ts'
 import { eligibleProviderRoutes, type Route } from './providers.ts'
-import { record, type Preferences } from '../shared/contracts.ts'
+import { modelPreset, record, type Preferences, type ProviderState } from '../shared/contracts.ts'
 
 export function createRuntime(ctx: HostContext, config: unknown, socketPool?: SocketPool) {
   const eligibleRoutes = (): Route[] => {
@@ -61,9 +61,11 @@ export function createRuntime(ctx: HostContext, config: unknown, socketPool?: So
   const resetStandardResponses = (provider: string) => {
     for (const [key, owner] of standardResponses) if (owner === provider) standardResponses.delete(key)
   }
-  const runtime = async (route: Route, { transport, fast, cacheTtl, responsesLite }: Preferences, persistent = false, model?: string) => {
+  const runtime = async (route: Route, prefs: Preferences & Pick<ProviderState, 'modelPresets'>, persistent = false, model?: string) => {
+    const { transport, fast, cacheTtl, responsesLite } = prefs
     const provider = hasOverride(config) ? {} : await inheritedProvider(route)
-    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, cacheTtl, responsesLite, persistent, socketPool }
+    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, cacheTtl,
+      responsesLite: responsesLite === 'auto' ? undefined : responsesLite, persistent, socketPool }
     if (!model) return { settings, transport }
     // Credential, endpoint, provider and model are all part of the capability key.
     const key = poolKey(settings, undefined, route.provider, undefined, model)
@@ -71,6 +73,7 @@ export function createRuntime(ctx: HostContext, config: unknown, socketPool?: So
       transport,
       settings: {
         ...settings,
+        modelPreset: modelPreset(prefs, model),
         standardResponses: standardResponses.has(key),
         rememberStandardResponses: rememberStandard(key, route.provider),
         ...(persistent ? { localClock: localClocks.has(key), rememberLocalClock: remember(localClocks, key) } : {}),

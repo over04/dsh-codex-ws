@@ -1,6 +1,6 @@
-import type { Fields, RecoveryListener, Transport } from '../shared/contracts.ts'
-import { providerFailure, retryDelay } from './failure.ts'
-import { eventError, failureStatus, nonempty, type ResponseEvent } from './wire.ts'
+import { record, type Fields, type RecoveryListener, type Transport } from '../shared/contracts.ts'
+import { providerFailure, retryDelay, terminalProviderCode } from './failure.ts'
+import { eventError, eventUsage, failureStatus, hasResponseWork, nonempty, type ResponseEvent } from './wire.ts'
 
 type Phase = 'connect' | 'request' | 'stream'
 type ErrorDetails = { phase?: Phase; code?: string | number }
@@ -8,6 +8,9 @@ export class TransportError extends Error {
   readonly phase: Phase
   readonly code?: string | number
   status?: number
+  errorType?: string
+  detailCode?: string
+  retryAt?: number
   param?: string
   headers?: Fields
   workStarted = false
@@ -26,36 +29,90 @@ export function checkAbort(signal?: AbortSignal) {
   if (signal?.aborted) throw new TransportError('Request was aborted', { code: 'ABORTED' })
 }
 
-export function resetError(event: ResponseEvent, expired: boolean) {
-  const error = new TransportError(expired ? 'WebSocket connection expired' : 'Previous response not found', { code: 'WS_RESET' })
-  // A refused continuation is retryable even if it was wrapped in a 400.
-  error.headers = recoveryHeaders(providerFailure(event))
+// Durations inferred from a typed Responses error are not wire headers. Keep
+// one monotonic deadline across the HTTP, stream and fallback decisions.
+function captureAdvice(error: TransportError, delay: number | undefined) {
+  if (delay !== undefined) error.retryAt = performance.now() + delay
+}
+
+function remainingAdvice(error: TransportError) {
+  if (error.retryAt === undefined) return retryDelay(error.headers ?? {})
+  return Math.max(0, Math.ceil(error.retryAt - performance.now()))
+}
+
+function eventFailure(error: TransportError, event: ResponseEvent) {
+  const failure = providerFailure(event)
+  error.headers = failure.requestId ? { 'x-request-id': failure.requestId } : undefined
+  captureAdvice(error, failure.providerRetryAfterMs)
   return error
 }
 
-function recoveryHeaders(failure: ReturnType<typeof providerFailure>) {
-  return {
-    ...(failure.requestId ? { 'x-request-id': failure.requestId } : {}),
-    ...(failure.providerRetryAfterMs !== undefined ? { 'retry-after-ms': failure.providerRetryAfterMs } : {}),
-  }
+export function resetError(event: ResponseEvent, expired: boolean) {
+  const error = new TransportError(expired ? 'WebSocket connection expired' : 'Previous response not found', { code: 'WS_RESET' })
+  // A refused continuation is retryable even if it was wrapped in a 400.
+  return eventFailure(error, event)
 }
 
-// Control frames can be retried only before any model work. Preserve the same
-// status, request id and server-directed delay as the normal stream mapper.
+// HTTP and wrapped WS errors share the API bridge. A failed diagnostic-body read
+// still has its original HTTP status; it is not a successful stream that broke.
+export function httpResponseError(status: number, headers: Fields, envelope: Fields, text = '', receivedAt?: number) {
+  const detail = record(envelope.error)
+  const blocked = status === 403 && text.includes('Cloudflare') && text.includes('blocked')
+  const message = nonempty(detail.message) ?? nonempty(record(envelope.detail).message) ?? nonempty(envelope.message)
+  const error = new TransportError(message ?? (blocked ? 'Access blocked by Cloudflare' : `HTTP ${status}`), {
+    phase: 'request', code: nonempty(detail.code) ?? status,
+  })
+  error.status = status
+  error.errorType = nonempty(detail.type)
+  error.detailCode = nonempty(record(envelope.detail).code)
+  error.param = nonempty(detail.param)
+  error.headers = Object.fromEntries(Object.entries(headers).filter(([name]) =>
+    /^(?:x-(?:(?:oai-|openai-|ms-)?request-id|error-json)|request-id|retry-after)$/i.test(name)))
+  captureAdvice(error, retryDelay(headers, receivedAt))
+  error.workStarted = hasResponseWork({ ...envelope, type: 'error' })
+  error.usage = eventUsage(envelope)
+  return error
+}
+
+// Match protocol/error.rs::retry_policy after codex-api's typed error mapping.
+// A bare 401, 403, 404 or 422 is UnexpectedStatus, not a typed denial.
+function retryPolicy(error: TransportError) {
+  const { status, code } = error
+  if (status === 400 || terminalProviderCode(status, nonempty(code), error.errorType, error.headers, error.detailCode)) return 'never'
+  if (status === 429) return 'limit'
+  if (status === undefined || status === 503) {
+    if (code === 'server_is_overloaded') return 'overloaded'
+    if (code === 'policy_capacity_unavailable') return 'capacity'
+  }
+  return 'backoff'
+}
+
+// A response.failed is a stream error, not an HTTP status from a nested field.
+// Only a content filter can retry an incomplete response. The caller guards
+// committed input and output before attempting to replay provider failures.
 export function transientEvent(event: ResponseEvent) {
+  if (hasResponseWork(event)) return
+  if (event.type === 'response.incomplete') {
+    if (record(record(event.response).incomplete_details).reason === 'content_filter') {
+      return new TransportError('Response incomplete: content_filter', { code: 'content_filter' })
+    }
+    return
+  }
+  if (event.type !== 'response.failed' && event.type !== 'error') return
   const detail = eventError(event)
   const code = nonempty(detail.code) ?? nonempty(event.code)
-  const status = failureStatus(event)
-  // Explicit continuation errors require a matching request and are handled by
-  // wsAttempt. Never broaden a conflicting 4xx into an automatic replay.
+  const status = event.type === 'error' ? failureStatus(event) : undefined
+  // Only wsAttempt can prove a refused continuation belongs to this connection.
   if (code === 'previous_response_not_found' || code === 'previous_response_id_not_found' || code === 'websocket_connection_limit_reached') return
-  if (status && status < 500 && status !== 408 && status !== 429 && code !== 'websocket_message_too_large') return
-  const failure = providerFailure(event)
-  if (code !== 'websocket_message_too_large' && !['SERVER', 'TRANSPORT', 'RATE_LIMIT', 'TIMEOUT'].includes(failure.code)) return
-  const err = new TransportError(failure.message, { code: code ?? failure.code })
-  err.status = status
-  err.headers = recoveryHeaders(failure)
-  return err
+  if (event.type === 'error' && !status && code !== 'server_is_overloaded' && code !== 'policy_capacity_unavailable' &&
+      code !== 'websocket_message_too_large') return
+  const error = new TransportError(nonempty(detail.message) ?? nonempty(event.message) ?? code ?? 'response failed', { code })
+  error.status = status
+  error.errorType = nonempty(detail.type)
+  error.detailCode = nonempty(record(event.detail).code)
+  error.headers = record(event.headers)
+  if (retryPolicy(error) === 'never' && code !== 'websocket_message_too_large') return
+  return eventFailure(error, event)
 }
 
 // Only initial HTTP connection errors qualify for network waiting. A reset during
@@ -74,7 +131,7 @@ export function httpFailure(reason: string | undefined, receivedHeaders: boolean
 }
 
 function backoff(retries: number) {
-  return Math.floor(Math.min(30_000, 200 * 2 ** retries) * (0.9 + Math.random() * 0.2))
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(200 * 2 ** retries * (0.9 + Math.random() * 0.2)))
 }
 
 // Codex retries the HTTP request before handing failures to the stream loop.
@@ -82,8 +139,7 @@ function backoff(retries: number) {
 export function requestRetryDelay(error: unknown, retries: number, limit: number) {
   if (!(error instanceof TransportError) || retries >= limit || error.phase === 'stream' ||
       error.workStarted || error.code === 'ABORTED' || (error.status !== undefined && error.status < 500)) return
-  const delay = retryDelay(error.headers ?? {}) ?? backoff(retries)
-  if (delay <= 2147483647) return delay
+  return remainingAdvice(error) ?? backoff(retries)
 }
 
 // Mirror codex-rs ResponsesStreamRetryState. Stream retries and an HTTP switch
@@ -108,29 +164,30 @@ export class RetryBudget {
 
   decide(error: TransportError, warmup: boolean, waitForNetwork = false, notify?: RecoveryListener) {
     const { status, code } = error
-    if (error.workStarted || code === 'ABORTED' || (!warmup && code === 'MALFORMED_RESPONSE')) throw error
+    if (error.workStarted || error.exhausted || code === 'ABORTED' || (!warmup && code === 'MALFORMED_RESPONSE')) throw error
+    const advice = remainingAdvice(error)
+    const switchNow = !this.http && ((error.phase === 'connect' && status === 426) || code === 'websocket_message_too_large' || code === 'WS_UNAVAILABLE')
+    if (switchNow && !this.canFallback) throw error
+    if (warmup && !switchNow) return advice ?? 0
+    const policy = retryPolicy(error)
+    if (policy === 'never' && !switchNow) throw error
+    if (policy !== 'backoff' && advice === undefined && !switchNow) {
+      error.exhausted = true
+      throw error
+    }
     if (this.http && waitForNetwork && error.phase === 'connect' && status === undefined) {
       const delay = this.networkDelay
       this.networkDelay = Math.min(60_000, delay * 2)
       notify?.({ kind: 'network' })
       return delay
     }
-    const advice = retryDelay(error.headers ?? {})
-    const switchNow = !this.http && (status === 426 || code === 'websocket_message_too_large' || code === 'WS_UNAVAILABLE')
-    if (switchNow && !this.canFallback) throw error
-    // The speculative prefix did not contain a user request. Even an unsupported
-    // prewarm gets one ordinary full attempt, separately from stream retries.
-    if (advice !== undefined && advice > 2147483647) { error.exhausted = true; throw error }
-    if (warmup && !switchNow) return advice ?? 0
-    const handshake = error.phase === 'connect'
-    const retryable = status === undefined || status >= 500 || status === 408 || status === 429 ||
-      (this.canFallback && handshake && ![400, 422].includes(status))
-    if (!switchNow && !retryable) throw error
-    if (status === 429 && advice === undefined) { error.exhausted = true; throw error }
     if (!switchNow && this.retries < this.limit) {
       const delay = advice ?? backoff(this.retries)
       this.retries++
-      if (this.http || this.retries > 1 || delay >= 10_000) {
+      // Release Codex keeps the first WS retry quiet except for long, server-
+      // directed overloads and ordinary HTTP 429 RetryLimit responses.
+      const longWait = advice !== undefined && advice >= 10_000 && (policy === 'limit' || policy === 'overloaded')
+      if (this.http || this.retries > 1 || longWait) {
         notify?.({ kind: 'retry', attempt: this.retries, limit: this.limit })
       }
       return delay
@@ -147,14 +204,19 @@ export class RetryBudget {
 
 export async function waitForRetry(ms: number, signal?: AbortSignal) {
   checkAbort(signal)
-  if (ms > 0) await new Promise<void>(resolve => {
-    const timer = setTimeout(finish, ms)
-    function finish() {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', finish)
-      resolve()
-    }
-    signal?.addEventListener('abort', finish, { once: true })
-  })
-  checkAbort(signal)
+  // Node turns timers above 2^31−1 ms into 1 ms. Never shorten a server deadline.
+  while (ms > 0) {
+    const interval = Math.min(ms, 2_147_483_647)
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(finish, interval)
+      function finish() {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', finish)
+        resolve()
+      }
+      signal?.addEventListener('abort', finish, { once: true })
+    })
+    checkAbort(signal)
+    ms -= interval
+  }
 }

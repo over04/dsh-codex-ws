@@ -5,7 +5,7 @@ import { checkpointBlock, isCompaction } from './checkpoint.ts'
 import { hiddenTokens, retainedUsers, textTokens, trimToolSuffix } from './retention.ts'
 import { answerBinding, fingerprint } from './continuation.ts'
 import type { CompactionKind } from './routing.ts'
-import { providerFailure, safeMessage, usageOf } from './failure.ts'
+import { mergeUsage, providerFailure, safeMessage, usageOf } from './failure.ts'
 import { replayBlocks, timingItem } from './replay.ts'
 import { clockRejected, codexClockBody, readClock, useLocalClock } from './persistent.ts'
 import { LiteRejected, useStandardResponses } from './lite.ts'
@@ -86,7 +86,7 @@ async function v2(settings: Settings, options: GenerateOptions, request: ReturnT
       body: { ...body, input: [...input, { type: 'compaction_trigger' }] },
     })) {
       workStarted ||= hasResponseWork(event)
-      usage = eventUsage(event) ?? usage
+      usage = mergeUsage(usage, eventUsage(event))
       if (event.type === 'response.output_item.done' && isRecord(event.item)) done.push(event.item)
       const terminal = terminalType(event)
       if (!terminal) continue

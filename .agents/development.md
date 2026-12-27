@@ -8,7 +8,7 @@
 - [请求](../src/features/responses.ts)处理文件、图片、工具与推理档位。[事件映射](../src/features/mapper.ts)输出 DSH 的内容块、用量和唯一终态。[回放](../src/features/replay.ts)只从匹配的来源恢复推理密文与消息阶段。图片依赖宿主附件服务。模型仅支持文本时使用占位内容。
 - [传输](../src/features/transport.ts)在 WS 优先模式使用会话级恢复，显式 WebSocket 和 SSE 固定协议。连接按渠道、端点、凭据、会话、用途及实际握手身份隔离。完成后到达的连接级限额通知可以忽略，其他意外帧淘汰连接。
 - [Web 适配](../src/client/adapter.ts)在 `settings.models.provider-card` 插槽内取得当前行。两个版本没有独立的高级设置插槽，[界面](../src/client/index.ts)用宿主 React Portal 挂载到该行的原生折叠区（新版 FoldSection，旧版 details），跟随编辑器挂载、折叠和草稿协议；卸载断开行内观察器。
-- [状态路由](../src/host/state.ts)按提供商 ID 保存 `enabled`、协议、加速、`responsesLite`、缓存时长与远程压缩偏好。旧记录缺失 `enabled` 时按关闭处理，改变选项不会隐式开启；开启 Codex 模式后各选项默认与 Codex 0.180.0 最新 GPT 模型（`gpt-6.3-astra`）对齐（WS 优先、`responsesLite` 与 `remoteCompact` 默认开启、`fast`/`cacheTtl`/`postTurnCompactPercent`/`asyncCompact`/`steering` 默认关闭，支持显式覆盖持久化）。关闭、切换协议或切换 `responsesLite` 时按渠道清理连接和传输状态，已提交请求沿用发起时的配置。
+- [状态路由](../src/host/state.ts)按提供商保存选项。默认关闭 Codex 模式，启用后默认使用 SSE、标准 Responses、无加速、不启用远程压缩。`modelPresets` 只记录手选的非第三方预设；[能力表](../src/features/model-info.ts)不匹配模型名称。`responsesLite` 默认为 `auto`，布尔值优先于模型预设。切换预设或 Lite 会清理渠道空闲连接与协商缓存，已发出的请求不受影响。
 - [推理面板](../src/client/power.ts)通过 `conversation.input.model.options` 仅为已开启 Codex 模式的当前提供商展示。普通档位使用会话模型目录的 `select`。[滑块](../src/client/slider.ts)连续更新位置，跨档时更新预览，松手或滚轮停下后提交一次。[主题适配](../src/client/theme-bridge.ts)遵循同一条件，不修改主题文件。
 - Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[模型开关](../src/client/persistent.ts)决定面板是否显示 ∞。状态键只含会话、渠道和模型，视频和持续推理标志只用于订阅。点按 ∞ 或越过最高档按住启用，不覆盖普通档位；从 ∞ 拖回时先选档，再退出持续推理。
 - 持续推理优先使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，不作为本地工具执行。
@@ -17,7 +17,7 @@
 
 ## 视频输入
 
-- 模型的 `videoModels` 选择只写插件状态，不把 `video` 写入 DSH 的文本、图片枚举。`officialVideo` 根据实际接口动态派生。会话 `sendSession` 在提交前检查视频，返回原生失败结果，不消费草稿。桌面端将选中的视频转为浏览器 File，避免走通用文件的路径引用分支。
+- 模型的 `videoModels` 选择只写插件状态，不把 `video` 写入 DSH 的文本、图片枚举。视频默认关闭，仅按渠道与模型的手动选择启用。会话 `sendSession` 在提交前检查视频，返回原生失败结果，不消费草稿。桌面端将选中的视频转为浏览器 File，避免走通用文件的路径引用分支。
 - [视频类型](../src/shared/contracts.ts)按 Codex CLI `codex-rs/tui/src/sidebar_file.rs` 的视频扩展名识别文件。该表供侧栏打开文件使用；CLI 的 `InputModality` 只列文本、图片与音频。视频分析沿用 Responses 的托管读取协议。
 - [视频上传](../src/features/video.ts)读取宿主验证过的 `readFileStream`，只向与 `/responses` 同级的 `/files` 发送一次请求，保留渠道路径前缀。上游文件 ID 与到期时间按渠道、凭据、会话和内容隔离。辅助请求、工具结果、普通路径引用不触发视频上传。
 - [视频回放](../src/host/video-playback.ts)只接受已提交的会话消息与视频序号，使用原生附件服务的路径，在认证路由上提供 Range。客户端复用输入栏与消息来源插槽，片段列表从会话回放状态读取，不持久化帧或音频。
@@ -29,7 +29,7 @@
 
 - [握手](../src/features/handshake.ts)按同步构造的 Undici 请求对象关联状态、服务端等待时间、请求 ID 和连接错误码；成功握手兼容两种协商上限事件。所有监听器在建连完成、失败或取消时释放。
 - [轮次路由](../src/features/routing.ts)按 `agents.turnBoundaryOf(session).openTurnStartSeq` 区分用户和后台触发的真实轮次，缺失宿主投影时使用最后一条直接用户消息的 ID，分离可变元数据和可续接的规范输入。同一轮自动压缩和轮末自动压缩（`post_turn`）只推进 `window_number` 与 UUID 格式的 `context_window_id`，复用 `turn_id` 和首次有效的 `x-codex-turn-state`，实际换轮才切换路由。手动压缩单独路由。窗口号随检查点持久化，冷恢复、回滚和重复密文均以会话中的窗口为准。请求头附带 `x-codex-exclude` 和 `x-codex-exclude-stream-fields`；只在提示值可安全写入请求头时发送 `x-codex-routing-hint`，正文保留原模型 ID。
-- [Responses Lite](../src/features/lite.ts) 对渠道内所有模型默认开启，支持 `additional_tools`、增量 `tool-addition`、稳定内容哈希 `id`、`reasoning.context: "all_turns"` 和 `function_call.namespace`。只有在没有输出或用量且上游明确拒绝 Lite 时才重建为标准请求，包括仅携带 Lite 请求头或 WS 元数据的情况。标准格式不发送普通历史或检查点中的 `namespace`。按来源、端点、凭据、提供商和模型记忆回退结果；只有切换 `responsesLite` 才清除该提供商的记忆。
+- [Responses Lite](../src/features/lite.ts) 默认跟随预设，支持 `additional_tools`、增量 `tool-addition`、稳定内容哈希 `id`、`reasoning.context: "all_turns"` 和 `function_call.namespace`。只有在没有输出或用量且上游明确拒绝 Lite 时才重建为标准请求，包括仅携带 Lite 请求头或 WS 元数据的情况。标准格式不发送普通历史或检查点中的 `namespace`。按来源、端点、凭据、提供商和模型记忆回退结果；切换 `responsesLite` 或预设会清除该提供商的记忆。
 - [启动预热](../src/host/prewarm.ts)按 [Codex 0.180.0](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/startup_prewarm.rs) 的前台抢占时序执行。仅新建或清空后空闲的 Agent（含首轮前切模重热）、WS 优先、具有提示缓存标识的普通模式会话参与；`prewarm: false` 关闭。就绪请求不串行补发预热。工具与 `projectOptions` 一致地移除 `deferLoading`，由宿主的作用域组装，不提交会话事件；预热只发送开发者前缀和工具声明。握手受 `connectTimeoutMs` 限制，空闲预热允许完成大前缀预填充，前台抢占时等待上限仍按起算时刻受 `connectTimeoutMs` 约束；发送前有输入则交出连接，发送后等候完成，仅在同连接、配置及前缀均匹配时复用响应 ID。热重载、历史恢复、辅助任务和重连不补预热。
 - [重试](../src/features/recovery.ts)以一次流为单位：`streamMaxRetries` 默认 5，连接超时 15 秒，流空闲超时 300 秒；优先取 Retry-After，否则从 200 毫秒开始指数退避并加 ±10% 抖动。WS 优先在 HTTP 426、超出协商帧长、首帧前以 1009 关闭或重试耗尽时切换到 SSE。握手 426 禁用当前客户端的 WS；其他回退在 max(5 分钟, Retry-After) 后由新前台请求重探，旧一代连接不能回池。HTTP 接手后使用新的流重试预算。最终预算耗尽使用 `CODEX_RETRY_EXHAUSTED`，避免叠加 DSH 默认重试。
 - [运行实例](../src/host/lifecycle.ts)按 Agent 归属连接和降级状态。`agent/disposed` 中止请求并清理本实例，原会话重新加载时保留缓存身份、重新允许 WS。热重载按 Agent 对象验证，避免旧实例释放误伤新客户端。

@@ -25,6 +25,11 @@ export function withPending(body: CreateBody, pending: QueuedSteer, source?: Ste
 
 const boundaries = new WeakSet<object>()
 export const isBoundary = (event: Fields) => boundaries.has(event)
+export function followUpBoundary(event: ResponseEvent): ResponseEvent {
+  const boundary = { ...event, type: 'codex-ws/follow-up' }
+  boundaries.add(boundary)
+  return boundary
+}
 const fallbacks = new WeakMap<object, 'completed' | 'steered'>()
 export const steerFallback = (event: Fields) => fallbacks.get(event)
 const failedHandoffs = new WeakMap<object, ResponseEvent>()

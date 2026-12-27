@@ -39,11 +39,6 @@ function readSelection(snapshot: unknown, choice: Choice, zh: boolean) {
     busy: !!state.pending || state.status === 'selecting' || state.routable === false }
 }
 
-// Preserve custom display names. Only humanize mechanical GPT slugs, never infer support.
-function shortName(name: string) {
-  return /^gpt-\d/i.test(name) ? name.slice(4).replace(/-([a-z\d])/gi, (_, ch: string) => ' ' + ch.toUpperCase()) : name
-}
-
 // Native DSH places the options slot next to its own Model and Effort rows. Only
 // fold that known pair, never a third-party list. Keep the real model navigation.
 function nativePicker(root: HTMLElement) {
@@ -213,7 +208,7 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     h('div', { className: 'cw-title', 'aria-live': 'polite', title: label }, h('span', { key: label }, label)),
     h(open ? 'button' : 'div', { className: 'cw-model', title: name,
       ...(open ? { type: 'button', role: 'menuitem', 'aria-label': title, disabled: locked || pending, onClick: open } : {}),
-    }, h('span', null, shortName(name)),
+    }, h('span', null, name),
     open && icon('M9 5l7 7-7 7', 10, 2.5)),
     fixed || (locked && !busy)
       ? h('span', { className: 'cw-lock', role: 'img', title: lock, 'aria-label': lock },

@@ -38,6 +38,7 @@ const send = (...events) => socket => {
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] })
 const message = text => ({ type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text }] })
 const completed = (id, output) => ({ type: 'response.completed', response: { id, status: 'completed', output } })
+const confirmed = (id, output) => [...output.map((item, output_index) => ({ type: 'response.output_item.done', output_index, item })), completed(id, output)]
 const tools = [{ name: 'add', description: 'example', parameters: { type: 'object', properties: {} } }]
 const disposers = []
 const agents = new Map()
@@ -81,7 +82,7 @@ try {
     return res.body
   }
   const mode = async enabled => {
-    const body = await configure({ enabled })
+    const body = await configure({ enabled, responsesLite: true })
     assert.equal(body.providers.find(row => row.provider === provider).enabled, enabled)
   }
   const bypass = () => ctx.waterfall('llm/stream', { provider, model, messages: [] }, () => 'native')
@@ -125,12 +126,12 @@ try {
   assert.equal(headers['thread-id'], headers['session-id'])
   assert.equal(body.prompt_cache_key, headers['session-id'])
   assert.equal(body.type, 'response.create')
-  assert.equal(body.max_output_tokens, 256)
+  assert.equal(body.max_output_tokens, undefined)
   assert.equal(body.store, false)
   assert.equal(body.model, model)
   assert.equal(body.tools, undefined)
   assert.equal(body.input[0].tools[0].tools[0].name, 'add')
-  assert.equal(body.stream, undefined)
+  assert.equal(body.stream, true)
   assert.equal(body.background, undefined)
   messages.push(first.message({ provider, model, replayState: first.replayState }))
   messages.push(createToolResultMessage({ callId: first.blocks()[1].id, content: user('3').content, isError: false }))
@@ -165,8 +166,8 @@ try {
   assert.equal(requests[4].headers['session-id'], headers['session-id'])
 
   key = 'rotated-test-key'
-  actions.push(socket => socket.send(Buffer.from(JSON.stringify(completed('binary', [message('binary')])))))
-  assert.equal((await run(messages)).blocks()[0].text, 'binary')
+  actions.push(send(completed('rotated', [message('rotated')])))
+  assert.equal((await run(messages)).blocks()[0].text, 'rotated')
   assert.notEqual(requests[5].socket, requests[4].socket)
   assert.equal(requests[5].headers.authorization, 'Bearer rotated-test-key')
   assert.equal(requests[5].body.previous_response_id, undefined)
@@ -228,7 +229,7 @@ try {
     { type: 'clock_call_output', id: 'co', call_id: 'time', output: '2026-12-07T14:20:00Z' }]
   const persistentInput = [{ ...user('rules'), role: 'system' }, user('work')]
   const scope = { sessionId: persistent.sessionId, reasoningEffort: 'high' }
-  actions.push(send(completed('persistent-call', [...clock, reasoning, call])))
+  actions.push(send(...confirmed('persistent-call', [...clock, reasoning, call])))
   const timed = await run(persistentInput, scope)
   assert.equal(timed.finish.kind, 'tool-calls')
   assert.equal(requests.at(-1).body.generate, undefined)
@@ -253,7 +254,7 @@ try {
   assert.equal(charged.finish.kind, 'error')
   assert.ok(requests.at(-1).body.input[0].tools.some(tool => tool.type === 'clock'))
   const beforeClock = requests.length
-  actions.push(send(rejected), send(completed('local-call', [reasoning, call])))
+  actions.push(send(rejected), send(...confirmed('local-call', [reasoning, call])))
   const local = await run(localInput, scope)
   assert.equal(local.finish.kind, 'tool-calls')
   assert.equal(requests.length, beforeClock + 2)
@@ -412,7 +413,7 @@ try {
   }
   update = newUpdate()
   queued.push(update)
-  actions.push(send(created('origin')), send(accepted, completed('origin', [call]), { type: 'response.steer.pending', steer }))
+  actions.push(send(created('origin')), send(accepted, ...confirmed('origin', [call]), { type: 'response.steer.pending', steer }))
   const waiting = await run(baseInput, steerOptions)
   assert.equal(waiting.finish.kind, 'tool-calls')
   const continued = [...baseInput, waiting.message({ provider, model, replayState: waiting.replayState }),

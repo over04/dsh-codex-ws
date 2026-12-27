@@ -28,6 +28,32 @@ const output = { id: 'msg_test', type: 'message', role: 'assistant', status: 'co
 const completed = (id, items) => ({ type: 'response.completed', response: { id, status: 'completed', output: items } })
 const answer = [{ type: 'response.created', response: { id: 'resp_test' } },
   { type: 'response.output_item.done', item: output, output_index: 0 }, completed('resp_test', [output])]
+const multi = ['partial', 'interrupted', 'messages']
+function replyItems(id, text, phase) {
+  const item = { ...output, id, phase, content: [{ type: 'output_text', text, annotations: [] }] }
+  return [{ type: 'response.output_item.added', item: { ...item, status: 'in_progress', content: [] } },
+    ...Array.from(text, delta => ({ type: 'response.output_text.delta', delta })),
+    { type: 'response.output_item.done', item }]
+}
+function segment(client, frame, info) {
+  compactTurn ??= info.turn_id
+  assert.equal(info.turn_id, compactTurn)
+  const follow = frame.previous_response_id === 'stage'
+  if (follow) assert.deepEqual(frame.input, [])
+  else assert.ok(JSON.stringify(frame.input).includes('CHECK_LOCAL_ONLY'))
+  record(follow ? 'empty-suffix' : frame.previous_response_id === 'resp_warm' ? 'delta' : 'full')
+  const resume = !follow && scenario !== 'messages'
+  const id = resume ? 'stage' : 'resp_test'
+  const events = [{ type: 'response.created', response: { id } }]
+  if (!follow) events.push(...replyItems('a', 'stage', resume ? 'partial_answer' : 'commentary'))
+  if (!resume) events.push(...replyItems('b', 'OK', 'final_answer'))
+  const usage = { input_tokens: 10, output_tokens: 2, total_tokens: 12 }
+  events.push(resume && scenario === 'interrupted' ? { type: 'response.incomplete',
+    response: { id, usage, status: 'incomplete', incomplete_details: { reason: 'interrupted' } } }
+    : { type: 'response.completed', response: { id, usage, status: 'completed', end_turn: !resume } })
+  for (const event of events) client.send(JSON.stringify(event))
+}
+
 // Codex 0.180.0 core/tests/suite/compact_remote.rs: mid-turn V2 on one WS.
 // Return a different routing header at every step: only the first one should stick.
 const routeHeader = 'x-codex-turn-state'
@@ -76,6 +102,7 @@ const server = createServer(async (req, res) => {
   for await (const chunk of req) raw += chunk
   const body = JSON.parse(raw)
   assert.equal(body.stream, true)
+  assert.deepEqual(Object.keys(body).slice(0, 2), ['model', 'stream'])
   assert.equal(body.previous_response_id, undefined)
   assert.equal(body.generate, undefined)
   assert.ok(raw.includes('CHECK_LOCAL_ONLY'))
@@ -84,7 +111,7 @@ const server = createServer(async (req, res) => {
   if (scenario === 'offline') assert.ok(performance.now() - restoredAt >= 4700, 'wait for first 5s network delay')
   if (scenario === 'http-retry' && ++posts < 3) {
     record('SSE:503')
-    return res.writeHead(503, { 'retry-after-ms': '1' }).end()
+    return res.writeHead(503, { 'retry-after': '0' }).end()
   }
   record('SSE')
   res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -112,6 +139,7 @@ server.on('upgrade', (req, socket, head) => {
       assert.equal(frame.type, 'response.create')
       assert.equal(typeof frame.client_metadata?.['x-codex-ws-stream-request-start-ms'], 'string')
       assert.equal(frame.stream, true)
+      assert.deepEqual(Object.keys(frame).slice(0, 3), ['type', 'model', 'stream'])
       const metadata = frame.client_metadata
       assert.equal(metadata.session_id, req.headers['session-id'])
       assert.equal(metadata.thread_id, req.headers['thread-id'])
@@ -129,6 +157,7 @@ server.on('upgrade', (req, socket, head) => {
         client.send(JSON.stringify(completed('resp_warm', [])))
         return
       }
+      if (multi.includes(scenario)) return segment(client, frame, info)
       assert.ok(raw.toString().includes('CHECK_LOCAL_ONLY'))
       record(frame.previous_response_id === 'resp_warm' ? 'delta' : 'full')
       if (scenario === 'disconnect') return client.terminate()
@@ -136,7 +165,7 @@ server.on('upgrade', (req, socket, head) => {
       if (scenario === 'close-size') { client.close(1009); return }
       if (handshakes === 1 && ((scenario === 'lost-id' && frame.previous_response_id) || scenario === 'expired')) {
         const code = scenario === 'lost-id' ? 'previous_response_not_found' : 'websocket_connection_limit_reached'
-        client.send(JSON.stringify({ type: 'error', status: 400, error: { code }, headers: { 'retry-after-ms': '2' } }))
+        client.send(JSON.stringify({ type: 'error', status: 400, error: { code }, headers: { 'retry-after': '0' } }))
         return
       }
       for (const event of answer) client.send(JSON.stringify(event))
@@ -209,8 +238,21 @@ async function compactPlugin(settings) {
 async function plugin(prewarm = false) {
   const sockets = mountSocketPool()
   try {
-    const settings = { ...resolveSettings({ baseURL, apiKey: 'local-fixture', prewarm, streamMaxRetries: 2, requestMaxRetries: requestRetries() }), socketPool: sockets.pool }
+    const settings = { ...resolveSettings({ baseURL, transport: 'auto', apiKey: 'local-fixture', prewarm, streamMaxRetries: 2, requestMaxRetries: requestRetries() }), socketPool: sockets.pool }
     if (scenario === 'compact') return await compactPlugin({ ...settings, transport: 'auto' })
+    if (multi.includes(scenario)) {
+      const base = { sessionId: 'local', provider: 'test', model: 'gpt-5.4', signal: AbortSignal.timeout(15000) }
+      const messages = [{ role: 'system', content: [{ type: 'text', text: 'prefix' }] }]
+      await prewarmSession(settings, { ...base, ...buildCreateBody(settings, { ...base, messages }, { transport: 'auto' }) })
+      messages.push({ role: 'user', content: [{ type: 'text', text: prompt }] })
+      const chunks = await Array.fromAsync(interceptedStream({ ...base, messages },
+        async () => ({ settings, transport: 'auto' }), {}, undefined, undefined, 'turn'))
+      assert.equal(chunks.at(-1).reason.kind, 'stop', JSON.stringify(chunks.at(-1)))
+      assert.equal(chunks.filter(c => c.type === 'finish').length, 1)
+      assert.deepEqual(chunks.filter(c => c.type === 'text-delta').map(c => c.text), [...'stageOK'])
+      assert.deepEqual(chunks.filter(c => c.type === 'usage').map(c => c.usage.totalTokens), [scenario === 'messages' ? 12 : 24])
+      return
+    }
     const startup = { sessionId: 'local', provider: 'test', requestId: 'offline', signal: AbortSignal.timeout(15000),
       body: { model: 'gpt-5.4', prompt_cache_key: promptCacheKey('local', undefined, 'test'),
         input: [{ role: 'developer', content: 'Local test' }] } }
@@ -224,6 +266,9 @@ async function plugin(prewarm = false) {
 // The startup worker can prewarm before the first user turn, or cede the socket to it.
 // Verify both separately against fixed expectations, then compare the matching full trace.
 const cold = {
+  partial: ['WS:101', 'full', 'empty-suffix'],
+  interrupted: ['WS:101', 'full', 'empty-suffix'],
+  messages: ['WS:101', 'full'],
   compact: ['WS:101', 'turn:0:-:full', 'compaction:0:route-0:resp_0', 'turn:1:route-0:full', 'turn:1:route-0:resp_2'],
   normal: ['WS:101', 'full'],
   disconnect: ['WS:101', 'full', 'WS:101', 'full', 'WS:101', 'full', 'SSE'],
@@ -233,6 +278,9 @@ const cold = {
   expired: ['WS:101', 'full', 'WS:101', 'full'],
 }
 const fixtures = {
+  partial: ['WS:101', 'warm', 'delta', 'empty-suffix'],
+  interrupted: ['WS:101', 'warm', 'delta', 'empty-suffix'],
+  messages: ['WS:101', 'warm', 'delta'],
   compact: ['WS:101', 'warm', 'turn:0:-:resp_warm', 'compaction:0:route-0:resp_0', 'turn:1:route-0:full', 'turn:1:route-0:resp_2'],
   offline: ['wait', 'SSE'],
   'http-retry': ['WS:426', 'SSE:503', 'SSE:503', 'SSE'],
@@ -262,6 +310,7 @@ try {
   if (reference) console.log((await execute('codex', ['--version'])).stdout.trim())
   for (const [name, expected] of Object.entries(fixtures)) {
     scenario = name
+    if (process.env.CODEX_CASES && !process.env.CODEX_CASES.split(',').includes(name)) continue
     const immediate = await trace(plugin)
     assert.deepEqual(immediate, cold[name] ?? expected, name + ' ready input')
     const warmed = cold[name] ? await trace(() => plugin(true)) : immediate

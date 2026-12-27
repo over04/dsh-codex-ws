@@ -31,7 +31,7 @@ export function apply(ctx: HostContext, config: unknown) {
   registerVideoPlayback(ctx, lifetime.signal, provider => preferences(provider).enabled && routes().some(r => r.provider === provider))
   const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
   ctx.effect(() => state.onChange((provider, previous, next) => {
-    if (previous.responsesLite !== next.responsesLite) resetStandardResponses(provider)
+    if (previous.responsesLite !== next.responsesLite || previous.modelPresets !== next.modelPresets) resetStandardResponses(provider)
   }), 'codex-ws: reset fallback when Responses Lite changes')
   const { routes, preferences, observe } = state
   const clientFor = bindClients(ctx, sockets.pool, lifetime.signal, state.resetSession,
@@ -89,10 +89,10 @@ export function apply(ctx: HostContext, config: unknown) {
     const { signal, turnKey } = clientFor(options.sessionId, options.signal)
     const persistent = !options.purpose && state.persistent(route, options.sessionId, model)
     return interceptedStream({ ...options, signal }, () => runtime(route, settings, persistent, model),
-      projection(route, model, signal), settings.transport !== 'websocket' ? observe(options) : undefined,
+      projection(route, model, signal), observe(options),
       !options.purpose && options.sessionId ? state.video(options.sessionId, provider, model) : undefined, turnKey,
       settings.remoteCompact && settings.asyncCompact && !options.purpose
         ? (config, pin) => prepare(options, route, settings, config, pin) : undefined,
-      steering({ ...options, signal }, settings))
+      steering({ ...options, signal }, settings), options.signal)
   })
 }

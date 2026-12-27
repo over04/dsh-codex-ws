@@ -38,22 +38,27 @@ test('Undici handshake failures preserve their own status, retry hint and reques
   }
 })
 
-test('fixed WS retries a transient handshake but stops at an explicit authentication rejection', async t => {
+test('fixed WS counts unexpected handshake statuses against the stream budget but stops on typed runtime denials', async t => {
   const server = createServer()
-  let attempts = 0
+  const denial = Buffer.from(JSON.stringify({ error: { code: 'runtime_instance_revoked' } })).toString('base64')
+  let attempts = 0, revoked = false
   server.on('upgrade', (_, socket) => {
     const status = ++attempts === 1 ? '503 Unavailable' : '401 Unauthorized'
-    socket.end(`HTTP/1.1 ${status}\r\nRetry-After-Ms: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
+    const extra = revoked ? 'X-Error-Json: ' + denial + '\r\n' : ''
+    socket.end(`HTTP/1.1 ${status}\r\n${extra}Retry-After: 0\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => { closeIdleSockets(); server.close() })
-  const settings = resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test' })
-  const result = await Array.fromAsync(interceptedStream({ provider: 'local', model: 'model', messages: [],
-    signal: AbortSignal.timeout(2500) }, async () => ({ settings, transport: 'websocket' }), {}))
-  assert.equal(attempts, 2)
-  assert.equal(result.at(-1).reason.failure.code, 'AUTH')
-  assert.equal(result.at(-1).reason.failure.status, 401)
+  const settings = resolveSettings({ baseURL: 'http://127.0.0.1:' + server.address().port, apiKey: 'local-test', streamMaxRetries: 2 })
+  for (revoked of [false, true]) {
+    const before = attempts
+    const result = await Array.fromAsync(interceptedStream({ provider: 'local', model: 'model', messages: [],
+      signal: AbortSignal.timeout(2500) }, async () => ({ settings, transport: 'websocket' }), {}))
+    assert.equal(attempts - before, revoked ? 1 : 3)
+    assert.equal(result.at(-1).reason.failure.code, 'AUTH')
+    assert.equal(result.at(-1).reason.failure.status, 401)
+  }
 })
 
 test('a terminal handshake refusal reaches DSH with no HTTP replay and no blank message', async t => {

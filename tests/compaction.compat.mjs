@@ -147,7 +147,7 @@ function finishTool(session, pending = false) {
   session.append('step/end', step)
 }
 async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent, asyncCompact = false, asyncCompactPercent) {
-  const data = JSON.stringify({ provider: 'relay', enabled, transport, remoteCompact, postTurnCompactPercent, asyncCompact, asyncCompactPercent })
+  const data = JSON.stringify({ provider: 'relay', enabled, transport, responsesLite: true, remoteCompact, postTurnCompactPercent, asyncCompact, asyncCompactPercent })
   const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
   await handler({ method: 'POST', on(name, fn) {
     if (name === 'data') fn(Buffer.from(data))
@@ -155,7 +155,7 @@ async function enable(remoteCompact, transport = 'sse', enabled = true, postTurn
   } }, res)
   assert.equal(res.statusCode, 200, JSON.stringify(res.body))
   assert.equal(res.body.providers.find(p => p.provider === 'relay').remoteCompact, remoteCompact)
-  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, true)
+  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, false)
   assert.equal(res.body.providers.find(p => p.provider === 'other-relay').postTurnCompactPercent, undefined)
   assert.equal(res.body.providers.find(p => p.provider === 'other-relay').asyncCompact, undefined)
 }
@@ -203,8 +203,8 @@ try {
   const manualMeta = JSON.parse(requests[0].body.client_metadata['x-codex-turn-metadata'])
   assert.deepEqual(manualMeta.compaction, { trigger: 'manual', reason: 'user_requested',
     implementation: 'responses_compaction_v2', phase: 'standalone_turn', strategy: 'memento' })
-  assert.equal(requests[0].body.max_output_tokens, config.maxTokens)
-  assert.equal(requests[0].body.temperature, config.temperature)
+  assert.equal(requests[0].body.max_output_tokens, undefined)
+  assert.equal(requests[0].body.temperature, undefined)
   assert.deepEqual([requests[0].session, requests[0].thread], [thread, thread])
   const { session } = manual
   const messages = JSON.parse(JSON.stringify(session.surface.nodes.map(i => deriveEventMessage(session.eventAt(i)))))
@@ -380,6 +380,7 @@ try {
       if (frame.client_metadata) socket.send(JSON.stringify({ type: 'response.metadata',
         headers: { 'x-codex-turn-state': 'route-' + frames.length } }))
       socket.send(JSON.stringify({ type: 'response.created', response: { id: event.response.id } }))
+      event.response.output.forEach((item, output_index) => socket.send(JSON.stringify({ type: 'response.output_item.done', output_index, item })))
       socket.send(JSON.stringify(event))
     })
   })
@@ -423,9 +424,9 @@ try {
     const coldPath = includesAnswer ? 'ws-new' : 'ws-restored'
     assert.equal(result.summary[0].codexWs.requestPath, cold ? coldPath : 'ws-delta')
     const trigger = { type: 'compaction_trigger' }
-    const { client_metadata, stream: streaming, ...triggerBody } = frames.at(-1)
+    const { client_metadata, ...triggerBody } = frames.at(-1)
     const { client_metadata: _bcm, ...beforeBase } = before
-    assert.equal(streaming, true)
+    assert.equal(triggerBody.stream, true)
     assert.equal(JSON.parse(client_metadata['x-codex-turn-metadata']).compaction.phase, 'standalone_turn')
     assert.deepEqual(triggerBody, cold ? { ...beforeBase, input: [...before.input, ...output, trigger] }
       : { ...beforeBase, input: [trigger], previous_response_id: 'reply-1' })

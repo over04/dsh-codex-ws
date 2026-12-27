@@ -9,6 +9,17 @@ export interface ResponseEvent extends Fields {
   type: string
 }
 
+// Gateways read these routing fields before potentially multi-megabyte input.
+export function serializeRequest(body: CreateBody, websocket: boolean) {
+  const { model, service_tier, previous_response_id, input, stream, type, ...rest } = body
+  return JSON.stringify({
+    ...(websocket ? { type: 'response.create' } : {}),
+    model, stream: true, service_tier,
+    ...(websocket ? { previous_response_id } : {}),
+    input, ...rest,
+  })
+}
+
 export function parseEvent(text: string): ResponseEvent {
   const data: unknown = JSON.parse(text)
   if (!isRecord(data) || typeof data.type !== 'string' || !data.type) throw Error('missing Responses event type')
@@ -65,7 +76,9 @@ export const isLifecycle = (type: string) => type === 'response.created' || type
 export function hasResponseWork(event: ResponseEvent) {
   const response = record(event.response)
   if (hasPayload(event) || hasPayload(response) || hasPayload(record(event.error)) || hasPayload(record(response.error))) return true
+  if (event.type === 'responsesapi.websocket_timing' || event.safety_buffering != null) return false
   if (isResponseMetadata(event.type)) {
+    if (['safety_buffering', 'safety_buffering_released'].includes(String(record(event.metadata).type))) return false
     return !isRecord(event.headers) || Object.keys(event).some(key => !['type', 'headers', 'sequence_number', 'response_id', 'stream_id'].includes(key))
   }
   return !isRateLimit(event.type) && !isLifecycle(event.type) && !terminalType(event)

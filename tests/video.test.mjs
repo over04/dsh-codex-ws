@@ -20,7 +20,7 @@ const file = { type: 'file', attachment: ref }
 const text = { type: 'text', text: 'look' }
 const video = { type: 'input_video_reference', execution: 'server', file_id: 'file-demo' }
 
-test('official defaults and explicit choices are isolated by provider and model and survive reload', async t => {
+test('video is opt-in even for official names; explicit choices are isolated by provider and model and survive reload', async t => {
   const home = process.env.DSH_HOME
   const dir = mkdtempSync(join(tmpdir(), 'dsh-video-'))
   process.env.DSH_HOME = dir
@@ -48,7 +48,7 @@ test('official defaults and explicit choices are isolated by provider and model 
   await save({ model, allowVideo: true }, 409)
   await save({ provider: 'official', enabled: true })
   await save({ enabled: true })
-  assert.equal(enabled(0), true)
+  assert.equal(enabled(0), false)
   assert.equal(enabled(0, 'different'), false)
   assert.equal(enabled(1), false)
   await save({ model: 'not-saved', allowVideo: true }, 409)
@@ -149,7 +149,7 @@ test('only direct user attachments are video inputs; mixed order and hosted tool
   const projected = await projectOptions(options, projection, settings)
   assert.equal(reads, 2)
   for (const transport of ['websocket', 'sse']) {
-    const { body } = buildCreateBody({ verbosity: '', persistent: true }, projected, { transport })
+    const { body } = buildCreateBody({ verbosity: '', persistent: true, responsesLite: true }, projected, { transport })
     assert.equal(body.tools, undefined)
     assert.deepEqual(body.input[0], { type: 'additional_tools', role: 'developer',
       tools: [{ type: 'clock' }, { type: 'video_read', execution: 'server' }] })

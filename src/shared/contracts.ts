@@ -27,7 +27,11 @@ export function isCacheTtl(value: unknown): value is CacheTtl {
   return CACHE_TTLS.some(ttl => ttl === value)
 }
 
-export type RecoveryNotice = { kind: 'network' | 'fallback' } | { kind: 'retry'; attempt: number; limit: number }
+export interface ResponseTiming {
+  elapsedMs: number; firstMs?: number; outputTokens?: number; generationMs?: number; engineFirstMs?: number
+}
+export type TimingListener = (timing: ResponseTiming | null) => void
+export type RecoveryNotice = { kind: 'network' | 'fallback' | 'buffering' } | { kind: 'retry'; attempt: number; limit: number }
 export type RecoveryListener = (notice: RecoveryNotice | null) => void
 
 export interface Preferences {
@@ -36,7 +40,7 @@ export interface Preferences {
   transport: Transport
   fast: FastMode
   remoteCompact: boolean
-  responsesLite: boolean
+  responsesLite: boolean | 'auto'
   asyncCompact?: boolean
   asyncCompactPercent?: number
   steering?: boolean
@@ -51,24 +55,35 @@ export function isAsyncCompactPercent(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100
 }
 
+export const MODEL_PRESETS = ['third-party', 'standard', 'lite-low', 'lite-medium', 'lite-low-basic', 'lite-detailed'] as const
+export type ModelPreset = typeof MODEL_PRESETS[number]
+export function isModelPreset(value: unknown): value is ModelPreset {
+  return MODEL_PRESETS.some(preset => value === preset)
+}
+
+export function modelPreset(row: Pick<ProviderState, 'modelPresets'> | undefined, model: string): ModelPreset {
+  const entries = row?.modelPresets
+  return entries && Object.hasOwn(entries, model) && isModelPreset(entries[model]) ? entries[model] : 'third-party'
+}
+
 export interface ProviderState extends Preferences {
+  modelPresets?: Record<string, ModelPreset>
   provider: string
   /** Opt-in only. Older settings and an empty set both mean no model is allowed. */
   persistentModels?: string[]
-  /** Explicit per-model choices. The routing-derived default never goes on disk. */
+  /** Model input capabilities are opt-in, independent of the model name and URL. */
   videoModels?: Record<string, boolean>
-  officialVideo?: true
   /** Derived from the active channel, never persisted as a preference. */
   cacheDisabled?: true
 }
 
-export type PreferencePatch = Partial<Preferences> |
+export type PreferencePatch = (Partial<Preferences> & { resetModelPresets?: true }) |
+  { model: string; modelPreset: ModelPreset } |
   { model: string; allowPersistent: boolean } | { model: string; allowVideo: boolean }
 
 export function allowsVideo(row: ProviderState | undefined, model: string): boolean {
-  if (!row?.enabled || !validId(model)) return false
-  if (row.videoModels && Object.hasOwn(row.videoModels, model)) return row.videoModels[model] === true
-  return row.officialVideo === true && model === 'gpt-6.3-astra'
+  return !!row?.enabled && validId(model) && !!row.videoModels &&
+    Object.hasOwn(row.videoModels, model) && row.videoModels[model] === true
 }
 
 export const VIDEO_MAX_BYTES = 512 * 1024 ** 2
@@ -110,11 +125,12 @@ export function isProviderState(value: unknown): value is ProviderState {
     (value.steering === undefined || typeof value.steering === 'boolean') &&
     (value.postTurnCompactPercent === undefined || isPostTurnPercent(value.postTurnCompactPercent)) &&
     (value.cacheTtl === undefined || isCacheTtl(value.cacheTtl)) &&
-    (value.officialVideo === undefined || value.officialVideo === true) &&
+    (value.modelPresets === undefined || (isRecord(value.modelPresets) &&
+      Object.entries(value.modelPresets).every(([key, preset]) => validId(key) && isModelPreset(preset)))) &&
     (value.cacheDisabled === undefined || value.cacheDisabled === true) &&
     (value.videoModels === undefined || (isRecord(value.videoModels) &&
       Object.entries(value.videoModels).every(([key, flag]) => validId(key) && typeof flag === 'boolean'))) &&
     (value.persistentModels === undefined || (Array.isArray(value.persistentModels) && value.persistentModels.every(validId))) &&
     isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean' &&
-    typeof value.responsesLite === 'boolean'
+    (value.responsesLite === 'auto' || typeof value.responsesLite === 'boolean')
 }

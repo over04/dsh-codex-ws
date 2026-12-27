@@ -36,7 +36,9 @@ assert.equal(continuationBody({ ...next, input: [user('changed'), ...output, use
 assert.equal(commitContinuation(base, completed().response, undefined), null)
 assert.equal(commitContinuation(base, completed('x', [{type:'web_search_call'}]).response, 's1'), null)
 assert.equal(continuationBody({...next,tools:[{type:'function',name:'new'}]},state,'s1').previous_response_id,undefined)
-assert.equal(continuationBody({...next,input:[...base.input,...output]},state,'s1').previous_response_id,undefined)
+const emptyDelta = continuationBody({ ...next, input: [...base.input, ...output] }, state, 's1')
+assert.deepEqual(emptyDelta.input, [])
+assert.equal(emptyDelta.previous_response_id, 'r1')
 assert.equal(continuationBody({...next,input:[user('hi'),{...output[0],content:[{type:'output_text',text:'edited'}]},user('again')]},state,'s1').previous_response_id,undefined)
 const call = { type: 'function_call', call_id: 'c1', name: 'tool', arguments: '{"x":1}' }
 const cs = commitContinuation(base, completed('r2', [call]).response, 's1')
@@ -94,7 +96,7 @@ try {
  scripts.push(respond({type:'response.created',response:{id:'rejected'}},{type:'error',error:{code:'previous_response_not_found'}}),respond(completed('fresh')))
  const extended = {...next,input:[...next.input,...output,user('third')]}
  const events = await collect(extended)
- assert.deepEqual(events,[completed('fresh')])
+ assert.deepEqual(events, [{type:'response.created',response:{id:'rejected'}},completed('fresh')])
  assert.equal(sockets.length,3)
  assert.equal(sockets[2].sent[0].previous_response_id,undefined)
  assert.deepEqual(sockets[2].sent[0].input,extended.input)
