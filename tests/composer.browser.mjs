@@ -20,7 +20,9 @@ const videoOnly = process.argv[2] === '--video'
 const postOnly = process.argv[2] === '--post-turn'
 const recoveryOnly = process.argv[2] === '--recovery'
 const liveOnly = process.argv[2] === '--live' || recoveryOnly
+const ordinarySteering = liveOnly && process.argv.includes('--busy-steering')
 const compacted = Promise.withResolvers()
+const completeSteering = Promise.withResolvers()
 const videoLayout = powerOnly && process.argv.includes('--video')
 const video = (videoOnly || videoLayout) && execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'color=blue:s=160x90:r=5:d=4',
   '-codec:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', 'pipe:1'])
@@ -51,10 +53,12 @@ function liveReply(ws, body) {
   if (body.type === 'response.steer') {
     const steer = { id: 'steer-ui', previous_response_id: 'orig-ui' }
     requests.push({ method: 'steer', body, ws })
-    send({ type: 'response.steer.accepted', steer },
-      { type: 'response.incomplete', response: { id: 'orig-ui', status: 'incomplete', output: output('First segment'),
-        incomplete_details: { reason: 'steered' } } }, { type: 'response.created', response: { id: 'next-ui' } },
-      answer('next-ui', 'Updated segment', 12000))
+    send({ type: 'response.steer.accepted', steer })
+    const finish = () => send({ type: 'response.incomplete', response: { id: 'orig-ui', status: 'incomplete',
+      output: output('First segment'), incomplete_details: { reason: 'steered' } } },
+    { type: 'response.created', response: { id: 'next-ui' } }, answer('next-ui', 'Updated segment', 12000))
+    if (ordinarySteering) void completeSteering.promise.then(finish)
+    else finish()
   } else if (body.input.at(-1)?.type === 'compaction_trigger') {
     requests.push({ method: 'prepare', body, ws })
     send({ type: 'response.completed', response: { id: 'candidate', status: 'completed',
@@ -188,7 +192,9 @@ let browser
 try {
   const url = await address
   browser = await webkit.launch()
-  const viewports = postOnly || liveOnly ? ['desktop'] : skin && !videoLayout ? [process.argv.includes('--mobile') ? 'mobile' : 'desktop'] : ['desktop', 'mobile']
+  const mobile = process.argv.includes('--mobile')
+  const viewports = ordinarySteering || (skin && !videoLayout) ? [mobile ? 'mobile' : 'desktop']
+    : postOnly || liveOnly ? ['desktop'] : ['desktop', 'mobile']
   for (const mode of viewports) {
     const page = await browser.newPage({
       ...(mode === 'mobile' ? devices['iPhone 13'] : { viewport: { width: 1280, height: 820 }, deviceScaleFactor: 2 }),
@@ -315,6 +321,18 @@ try {
         await welcome.waitFor({ state: 'hidden' })
       } else await page.addLocatorHandler(welcome, () => welcome.click(), { times: 1 })
       if (liveOnly) {
+        if (ordinarySteering) {
+          if (mode === 'mobile') await click(page.locator('[data-sidebar-opener]:visible'))
+          await click(button('账号菜单'))
+          await click(page.getByText('设置', { exact: true }).first())
+          const title = settings.getByText('繁忙时的发送行为', { exact: true })
+          if (!await title.isVisible()) await click(settings.getByText('常规', { exact: true }).first())
+          const row = title.locator('../..')
+          await click(row.getByRole('button', { name: '排队发送', exact: true }))
+          await click(page.getByText('插话发送', { exact: true }).first())
+          await row.getByRole('button', { name: '插话发送', exact: true }).waitFor()
+          await closeSettings()
+        }
         await page.evaluate(async () => {
           const result = await fetch('codex-ws/state', { method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ provider: 'demo-relay', enabled: true, transport: 'websocket', remoteCompact: true,
@@ -352,10 +370,28 @@ try {
         assert.equal(frame('foreground').body.prompt_cache_key, frame('prepare').body.prompt_cache_key)
         await ask('steer', 'First segment')
         assert.ok(frame('open').body.input.some(item => item.encrypted_content === 'live-checkpoint'))
+        let steeringSession
+        if (ordinarySteering) {
+          steeringSession = await page.locator('[data-conversation-content][data-conversation-session]:visible').first()
+            .getAttribute('data-conversation-session')
+          assert.ok(steeringSession)
+          await page.evaluate(id => {
+            const bridge = window[Symbol.for('dsh.codex-ws.steering.v1')]
+            window.releaseFixtureSteeringBridge = bridge.subscribe(id, () => {})
+          }, steeringSession)
+          await page.waitForFunction(id => window[Symbol.for('dsh.codex-ws.steering.v1')].getSnapshot(id)?.active, steeringSession)
+        }
         await input.fill('Apply this now')
-        await input.press('Enter')
-        // The native default enqueues. Only the explicit steer action may send it now.
-        await click(button('插话发送'))
+        if (ordinarySteering && mode === 'mobile') await click(card.getByRole('button', { name: /^(发送消息|插话发送)$/ }))
+        else await input.press('Enter')
+        // With busy sends configured as steer, neither ordinary submission needs a second action.
+        if (!ordinarySteering) await click(button('插话发送'))
+        else {
+          await page.waitForFunction(id => window[Symbol.for('dsh.codex-ws.steering.v1')].getSnapshot(id)?.items
+            .some(item => item.kind === 'realtime' && item.requestId && item.messageId), steeringSession)
+          assert.equal(requests.filter(r => r.method === 'steer').length, 1)
+          completeSteering.resolve()
+        }
         await page.locator('p').filter({ hasText: 'Updated segment' }).first().waitFor()
         assert.equal(frame('steer').ws, frame('open').ws)
         assert.deepEqual(frame('steer').body, { type: 'response.steer', input: 'Apply this now', previous_response_id: 'orig-ui' })
@@ -364,7 +400,8 @@ try {
         assert.equal(requests.filter(r => r.method === 'steer').length, 1)
         assert.equal(requests.filter(r => r.method === 'prepare').length, 1, 'old usage must not trigger another speculative request')
         assert.deepEqual(errors, [])
-        console.log('Web session: parallel WS checkpoint, post-turn adoption, steer and single replay passed')
+        if (ordinarySteering) await page.evaluate(() => window.releaseFixtureSteeringBridge())
+        console.log(`Web session (${mode}): parallel WS checkpoint, post-turn adoption, steer and single replay passed`)
         continue
       }
       if (postOnly) {

@@ -9,7 +9,7 @@ import { runTransport, TransportError, type RequestPath, type ReadyRoute } from 
 import { turnKey } from './routing.ts'
 import { sampleClock, useLocalClock, type TurnClock } from './persistent.ts'
 import { LiteRejected, useStandardResponses } from './lite.ts'
-import { isBoundary, type Steering } from './steer.ts'
+import { failedSteerPredecessor, isBoundary, steerFallback, type Steering } from './steer.ts'
 
 // A steer can complete several billable Responses inside one DSH stream.
 function combined(a?: TokenUsage, b?: TokenUsage): TokenUsage | undefined {
@@ -50,6 +50,7 @@ export async function* interceptedStream(
   let workStarted = false
   let pendingUsage: TokenUsage | undefined
   let previousUsage: TokenUsage | undefined, continued = false
+  let fallback: ReturnType<typeof steerFallback>
   let priorTokens: number | undefined, billed: number | undefined
   const reads = new Map<string, VideoRead>()
   try {
@@ -125,14 +126,19 @@ export async function* interceptedStream(
     }
     for await (const event of events()) {
       signal?.throwIfAborted()
-      workStarted ||= hasResponseWork(event)
+      const failedPredecessor = failedSteerPredecessor(event)
+      workStarted ||= hasResponseWork(event) || !!failedPredecessor
+      fallback ??= steerFallback(event)
       if (projected.videos) {
         recordRead(record(event.item))
         const finalOutput = record(event.response).output
         if (Array.isArray(finalOutput)) for (const value of finalOutput) recordRead(record(value))
       }
       // Some relays report cumulative usage before the terminal snapshot. Emit it at most once.
-      if (isBoundary(event)) {
+      if (failedPredecessor) {
+        previousUsage = combined(previousUsage, usageOf(eventUsage(failedPredecessor)) ?? pendingUsage)
+        pendingUsage = undefined
+      } else if (isBoundary(event)) {
         continued = true
         previousUsage = combined(previousUsage, usageOf(eventUsage(event)) ?? pendingUsage)
         priorTokens = previousUsage?.totalTokens
@@ -168,7 +174,8 @@ export async function* interceptedStream(
         const total = billed ?? combined(previousUsage, pendingUsage)?.totalTokens
         if (total && priorTokens && priorTokens < total) response.codexWsSteerUsage = { total, priorTokens }
       }
-      if (!continued && body.prompt_cache_key && finish.reason.kind === 'stop' && id && content.length && replay.blocks?.length === content.length) {
+      if (fallback) response.codexWsSteerFallback = fallback
+      if (!continued && !fallback && body.prompt_cache_key && finish.reason.kind === 'stop' && id && content.length && replay.blocks?.length === content.length) {
         response.codexWsBinding = answerBinding(settings, provider, body, id, content, replay.blocks)
       }
       finish = { ...finish, replayState: { ...replay, response } }

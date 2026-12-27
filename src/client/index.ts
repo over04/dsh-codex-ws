@@ -5,6 +5,7 @@ import { allowsPersistent, allowsVideo, CACHE_TTLS, FAST_MODES, TRANSPORTS, isVi
   type ActiveTransport, type PreferencePatch, type VideoRead } from '../shared/contracts.ts'
 import { videoBadgeStyle, videoCheckbox } from './video-setting.ts'
 import { registerVideoSubmit } from './video-submit.ts'
+import { registerSteeringBridge } from './steering.ts'
 import { registerVideoAttachments } from './video-attachments.ts'
 import { timeLabel } from './video-card.ts'
 
@@ -414,6 +415,7 @@ window.__ModuleLoader__?.load({
       inject: ['slots', 'remote', 'remote.workspaceFiles', 'modelDirectories', 'conversation', 'sessions', 'typert'],
       apply(ctx) {
         registerVideoSubmit(ctx, chinese, store.getSnapshot)
+        registerSteeringBridge(ctx)
         registerVideoAttachments(ctx, React, (node, target, key) => require('react-dom').createPortal(node, target, key),
           chinese, sessionId => !!useSelected(sessionDirectory(ctx, sessionId)).row)
         registerViews(ctx, ProviderCard, TransportStatus, ModelOption, store.refresh)

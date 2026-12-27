@@ -8,6 +8,7 @@ import { configuredTransport, hasOverride } from './config.ts'
 import { closeIdleSockets, type SocketPool } from '../features/transport.ts'
 import { allowsPersistent, isAsyncCompactPercent, isCacheTtl, isFastMode, isPostTurnPercent, isProviderState, isRecord, isTransport, record, validId, type ProviderState } from '../shared/contracts.ts'
 import { createTransportStatus } from './status.ts'
+import { createSteeringStatus } from './steering-status.ts'
 
 // A draft may not yet belong to the saved catalog. Inherited catalogs have no explicit list.
 function savedModel(route: Route, model: string) {
@@ -81,6 +82,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
       ...(persistentModels?.length ? { persistentModels: [...new Set(persistentModels)] } : {}) })
   }
   const status = createTransportStatus()
+  const steering = createSteeringStatus()
 
   // Snapshot legacy global choices only for the Responses routes present at upgrade.
   // A provider configured later always starts with acceleration disabled.
@@ -127,6 +129,10 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           return
         }
         if (req.method === 'GET') {
+          if (req.headers?.accept === 'text/event-stream' && new URLSearchParams(req.url?.split('?')[1]).get('steering') === '1') {
+            steering.watch(req, res)
+            return
+          }
           const state = publicState(routes())
           if (req.headers?.accept === 'text/event-stream') {
             status.watch(req, res, state.providers)
@@ -252,6 +258,7 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
           return
         }
         saved = updated
+        steering.invalidate(provider)
         for (const listener of changes) listener(provider, previous, next)
         if (!next.enabled) status.revoke(provider)
         else if (body.allowPersistent === false && validId(model)) status.revoke(provider, model)
@@ -265,8 +272,9 @@ export function registerStateRoute(ctx: HostContext, config: unknown, eligibleRo
         sendJson(res, 200, publicState(available))
       },
     })
-    return () => { status.dispose(); unregister() }
+    return () => { steering.dispose(); status.dispose(); unregister() }
   }, 'codex-ws: /codex-ws/state')
 
-  return { routes, preferences, capabilities, persistent, onChange, observe: status.observe, resetSession: status.resetSession, compacting: status.compacting, video: status.video }
+  const resetSession = (sessionId: string) => { steering.reset(sessionId); status.resetSession(sessionId) }
+  return { routes, preferences, capabilities, persistent, onChange, observe: status.observe, resetSession, compacting: status.compacting, video: status.video, steering }
 }

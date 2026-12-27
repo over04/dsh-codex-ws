@@ -1,11 +1,13 @@
 import { record, type Fields } from '../shared/contracts.ts'
 import { fingerprint } from './continuation.ts'
-import { eventUsage, nonempty, terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
+import { eventUsage, hasResponseWork, nonempty, terminalType, type CreateBody, type ResponseEvent } from './wire.ts'
 
-export interface Submission { id: string; text: string; commit(): void }
+export interface Submission { id: string; text: string; commit(): boolean | void }
+export interface SteeringNotice { kind: 'sent' | 'delivered' | 'fallback'; messageId: string }
 export interface Steering {
   listen(offer: (input: Submission) => void): () => void
   contains(id: string, text: string): boolean
+  notice?(state: SteeringNotice): void
 }
 export interface QueuedSteer { responseId: string; steerId: string; messageId: string; digest: string }
 
@@ -23,15 +25,40 @@ export function withPending(body: CreateBody, pending: QueuedSteer, source?: Ste
 
 const boundaries = new WeakSet<object>()
 export const isBoundary = (event: Fields) => boundaries.has(event)
+const fallbacks = new WeakMap<object, 'completed' | 'steered'>()
+export const steerFallback = (event: Fields) => fallbacks.get(event)
+const failedHandoffs = new WeakMap<object, ResponseEvent>()
+export const failedSteerPredecessor = (event: Fields) => failedHandoffs.get(event)
 
 /** One in-flight submission per response. A second arrival waits in the native inbox. */
 export function steeringExchange(source: Steering, send: (frame: string) => boolean) {
   let detach: (() => void) | undefined
   let submitted: Submission | undefined, accepted: string | undefined, target: string | undefined
-  let waiting: ResponseEvent | undefined, hasCall = false
+  let waiting: ResponseEvent | undefined, hasCall = false, hasUnsafeCall = false, attempted = false
   const close = () => { detach?.(); detach = undefined }
+  const notice = (kind: SteeringNotice['kind'], { id }: Submission) => {
+    try { source.notice?.({ kind, messageId: id }) } catch { /* A UI notice cannot change delivery. */ }
+  }
+  const abandon = () => {
+    if (submitted) notice('fallback', submitted)
+    submitted = undefined; accepted = undefined
+  }
+  const queuedFallback = () => {
+    if (!waiting || !submitted || !accepted || hasUnsafeCall) return
+    const saved = waiting, response = record(saved.response)
+    // Only this socket could start the queued successor. Keep the host input
+    // pending and settle the proven predecessor without changing its wire status.
+    if (response.id !== target || response.error != null || (response.output !== undefined && !Array.isArray(response.output))) return
+    const terminal = terminalType(saved)
+    if (terminal !== 'completed' && terminal !== 'incomplete') return
+    if (response.status != null && response.status !== terminal) return
+    fallbacks.set(saved, terminal === 'completed' ? 'completed' : 'steered')
+    abandon()
+    waiting = undefined
+    return saved
+  }
   const state = {
-    close, pending: undefined as QueuedSteer | undefined, retire: false,
+    close, abandon, queuedFallback, pending: undefined as QueuedSteer | undefined, retire: false,
     get awaitingSuccessor() { return !!waiting },
     get heldUsage() { return waiting && eventUsage(waiting) },
     // A boundary is not a terminal event for the outer DSH stream. It finishes
@@ -44,18 +71,28 @@ export function steeringExchange(source: Steering, send: (frame: string) => bool
         if (waiting) {
           if (!id || id === target || !submitted || !accepted ||
               (response.previous_response_id != null && response.previous_response_id !== target)) throw Error('Unexpected steering successor')
+          if (submitted.commit() === false) {
+            // The host removed or edited the input after it was sent. None of
+            // this successor's frames may be published on the host stream.
+            state.retire = true
+            const predecessor = queuedFallback()
+            return predecessor ? [predecessor] : []
+          }
           const boundary = { ...waiting, type: 'codex-ws/steered' }
           boundaries.add(boundary)
           frames.push(boundary)
-          submitted.commit()
-          waiting = undefined; accepted = undefined; submitted = undefined; target = undefined; hasCall = false
+          notice('delivered', submitted)
+          waiting = undefined; accepted = undefined; submitted = undefined; target = undefined
+          hasCall = hasUnsafeCall = attempted = false
         }
         if (id && !target) {
           target = id
           detach = source.listen(input => {
-            if (submitted || waiting) return
+            if (attempted) return
+            attempted = true
             const frame = JSON.stringify({ type: 'response.steer', previous_response_id: id, input: input.text })
-            if (send(frame)) submitted = input
+            if (send(frame)) { submitted = input; notice('sent', input) }
+            else notice('fallback', input)
           })
         }
         return [...frames, event]
@@ -69,15 +106,26 @@ export function steeringExchange(source: Steering, send: (frame: string) => bool
         if (!submitted || (steer.previous_response_id && steer.previous_response_id !== target) ||
             (accepted && steer.id !== accepted)) return []
         close()
-        submitted = undefined; accepted = undefined
+        const fallback = queuedFallback()
+        if (fallback) return [fallback]
+        abandon()
         if (!waiting) return []
         const saved = waiting
         waiting = undefined
         return [saved]
       }
       if (event.type === 'response.steer.pending') return []
-      if (record(event.item).type === 'function_call') hasCall = true
       const terminal = terminalType(event)
+      // No successor output may be accepted before its response.created. A
+      // provider error is still a provider error, not a lost-connection fallback.
+      if (waiting && (terminal === 'completed' || terminal === 'incomplete' || !terminal && hasResponseWork(event))) {
+        throw Error('Unexpected event before steering successor')
+      }
+      if (waiting && terminal) failedHandoffs.set(event, waiting)
+      const itemKind = record(event.item).type
+      if (itemKind === 'function_call' || event.type.startsWith('response.function_call_arguments.')) hasCall = true
+      hasUnsafeCall ||= hasCall || itemKind === 'custom_tool_call' || event.type.startsWith('response.custom_tool_call_input.') ||
+        (Array.isArray(response.output) && response.output.some(item => ['function_call', 'custom_tool_call'].includes(String(record(item).type))))
       if (terminal) {
         close()
         if (submitted && target && accepted) {
@@ -85,11 +133,12 @@ export function steeringExchange(source: Steering, send: (frame: string) => bool
           if (terminal === 'completed' && (hasCall || (Array.isArray(response.output) &&
               response.output.some(item => record(item).type === 'function_call')))) {
             state.pending = { responseId: target, steerId: accepted, messageId: submitted.id, digest: fingerprint(submitted.text) }
+            abandon()
           } else if (terminal === 'completed' || (terminal === 'incomplete' && record(response.incomplete_details).reason === 'steered')) {
             waiting = event
             return []
-          }
-        } else if (submitted) state.retire = true
+          } else abandon()
+        } else if (submitted) { state.retire = true; abandon() }
       }
       return [event]
     },

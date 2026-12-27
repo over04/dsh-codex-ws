@@ -7,7 +7,7 @@ import type { Settings } from '../host/config.ts'
 import { ClockRejected, clockRejected } from './persistent.ts'
 import { LiteRejected, liteRejected, RESPONSES_LITE_HEADER, WS_RESPONSES_LITE_METADATA_KEY } from './lite.ts'
 import { providerHeaders } from '../host/attribution.ts'
-import { isBoundary, steeringExchange, withPending, type QueuedSteer, type Steering } from './steer.ts'
+import { failedSteerPredecessor, isBoundary, steerFallback, steeringExchange, withPending, type QueuedSteer, type Steering } from './steer.ts'
 import { handshake, networkCode } from './handshake.ts'
 import { RetryBudget, TransportError, checkAbort, httpFailure, requestRetryDelay, resetError, transientEvent, waitForRetry } from './recovery.ts'
 import { captureMetadata, promptCacheKey, rememberRoute, routeFor, turnMetadata, turnStateHeader, wsPayload,
@@ -406,12 +406,37 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
     closeSocket(socket)
     notify()
   }
+  function enqueue(frame: ResponseEvent, bytes: number) {
+    const id = nonempty(record(frame.response).id) ?? nonempty(frame.response_id)
+    if (id && responseId && id !== responseId) {
+      fail('Responses id changed during streaming', 'MALFORMED_RESPONSE'); return false
+    }
+    if (pending + bytes > MAX_PENDING_BYTES || queue.length >= MAX_PENDING_EVENTS) {
+      fail('WebSocket response queue limit exceeded', 'MALFORMED_RESPONSE'); return false
+    }
+    responseId = isBoundary(frame) ? undefined : responseId ?? id
+    terminalReceived = terminalType(frame) !== undefined
+    pending += bytes
+    queue.push({ event: frame, bytes })
+    return true
+  }
+  const connectionLost = (message: string, code?: string) => {
+    if (failure || terminalReceived || signal?.aborted) return
+    const predecessor = steering?.queuedFallback()
+    if (!predecessor) { fail(message, code); return }
+    // The terminal is from the predecessor, not the unconfirmed successor.
+    // In particular, no new response.create may replay this completed request.
+    if (!enqueue(predecessor, Buffer.byteLength(JSON.stringify(predecessor)))) return
+    clearTimeout(timer)
+    closeSocket(socket)
+    notify()
+  }
   const resetTimer = () => {
     clearTimeout(timer)
-    timer = setTimeout(() => fail('WebSocket idle timeout'), settings.streamIdleTimeoutMs)
+    timer = setTimeout(() => connectionLost('WebSocket idle timeout'), settings.streamIdleTimeoutMs)
   }
   const onMessage = (event: { data: unknown }) => {
-    if (failure) return
+    if (failure || steering?.retire) return
     if (terminalReceived) {
       if (!idleNotice(event.data, entry.pendingSteer)) closeSocket(socket)
       return
@@ -431,29 +456,23 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
       }
       const frames = steering?.handle(data) ?? [data]
       if (steering?.pending) entry.pendingSteer = steering.pending
-      if (steering?.retire) closeSocket(socket)
       for (const frame of frames) {
-        const id = nonempty(record(frame.response).id) ?? nonempty(frame.response_id)
-        if (id && responseId && id !== responseId) {
-          fail('Responses id changed during streaming', 'MALFORMED_RESPONSE')
-          return
-        }
-        responseId = isBoundary(frame) ? undefined : responseId ?? id
-        terminalReceived = terminalType(frame) !== undefined
         const size = frame === data ? bytes : Buffer.byteLength(JSON.stringify(frame))
-        if (pending + size > MAX_PENDING_BYTES) { fail('WebSocket response queue limit exceeded', 'MALFORMED_RESPONSE'); return }
-        pending += size
-        queue.push({ event: frame, bytes: size })
+        if (!enqueue(frame, size)) return
+      }
+      if (steering?.retire) {
+        if (!terminalReceived) { fail('Unverified steering predecessor', 'MALFORMED_RESPONSE'); return }
+        closeSocket(socket)
       }
       if (terminalReceived) clearTimeout(timer)
       else resetTimer()
       notify()
     } catch { fail('Invalid WebSocket JSON event', 'MALFORMED_RESPONSE') }
   }
-  const onError = (event: Event) => fail('WebSocket error before response finished: ' + (networkCode(record(event).error) ?? 'connection lost'))
+  const onError = (event: Event) => connectionLost('WebSocket error before response finished: ' + (networkCode(record(event).error) ?? 'connection lost'))
   const onClose = (event: Event) => {
     const code = record(event).code
-    fail('WebSocket closed before response finished' + (typeof code === 'number' ? ` (${code})` : ''),
+    connectionLost('WebSocket closed before response finished' + (typeof code === 'number' ? ` (${code})` : ''),
       code === 1009 && !receivedFrame ? 'websocket_message_too_large' : 'STREAM_CLOSED')
   }
   const onAbort = () => fail('Request was aborted', 'ABORTED')
@@ -484,6 +503,7 @@ async function* exchange(entry: Lease, settings: Settings, body: CreateBody, fre
     }
   } finally {
     steering?.close()
+    steering?.abandon()
     clearTimeout(timer)
     socket.removeEventListener('message', onMessage)
     socket.removeEventListener('error', onError)
@@ -620,7 +640,7 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
       if (routed && isResponseMetadata(event.type)) captureMetadata(request.turn, event.headers)
       const terminal = terminalType(event)
       if (request.onReady && !terminal) notifyReady(request, entry.key, event)
-      workStarted ||= hasResponseWork(event)
+      workStarted ||= hasResponseWork(event) || !!failedSteerPredecessor(event)
       if (!workStarted && terminal === 'failed') {
         const status = failureStatus(event)
         const expired = !started && event.type === 'error' && (!status || status === 400) &&
@@ -660,7 +680,7 @@ async function* wsAttempt(settings: Settings, request: Attempt, fresh: boolean, 
       }
       for (const previous of buffered.splice(0)) yield previous
       yield event
-      if (terminal === 'completed') {
+      if (terminal === 'completed' && !steerFallback(event)) {
         checkAbort(request.signal)
         let response = record(event.response)
         if ((response.output === undefined || (Array.isArray(response.output) && response.output.length === 0)) &&
@@ -890,7 +910,7 @@ async function* recoverStream(settings: Settings, transport: Transport, request:
         const terminal = terminalType(event)
         if (http && attempt.onReady && !terminal) notifyReady(attempt, key, event)
         if (!work) {
-          work = hasResponseWork(event)
+          work = hasResponseWork(event) || !!failedSteerPredecessor(event)
           if (work || terminal) attempt.onRecovery?.(null)
         }
         if (!work && terminal === 'failed' && settings.persistent &&

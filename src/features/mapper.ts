@@ -4,7 +4,7 @@ import { isRecord, record, type Fields } from '../shared/contracts.ts'
 import { abortedFinish, providerFailure, usageOf } from './failure.ts'
 import { isTimingItem, messagePhase, reasoningItem, replayEnvelope, timingItem, validArguments, type ReplayRoute } from './replay.ts'
 import { eventUsage, nonempty, terminalType } from './wire.ts'
-import { isBoundary } from './steer.ts'
+import { isBoundary, steerFallback } from './steer.ts'
 
 type Kind = 'message' | 'function_call' | 'reasoning'
 interface Block {
@@ -265,6 +265,7 @@ export class ResponseStreamMapper {
   private finish(event: Fields, terminal: NonNullable<ReturnType<typeof terminalType>>, chunks: StreamChunk[]) {
     this.completed = true
     const response = record(event.response)
+    const fallback = steerFallback(event)
     if (terminal === 'completed' && (!isRecord(event.response) ||
         (response.output !== undefined && !Array.isArray(response.output)))) {
       this.invalid('Invalid Responses completion snapshot')
@@ -289,7 +290,8 @@ export class ResponseStreamMapper {
           }
           continue
         }
-        if (terminal !== 'completed') continue
+        if (fallback) this.invalid('Unexpected function call in steering predecessor')
+        if (terminal !== 'completed' || fallback) continue
         if (!item.callId || !item.name || ids.has(item.callId)) {
           this.invalid('Missing, duplicate or incomplete Responses function call')
         } else if (!item.argumentsDone || !validArguments(block.text)) {
@@ -325,7 +327,7 @@ export class ResponseStreamMapper {
       chunks.push({ type: 'finish', reason: { kind: 'error', failure: {
         code: 'REASONING_DEADLINE_EXCEEDED', message: 'Persistent 推理已到达本轮时限（reasoning_deadline_exceeded）',
       } } })
-    } else if (terminal === 'incomplete') {
+    } else if (terminal === 'incomplete' && !fallback) {
       const failure = providerFailure({ type: 'error', code: reason, message: 'response incomplete: ' + (nonempty(reason) ?? 'unknown') }, this.secret)
       chunks.push({ type: 'finish', reason: { kind: 'error', failure } })
     } else if (this.failure) {

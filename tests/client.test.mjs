@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import vm from 'node:vm'
 import { createProviderStore } from '../src/client/adapter.ts'
+import { bindSteeringSubmit, createSteeringBridge } from '../src/client/steering.ts'
 
 const primary = { provider: 'relay', enabled: true, transport: 'websocket', fast: 'disabled', remoteCompact: false, responsesLite: true }
 const second = { provider: 'other', enabled: true, transport: 'sse', fast: 'fast', remoteCompact: true, responsesLite: false }
@@ -13,6 +14,70 @@ const fourth = { provider: 'defaults', enabled: true, transport: 'auto', fast: '
 const pristine = { provider: 'pristine', enabled: true, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true }
 const ok = providers => ({ ok: true, json: async () => ({ providers }) })
 const tick = () => new Promise(resolve => setImmediate(resolve))
+
+test('the browser marks a native submission by exact request ID before echo and reverts on protocol fallback', async () => {
+  const streams = new Map()
+  const { bridge, ...state } = createSteeringBridge(url => {
+    const id = new URL(url, 'https://unused.invalid').searchParams.get('sessionId')
+    const stream = { url, close() { this.closed = true }, deliver(value) { this.onmessage({ data: JSON.stringify(value) }) } }
+    streams.set(id, stream)
+    return stream
+  })
+  const client = { bridge, ...state }
+  const unsubA = bridge.subscribe('A', () => {}), unsubB = bridge.subscribe('B', () => {})
+  const A = streams.get('A'), B = streams.get('B')
+  assert.match(A.url, /steering=1&sessionId=A/)
+  const active = { active: true, items: [] }, noWs = { active: false, items: [] }
+  A.deliver(active); B.deliver(noWs)
+  const stable = bridge.getSnapshot('A')
+  A.deliver(active)
+  assert.strictEqual(bridge.getSnapshot('A'), stable)
+  let issued = 0, nativeSession, closingOutcome = 'success', beforeReceipt
+  const sessionA = { sessionId: 'A', beginSubmission() { return { requestId: `request-${++issued}` } } }
+  const sessionB = { ...sessionA, sessionId: 'B' }
+  const controller = { async sendSession(session, text, attachments, mode, signal, accept) {
+    nativeSession = session
+    const submission = session.beginSubmission({ text, attachments, mode })
+    beforeReceipt?.(session, submission, signal, accept)
+    return { kind: closingOutcome }
+  } }
+  const original = controller.sendSession
+  const restore = bindSteeringSubmit(controller, client)
+  const signal = new AbortController().signal, accept = () => {}
+  beforeReceipt = (s, submission, passedSignal, passedAccept) => {
+    assert.equal(s.sessionId, 'A')
+    assert.equal(passedSignal, signal)
+    assert.equal(passedAccept, accept)
+    assert.deepEqual(bridge.getSnapshot('A').items, [{ requestId: submission.requestId, kind: 'realtime' }])
+    assert.deepEqual(bridge.getSnapshot('B').items, [])
+  }
+  await controller.sendSession(sessionA, 'normal', [], 'steer', signal, accept)
+  const confirmed = { messageId: 'message-1', requestId: 'request-1', kind: 'realtime' }
+  A.deliver({ active: false, items: [confirmed] })
+  assert.deepEqual(bridge.getSnapshot('A').items, [confirmed])
+  const fallback = { ...confirmed, kind: 'fallback' }
+  A.deliver({ active: false, items: [fallback] })
+  assert.deepEqual(bridge.getSnapshot('A').items, [fallback])
+
+  beforeReceipt = undefined
+  await controller.sendSession(sessionA, 'no active WS', [], 'steer', signal)
+  assert.strictEqual(nativeSession, sessionA)
+  A.deliver(active)
+  await controller.sendSession(sessionA, 'explicit queue', [], 'queue', signal)
+  assert.strictEqual(nativeSession, sessionA)
+  await controller.sendSession(sessionA, 'attachment', ['file'], 'steer', signal)
+  assert.strictEqual(nativeSession, sessionA)
+  await controller.sendSession(sessionB, 'different session', [], 'steer', signal)
+  assert.strictEqual(nativeSession, sessionB)
+  closingOutcome = 'error'
+  await controller.sendSession(sessionA, 'rejected', [], 'steer', signal)
+  assert.deepEqual(bridge.getSnapshot('A').items, [])
+  A.onerror()
+  assert.equal(bridge.getSnapshot('A'), undefined)
+  restore(); unsubA(); unsubB(); client.dispose()
+  assert.equal(A.closed && B.closed, true)
+  assert.strictEqual(controller.sendSession, original)
+})
 
 test('installed client registers the provider card and a read-only status before the model', async () => {
   let plugin, dispose, selection = { provider: primary.provider, model: 'a/b' }

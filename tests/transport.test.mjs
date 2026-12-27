@@ -42,9 +42,9 @@ function install(...actions) {
       const data = typeof value === 'string' ? value : JSON.stringify(value)
       this.dispatchEvent(new MessageEvent('message', { data }))
     }
-    close() {
+    close(code) {
       this.readyState = 3
-      this.dispatchEvent(new Event('close'))
+      this.dispatchEvent(Object.assign(new Event('close'), { code }))
     }
   }
 }
@@ -1143,12 +1143,14 @@ test('only a 1009 before the first WS frame switches auto directly to SSE', asyn
 
 test('an uncommitted steer is offered again after a WS drop and commits once on the successor', async () => {
   let commits = 0
+  const notices = []
   const steering = {
     listen(offer) {
       if (!commits) offer({ id: 'msg', text: 'updated', commit() { commits++ } })
       return () => {}
     },
     contains: () => false,
+    notice: state => notices.push(state),
   }
   const created = id => ({ type: 'response.created', response: { id } })
   const accepted = id => ({ type: 'response.steer.accepted', steer: { id: 'steer', previous_response_id: id } })
@@ -1164,6 +1166,167 @@ test('an uncommitted steer is offered again after a WS drop and commits once on 
   assert.deepEqual(sent.map(s => s.body.type), ['response.create', 'response.steer', 'response.create', 'response.steer'])
   assert.notEqual(sent[0].socket, sent[2].socket)
   assert.equal(sent[3].body.previous_response_id, 'new')
+  assert.deepEqual(notices.map(n => n.kind), ['sent', 'fallback', 'sent', 'delivered'])
+})
+
+test('closing WS with 1000 before the steering successor hands the input to the native next step once', async () => {
+  const created = { type: 'response.created', response: { id: 'origin' } }
+  const accepted = { type: 'response.steer.accepted', steer: { id: 'steer', previous_response_id: 'origin' } }
+  for (const [kind, terminal] of [['completed', snapshot('origin', 'predecessor')], ['steered', {
+    ...snapshot('origin', 'predecessor'), type: 'response.incomplete',
+  }]]) {
+    Object.assign(terminal.response, { usage: { input_tokens: 13, output_tokens: 4, total_tokens: 17 },
+      ...(kind === 'steered' ? { status: 'incomplete', incomplete_details: { reason: 'steered' } } : {}) })
+    const notices = [], queue = [{ id: 'msg', text: 'updated', commit: () => assert.fail('committed before successor') }]
+    const steering = { contains: () => false, listen(offer) { if (queue.length) offer(queue[0]); return () => {} },
+      notice: state => notices.push(state) }
+    const config = { ...settings, streamMaxRetries: 0 }
+    const generate = messages => Array.fromAsync(interceptedStream({ ...options, messages },
+      async () => ({ settings: config, transport: 'auto' }), {}, undefined, undefined, undefined, undefined, steering))
+    const count = sent.length
+    install(deliver(created), s => queueMicrotask(() => { deliver(accepted, terminal)(s); s.close(1000) }),
+      deliver(snapshot('next-step', 'answer to update')))
+    const predecessor = await generate(options.messages)
+    const finish = predecessor.at(-1)
+    assert.equal(finish.reason.kind, 'stop')
+    assert.equal(finish.replayState.response.codexWsSteerFallback, kind)
+    assert.equal(finish.replayState.response.codexWsSteered, undefined)
+    assert.equal(finish.replayState.response.codexWsBinding, undefined)
+    assert.deepEqual(predecessor.filter(c => c.type === 'usage').map(c => c.usage.totalTokens), [17])
+    assert.deepEqual(predecessor.filter(c => c.type === 'block-end').map(c => c.block.text), ['predecessor'])
+    assert.deepEqual(notices, [{ kind: 'sent', messageId: 'msg' }, { kind: 'fallback', messageId: 'msg' }])
+    assert.equal(sent.length, count + 2)
+    assert.equal(queue.length, 1)
+    const nativeInput = queue.shift()
+    const next = await generate([...options.messages, { role: 'assistant', content: [{ type: 'text', text: 'predecessor' }],
+      source: { provider: options.provider, model: options.model, replayState: finish.replayState } },
+    { role: 'user', id: nativeInput.id, content: [{ type: 'text', text: nativeInput.text }] }])
+    assert.equal(next.at(-1).reason.kind, 'stop')
+    assert.equal(sent.length, count + 3)
+    assert.notEqual(sent[count].socket, sent[count + 2].socket)
+    assert.equal(sent[count + 2].body.previous_response_id, undefined)
+    assert.equal(JSON.stringify(sent[count + 2].body.input).split('updated').length, 2)
+    assert.equal(notices.length, 2)
+  }
+})
+
+test('withdrawal and editing discard the stale successor and its already-buffered text and tool calls', async () => {
+  const call = { type: 'function_call', id: 'stale-tool', call_id: 'stale-call', name: 'add', arguments: '{}' }
+  for (const edit of [false, true]) {
+    const original = { id: 'msg', text: 'old-request' }, revised = { ...original, text: 'edited-request' }
+    const queue = [original], notices = []
+    let commits = 0
+    const steering = { contains: () => false, listen(offer) {
+      const entry = queue[0]
+      if (entry) offer({ ...entry, commit() {
+        if (queue[0]?.text !== entry.text) return false
+        commits++; queue.shift(); return true
+      } })
+      return () => {}
+    }, notice: event => notices.push(event.kind) }
+    const generate = messages => Array.fromAsync(interceptedStream({ ...options, messages },
+      async () => ({ settings, transport: 'auto' }), {}, undefined, undefined, undefined, undefined, steering))
+    const terminal = snapshot('origin', 'predecessor')
+    Object.assign(terminal.response, { usage: { input_tokens: 13, output_tokens: 4, total_tokens: 17 } })
+    if (edit) Object.assign(terminal, { type: 'response.incomplete', response: {
+      ...terminal.response, status: 'incomplete', incomplete_details: { reason: 'steered' },
+    } })
+    const count = sent.length
+    install(deliver({ type: 'response.created', response: { id: 'origin' } }), s => queueMicrotask(() => {
+      deliver({ type: 'response.steer.accepted', steer: { id: 'steer', previous_response_id: 'origin' } }, terminal)(s)
+      queue.splice(0, 1, ...(edit ? [revised] : []))
+      // All stale frames arrive in the same batch, before the consumer drains the predecessor.
+      deliver({ type: 'response.created', response: { id: 'stale', previous_response_id: 'origin' } },
+        { type: 'response.output_text.delta', response_id: 'stale', output_index: 0, delta: 'stale text' },
+        { type: 'response.output_item.done', response_id: 'stale', output_index: 1, item: call },
+        { type: 'response.completed', response: { id: 'stale', output: [snapshot('stale', 'stale text').response.output[0], call],
+          usage: { input_tokens: 100, output_tokens: 1, total_tokens: 101 } } })(s)
+    }), deliver(snapshot('clean', 'fresh reply')))
+    const chunks = await generate(options.messages)
+    const finish = chunks.at(-1)
+    assert.equal(finish.reason.kind, 'stop')
+    assert.equal(finish.replayState.response.responseId, 'origin')
+    assert.equal(finish.replayState.response.codexWsSteered, undefined)
+    assert.equal(finish.replayState.response.codexWsSteerFallback, edit ? 'steered' : 'completed')
+    assert.equal(finish.replayState.response.codexWsBinding, undefined)
+    assert.deepEqual(chunks.filter(c => c.type === 'block-end').map(c => c.block.text), ['predecessor'])
+    assert.ok(!chunks.some(c => c.type === 'tool-call-delta' || c.blockType === 'tool-call' || c.text === 'stale text'))
+    assert.deepEqual(chunks.filter(c => c.type === 'usage').map(c => c.usage.totalTokens), [17])
+    assert.equal(commits, 0)
+    assert.deepEqual(queue, edit ? [revised] : [])
+    assert.deepEqual(notices, ['sent', 'fallback'])
+    assert.deepEqual(sent.slice(count).map(x => x.body.type), ['response.create', 'response.steer'])
+    assert.equal(sent[count].socket.readyState, 3)
+    const next = queue.shift() ?? { id: 'another', text: 'another-request' }
+    const fresh = await generate([...options.messages, { role: 'assistant', content: [{ type: 'text', text: 'predecessor' }],
+      source: { provider: options.provider, model: options.model, replayState: finish.replayState } },
+    { role: 'user', id: next.id, content: [{ type: 'text', text: next.text }] }])
+    assert.equal(fresh.at(-1).reason.kind, 'stop')
+    assert.equal(sent.length, count + 3)
+    assert.equal(sent[count + 2].body.previous_response_id, undefined)
+    assert.notEqual(sent[count].socket, sent[count + 2].socket)
+    assert.doesNotMatch(JSON.stringify(sent[count + 2].body.input), /old-request|stale text|stale-call/)
+    assert.equal(JSON.stringify(sent[count + 2].body.input).split(next.text).length, 2)
+  }
+})
+
+test('missing or unsafe predecessors and provider failures are not successful steering fallback', async () => {
+  const created = { type: 'response.created', response: { id: 'origin' } }
+  const accepted = { type: 'response.steer.accepted', steer: { id: 'steer', previous_response_id: 'origin' } }
+  const terminal = snapshot('origin', 'not injected')
+  const incompleteTool = { type: 'response.incomplete', response: { id: 'origin', incomplete_details: { reason: 'steered' }, output: [
+    { type: 'function_call', name: 'tool', call_id: 'incomplete', arguments: '{}' },
+  ] } }
+  const notices = []
+  let withdrawn = false
+  const steering = { contains: () => false, listen(offer) {
+    offer({ id: 'msg', text: 'updated', commit: () => {
+      assert.ok(withdrawn, 'committed before successor'); return false
+    } }); return () => {}
+  }, notice: state => notices.push(state.kind) }
+  const generate = () => Array.fromAsync(interceptedStream(options,
+    async () => ({ settings: { ...settings, streamMaxRetries: 0 }, transport: 'websocket' }), {},
+    undefined, undefined, undefined, undefined, steering))
+  for (const [events, code, withdraw] of [
+    [[accepted], 'CODEX_RETRY_EXHAUSTED'],
+    [[accepted, terminal, { type: 'error', error: { code: 'invalid_request_error', message: 'provider rejected request' } }], 'INVALID_REQUEST'],
+    [[accepted, terminal, { type: 'response.output_text.delta', output_index: 0, delta: 'unsolicited successor' }], 'MALFORMED_RESPONSE'],
+    [[accepted, incompleteTool], 'STREAM_CLOSED'],
+    [[accepted, incompleteTool, { ...created, response: { id: 'stale' } }, snapshot('stale', 'stale text')], 'MALFORMED_RESPONSE', true],
+  ]) {
+    withdrawn = !!withdraw
+    const count = sent.length
+    install(deliver(created), s => queueMicrotask(() => { deliver(...events)(s); s.close(1000) }))
+    const chunks = await generate()
+    const finish = chunks.at(-1)
+    assert.equal(finish.reason.kind, 'error')
+    assert.equal(finish.reason.failure.code, code)
+    assert.equal(finish.replayState, undefined)
+    assert.ok(!chunks.some(c => c.type === 'block-end' && c.block.type === 'tool-call'))
+    if (withdraw) {
+      assert.equal(sent.length, count + 2)
+      assert.ok(!chunks.some(c => c.text === 'stale text' || c.block?.text === 'stale text'))
+    }
+  }
+  assert.deepEqual(notices, Array.from({ length: 5 }, () => ['sent', 'fallback']).flat())
+})
+
+test('a provider 5xx while awaiting a steered successor never replays a billed predecessor', async () => {
+  const steering = { contains: () => false, listen(offer) {
+    offer({ id: 'msg', text: 'updated', commit: () => assert.fail('committed before successor') }); return () => {}
+  } }
+  install(deliver({ type: 'response.created', response: { id: 'origin' } }), s => queueMicrotask(() => deliver(
+    { type: 'response.steer.accepted', steer: { id: 'steer', previous_response_id: 'origin' } },
+    { type: 'response.completed', response: { id: 'origin', output: [], usage: { total_tokens: 17 } } },
+    { type: 'error', error: { code: 'server_error', status: 503, message: 'upstream service unavailable' } },
+  )(s)))
+  // Explicitly allow WS retry and SSE fallback so either would fail this fixture.
+  const chunks = await Array.fromAsync(interceptedStream(options, async () => ({ settings, transport: 'auto' }), {},
+    undefined, undefined, undefined, undefined, steering))
+  assert.equal(chunks.at(-1).reason.failure.code, 'CODEX_REPLAY_BLOCKED')
+  assert.equal(chunks.at(-1).reason.failure.status, 503)
+  assert.deepEqual(chunks.filter(c => c.type === 'usage').map(c => c.usage.totalTokens), [17])
+  assert.deepEqual(sent.map(s => s.body.type), ['response.create', 'response.steer'])
 })
 
 test('a fixed WS zero budget and cancellation during reconnect cannot send another frame', async () => {

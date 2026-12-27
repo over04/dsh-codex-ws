@@ -316,7 +316,9 @@ try {
   const steerer = { session, status: 'running', model: { current: () => ({ provider, model }) },
     inbox: { nextTurn: [], nextStep: queued, remove(id) { assert.equal(queued[0].id, id); queued.shift(); return true } } }
   agents.set(thread, steerer)
-  const update = { ...user('focus on tests'), source: { kind: 'user' }, id: 'followup-id' }
+  let occurrence = 0
+  const newUpdate = () => ({ ...user('focus on tests'), source: { kind: 'user' }, id: 'followup-' + ++occurrence })
+  let update = newUpdate()
   const addSteer = () => {
     queued.push(update)
     ctx.emit('session/event', session, { type: 'agent/inbox/spliced', data: { target: 'next-step', inserted: [update] } })
@@ -330,6 +332,7 @@ try {
     incomplete_details: { reason: 'steered' }, output: [message('before')] } }, 100)
   await configure({ transport: 'websocket', steering: true })
   for (const final of [earlier, steerUsage(completed('origin', [message('before')]), 100)]) {
+    update = newUpdate()
     const count = requests.length
     onDelta = addSteer
     actions.push(send(created('origin'), { type: 'response.output_text.delta', output_index: 0, content_index: 0,
@@ -349,20 +352,66 @@ try {
     assert.deepEqual(queued, [])
     assert.deepEqual(history.splice(0), [update])
   }
+  update = newUpdate()
   queued.push(update)
   actions.push(send(created('origin')), send(accepted, { type: 'response.steer.failed', steer, error: { code: 'steering_not_supported' } },
     completed('origin', [message('unmodified')])))
   assert.equal((await run(baseInput, steerOptions)).finish.kind, 'stop')
   assert.deepEqual(queued, [update]); assert.deepEqual(history, [])
   await configure({ transport: 'auto' })
-  const lostAt = requests.length
-  actions.push(send(created('origin')), socket => { send(accepted, earlier)(socket); socket.close() })
-  const lost = await run(baseInput, steerOptions)
-  assert.equal(lost.finish.failure.code, 'STREAM_CLOSED')
-  assert.ok(!policy.retryableCodes.includes(lost.finish.failure.code))
-  assert.equal(lost.usage.totalTokens, 104)
-  assert.equal(requests.length, lostAt + 2)
-  assert.deepEqual(queued, [update]); assert.deepEqual(history, [])
+  const finalBefore = steerUsage(completed('origin', [message('before')]), 100)
+  for (const [predecessor, loseSuccessor, change] of [
+    [earlier, socket => socket.close(1000)],
+    [finalBefore, send({ type: 'response.steer.failed', steer, error: { code: 'response_not_found' } })],
+    [earlier, null, 'edit'],
+    [finalBefore, null, 'withdraw'],
+  ]) {
+    if (!queued.length) { update = newUpdate(); queued.push(update) }
+    const at = requests.length
+    const edited = { ...update, content: user('edited followup').content }
+    const expected = change === 'edit' ? [edited] : change === 'withdraw' ? [] : [update]
+    actions.push(send(created('origin')), socket => {
+      send(accepted, predecessor)(socket)
+      if (loseSuccessor) { loseSuccessor(socket); return }
+      // The pong follows the predecessor on the same connection. Change the
+      // actual inbox before allowing the server's buffered successor to arrive.
+      socket.once('pong', () => {
+        queued.splice(0, 1, ...expected)
+        ctx.emit('session/event', session, { type: 'agent/inbox/spliced',
+          data: { target: 'next-step', removedCount: 1, inserted: expected } })
+        send(created('stale'), { type: 'response.output_text.delta', response_id: 'stale', output_index: 0, delta: 'stale text' },
+          { type: 'response.output_item.done', response_id: 'stale', output_index: 1, item: call },
+          steerUsage(completed('stale', [message('stale text'), call]), 900))(socket)
+      })
+      socket.ping()
+    })
+    const saved = await run(baseInput, steerOptions)
+    assert.equal(saved.finish.kind, 'stop', JSON.stringify(saved.finish))
+    assert.equal(saved.replayState.response.responseId, 'origin')
+    assert.equal(saved.replayState.response.codexWsSteerFallback, predecessor === earlier ? 'steered' : 'completed')
+    assert.equal(saved.replayState.response.codexWsSteered, undefined)
+    assert.equal(saved.replayState.response.codexWsBinding, undefined)
+    assert.deepEqual(saved.blocks().map(b => b.text), ['before'])
+    assert.equal(saved.usage.totalTokens, 104)
+    assert.equal(requests.length, at + 2)
+    assert.deepEqual(queued, expected); assert.deepEqual(history, [])
+    // The native step claims the edited input. Withdrawal leaves a later,
+    // independent request with no trace of the removed input.
+    const next = queued.shift() ?? user('independent request')
+    const nextInput = [...baseInput, saved.message({ provider, model, replayState: saved.replayState }), next]
+    actions.push(send(completed('native-followup', [message('after')])))
+    assert.equal((await run(nextInput, steerOptions)).finish.kind, 'stop')
+    assert.equal(requests.length, at + 3)
+    assert.notEqual(requests[at].socket, requests[at + 2].socket)
+    assert.equal(requests[at + 2].body.previous_response_id, undefined)
+    const sentInput = JSON.stringify(requests[at + 2].body.input)
+    assert.equal(sentInput.split(next.content[0].text).length, 2)
+    assert.doesNotMatch(sentInput, /stale text|call_1/)
+    if (change) assert.doesNotMatch(sentInput, /focus on tests/)
+    assert.deepEqual(queued, []); assert.deepEqual(history, [])
+  }
+  update = newUpdate()
+  queued.push(update)
   actions.push(send(created('origin')), send(accepted, completed('origin', [call]), { type: 'response.steer.pending', steer }))
   const waiting = await run(baseInput, steerOptions)
   assert.equal(waiting.finish.kind, 'tool-calls')
@@ -386,7 +435,7 @@ try {
   await run(baseInput, steerOptions)
   assert.equal(requests.length, count + 3)
   assert.deepEqual(queued, [update])
-  console.log('WS steer: inline, completion race, acknowledged failure, pending tool result and disabled routes passed')
+  console.log('WS steer: inline, completion race, acknowledged failure, stale successors after editing or withdrawal, pending tool result and disabled routes passed')
   await mode(false)
   assert.equal(await bypass(), 'native')
   console.log('DSH', host('@deepseek-ai/dsh-llm/package.json').version, 'startup prewarm, llm/stream, tool/metadata recovery, key rotation, speed tiers, metered retry guard and Persistent passed')

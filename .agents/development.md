@@ -43,6 +43,10 @@
 
 若出现客户端工具调用，原生队列正常消费，只有原连接、原响应、消息 ID 和文本摘要均匹配时才去掉增量帧里的重复指令。断线或换连接的完整请求仍包含该输入。失败或未确认时不主动移除排队消息。
 
+交接断线或宿主在交接前撤回、编辑指令时，关闭旧连接；仅在前一响应终态有效且没有未确认客户端工具调用时，以原生 `stop` 结束该步，由宿主消费仍在队列中的输入。遭撤回或修改的后继帧不写入会话、不执行工具。回放诊断字段 `codexWsSteerFallback` 区分有效完成与被插话打断，不建立旧连接的续接基线。
+
+[宿主状态流](../src/host/steering-status.ts)和 [Web 状态桥](../src/client/steering.ts)按会话与提交 ID 提供追加状态，不改写原生发送模式和队列，不传输输入内容。
+
 ## 远程压缩与缓存
 
 [异步预压缩](../src/host/async-compact.ts)参照 [Codex 后台候选](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/async_compaction.rs)。`asyncCompact` 和 `steering` 按提供商保存，默认均关闭；`asyncCompactPercent` 可配置 `1`–`100` 整数百分比（缺省 `65`，对齐 Codex `model_async_compact_threshold_percent`）。已启用远程压缩且占用达到阈值时，正文流开始后并发发起 V2 请求（WS 优先和 SSE 渠道走独立 HTTP/SSE，显式仅 WS 渠道走独立 WS 池），沿用正文实际的连接池键、`turn_id`、`x-codex-turn-state`、`window_number` 和 `context_window_id`，禁用缓存时也保持一致。每会话保留一个候选，最长 10 分钟，失败不探测独立压缩接口。仅 DSH 的压缩事务可采纳，检查渠道、模型、凭据、工具、历史前缀与选区。自动压力可只替换匹配的前缀，轮末压缩在候选之后仅追加纯工具/助手步骤时也可拼接后缀采纳，手动选区保持原样。后缀保留同模型的推理密文并计入检查点大小；换模回放时不发送旧模型的推理、时钟事件、消息阶段或工具命名空间。复用的检查点标记 `codexWs.prepared`，新窗口在收到自身首个样本前不会按旧计量再次预压缩。
@@ -72,6 +76,7 @@
 - [压缩联调](../tests/compaction.compat.mjs)使用真实预设注册表、隔离组、压缩服务及本机 WebSocket，模拟会话和远端响应，覆盖已完成工具步骤的压力压缩、短选区保护、重新导入插件后立即压缩与断线重放：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/compaction.compat.mjs`。
 - 轮末压缩与时钟兼容：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --post-turn`。在隔离的 Web 会话中重现 `Unsupported tool type: clock`，检查最终回答、轮末压缩和下一轮检查点。最低版本换成 `0.2.2-rc.5`。
 - [Provider 联调](../tests/provider.compat.mjs)从目标运行时载入 Cordis 和 DSH LLM，在本机 WebSocket 服务上验证打包后的插件。
+- 实时追加专项对两个端点运行 `dsh-plugin-tools compat exec --version <版本> --offline -- node tests/composer.browser.mjs --live --busy-steering`；追加 `--mobile` 在 iPhone 13 模拟视口验证点击发送，默认桌面验证 Enter。场景覆盖原生忙时发送、追加状态桥、同连接续答及下一轮单次回放。
 - 断线恢复：`dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node tests/composer.browser.mjs --recovery`。在独立 Web 会话中发送部分正文和未完成的函数参数后断开 WS，检查宿主重新请求，后续历史不包含中断内容。
 - 运行 `dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --live`，以及 `0.2.2-rc.5` 对应命令。用独立的 Web 会话和本机 WS 对照并发预压缩、轮末采纳、插话发送、自动续答及下一轮单次回放。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
