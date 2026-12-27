@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-ws",
-  "version": "0.0.1",
+  "version": "0.0.1-dev.28",
   "description": "在 DSH 中按渠道配置 Codex 传输、缓存和远程压缩，按模型配置 Responses Lite、加速、推理和输出详略。",
   "type": "module",
   "main": "./lib/index.js",
