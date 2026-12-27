@@ -3,7 +3,7 @@ import type { SocketPool } from '../features/transport.ts'
 import { poolKey } from '../features/continuation.ts'
 import { resolveSettings, hasOverride } from './config.ts'
 import { eligibleProviderRoutes, type Route } from './providers.ts'
-import { modelPreset, record, type Preferences, type ProviderState } from '../shared/contracts.ts'
+import { MODEL_DEFAULTS, modelSettings, record, type ProviderState } from '../shared/contracts.ts'
 
 export function createRuntime(ctx: HostContext, config: unknown, socketPool?: SocketPool) {
   const eligibleRoutes = (): Route[] => {
@@ -49,33 +49,36 @@ export function createRuntime(ctx: HostContext, config: unknown, socketPool?: So
 
   // Only the selected route resolves a credential, and only when making a request.
   const localClocks = new Set<string>()
-  const standardResponses = new Map<string, string>()
+  const liteDecisions = new Map<string, { provider: string; model: string; standard: boolean }>()
   const remember = (set: Set<string>, key: string) => () => {
     if (set.size >= 256) set.delete(set.values().next().value ?? '')
     set.add(key)
   }
-  const rememberStandard = (key: string, provider: string) => () => {
-    if (standardResponses.size >= 256) standardResponses.delete(standardResponses.keys().next().value ?? '')
-    standardResponses.set(key, provider)
+  const resetStandardResponses = (provider: string, model: string) => {
+    for (const [key, owner] of liteDecisions) {
+      if (owner.provider === provider && owner.model === model) liteDecisions.delete(key)
+    }
   }
-  const resetStandardResponses = (provider: string) => {
-    for (const [key, owner] of standardResponses) if (owner === provider) standardResponses.delete(key)
-  }
-  const runtime = async (route: Route, prefs: Preferences & Pick<ProviderState, 'modelPresets'>, persistent = false, model?: string) => {
-    const { transport, fast, cacheTtl, responsesLite } = prefs
+  const runtime = async (route: Route, prefs: ProviderState, persistent = false, model?: string) => {
+    const { transport, cacheTtl } = prefs
     const provider = hasOverride(config) ? {} : await inheritedProvider(route)
-    const settings = { ...resolveSettings(config, provider, route.provider), transport, fast, cacheTtl,
-      responsesLite: responsesLite === 'auto' ? undefined : responsesLite, persistent, socketPool }
+    const settings = { ...resolveSettings(config, provider, route.provider), transport, cacheTtl, persistent, socketPool,
+      ...(model ? modelSettings(prefs, model) : MODEL_DEFAULTS) }
     if (!model) return { settings, transport }
     // Credential, endpoint, provider and model are all part of the capability key.
     const key = poolKey(settings, undefined, route.provider, undefined, model)
+    // A late rejection may only mark the decision for the configuration that sent the request.
+    const decision = liteDecisions.get(key) ?? { provider: route.provider, model, standard: false }
+    if (settings.responsesLite && !liteDecisions.has(key)) {
+      if (liteDecisions.size >= 256) liteDecisions.delete(liteDecisions.keys().next().value ?? '')
+      liteDecisions.set(key, decision)
+    }
     return {
       transport,
       settings: {
         ...settings,
-        modelPreset: modelPreset(prefs, model),
-        standardResponses: standardResponses.has(key),
-        rememberStandardResponses: rememberStandard(key, route.provider),
+        standardResponses: decision.standard,
+        rememberStandardResponses: () => { decision.standard = true },
         ...(persistent ? { localClock: localClocks.has(key), rememberLocalClock: remember(localClocks, key) } : {}),
       },
     }

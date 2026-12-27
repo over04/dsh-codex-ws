@@ -16,6 +16,8 @@ try {
   assert.equal(settings.configurationError, '')
   assert.equal(resolveSettings({ apiKeyEnv: '' }, provider).source, 'dsh')
   assert.equal(Config.dict.apiKeyEnv.meta.default, '')
+  assert.ok(!('verbosity' in Config.dict))
+  assert.ok(!('verbosity' in resolveSettings({ verbosity: 'high' }, provider)))
   assert.equal(resolveSettings({}).apiKey, '', 'no ambient credentials or Codex fallback')
   assert.equal(resolveSettings({}).baseURL, '', 'no hardcoded relay or Codex fallback')
   assert.ok(resolveSettings({}).configurationError)

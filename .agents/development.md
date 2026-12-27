@@ -3,12 +3,13 @@
 ## 插件接入
 
 - [宿主](../src/index.ts)保留 Cordis 的 `codex-ws` 标识、`/codex-ws/state` 路由和 `$DSH_HOME/codex-ws/state.json`。包名和 Web 模块名都是 `dsh-codex-ws`。
-- [渠道选择](../src/host/providers.ts)从 `llm/listConfigurableProviders` 和脱敏设置确定路由，仅接管明确配置 `openai-responses` 的 API Key 渠道。[配置](../src/host/config.ts)按请求读取，覆盖地址和密钥必须成对。密钥仅供宿主使用。Codex 模式默认关闭，直接透传原适配器与原生压缩服务；开启后接管该渠道的请求（含纯 SSE），初始协议为 WS 优先。
+- [渠道选择](../src/host/providers.ts)从 `llm/listConfigurableProviders` 和脱敏设置确定路由，仅接管明确配置 `openai-responses` 的 API Key 渠道。[配置](../src/host/config.ts)按请求读取，覆盖地址和密钥必须成对。密钥仅供宿主使用。Codex 模式默认关闭，直接透传原适配器与原生压缩服务；开启后接管该渠道的请求，初始协议为 SSE。
 - [压缩接入](../src/host/compaction.ts)通过 `agentPresets.serviceFor()` 获取 Web 预设隔离组中的服务，同一实例只接管一次，最后一个 Agent 离开或卸载时复原。宿主直接提供服务时仍用 `ctx.inject()`。开关独立于会话保存。[远程请求](../src/features/compact.ts)优先 Codex V2，仅明确拒绝触发项时使用独立压缩接口。[检查点](../src/features/checkpoint.ts)随 DSH 摘要块保存，按来源匹配后重放。
 - [请求](../src/features/responses.ts)处理文件、图片、工具与推理档位。[事件映射](../src/features/mapper.ts)输出 DSH 的内容块、用量和唯一终态。[回放](../src/features/replay.ts)只从匹配的来源恢复推理密文与消息阶段。图片依赖宿主附件服务。模型仅支持文本时使用占位内容。
 - [传输](../src/features/transport.ts)在 WS 优先模式使用会话级恢复，显式 WebSocket 和 SSE 固定协议。连接按渠道、端点、凭据、会话、用途及实际握手身份隔离。完成后到达的连接级限额通知可以忽略，其他意外帧淘汰连接。
 - [Web 适配](../src/client/adapter.ts)在 `settings.models.provider-card` 插槽内取得当前行。两个版本没有独立的高级设置插槽，[界面](../src/client/index.ts)用宿主 React Portal 挂载到该行的原生折叠区（新版 FoldSection，旧版 details），跟随编辑器挂载、折叠和草稿协议；卸载断开行内观察器。
-- [状态路由](../src/host/state.ts)按提供商保存选项。默认关闭 Codex 模式，启用后默认使用 SSE、标准 Responses、无加速、不启用远程压缩。`modelPresets` 只记录手选的非第三方预设；[能力表](../src/features/model-info.ts)不匹配模型名称。`responsesLite` 默认为 `auto`，布尔值优先于模型预设。切换预设或 Lite 会清理渠道空闲连接与协商缓存，已发出的请求不受影响。
+- [状态路由](../src/host/state.ts)按渠道保存模式、传输、实时追加、提示缓存时长与压缩策略。`modelSettings` 按实际模型 ID 只保存非默认选项。`settings` 逐项写入，`resetModel` 只重置当前模型的选项、视频和 Persistent 许可。渠道重置不触碰模型或总开关。
+- [模型控件](../src/client/model-settings.ts)只在 Responses Lite 旁提供型号说明。禁止按模型 ID 推断配置；[模型声明](../src/features/model-info.ts)读取宿主显式声明的推理档位与协议限制。默认关闭 Lite 和加速，推理摘要自动，不指定推理强度和输出详略。会话显式档位优先于模型默认值。[运行时](../src/host/runtime.ts)统一为正文、启动预热和压缩解析选项。
 - [推理面板](../src/client/power.ts)通过 `conversation.input.model.options` 仅为已开启 Codex 模式的当前提供商展示。普通档位使用会话模型目录的 `select`。[滑块](../src/client/slider.ts)连续更新位置，跨档时更新预览，松手或滚轮停下后提交一次。[主题适配](../src/client/theme-bridge.ts)遵循同一条件，不修改主题文件。
 - Persistent 仅按渠道与实际模型 ID 手动声明，`persistentModels` 缺省为空；`allowPersistent` 修改许可，`persistent` 仅切换指定会话。[模型开关](../src/client/persistent.ts)决定面板是否显示 ∞。状态键只含会话、渠道和模型，视频和持续推理标志只用于订阅。点按 ∞ 或越过最高档按住启用，不覆盖普通档位；从 ∞ 拖回时先选档，再退出持续推理。
 - 持续推理优先使用公开 Responses 协议 `reasoning.experimental.persistent.deadline: "24h"` 和 `clock`，不发 `effort`。仅对正文与对应远程压缩生效。时序项附在相邻回放块上，不作为本地工具执行。
@@ -29,7 +30,7 @@
 
 - [握手](../src/features/handshake.ts)按同步构造的 Undici 请求对象关联状态、服务端等待时间、请求 ID 和连接错误码；成功握手兼容两种协商上限事件。所有监听器在建连完成、失败或取消时释放。
 - [轮次路由](../src/features/routing.ts)按 `agents.turnBoundaryOf(session).openTurnStartSeq` 区分用户和后台触发的真实轮次，缺失宿主投影时使用最后一条直接用户消息的 ID，分离可变元数据和可续接的规范输入。同一轮自动压缩和轮末自动压缩（`post_turn`）只推进 `window_number` 与 UUID 格式的 `context_window_id`，复用 `turn_id` 和首次有效的 `x-codex-turn-state`，实际换轮才切换路由。手动压缩单独路由。窗口号随检查点持久化，冷恢复、回滚和重复密文均以会话中的窗口为准。请求头附带 `x-codex-exclude` 和 `x-codex-exclude-stream-fields`；只在提示值可安全写入请求头时发送 `x-codex-routing-hint`，正文保留原模型 ID。
-- [Responses Lite](../src/features/lite.ts) 默认跟随预设，支持 `additional_tools`、增量 `tool-addition`、稳定内容哈希 `id`、`reasoning.context: "all_turns"` 和 `function_call.namespace`。只有在没有输出或用量且上游明确拒绝 Lite 时才重建为标准请求，包括仅携带 Lite 请求头或 WS 元数据的情况。标准格式不发送普通历史或检查点中的 `namespace`。按来源、端点、凭据、提供商和模型记忆回退结果；切换 `responsesLite` 或预设会清除该提供商的记忆。
+- [Responses Lite](../src/features/lite.ts) 按渠道和模型手动启用，支持 `additional_tools`、增量 `tool-addition`、稳定内容哈希 `id`、`reasoning.context: "all_turns"` 和 `function_call.namespace`。只有在没有输出或用量且上游明确拒绝 Lite 时才重建为标准请求，包括仅携带 Lite 请求头或 WS 元数据的情况。标准格式不发送普通历史或检查点中的 `namespace`。按来源、端点、凭据、提供商和模型记忆结果；切换 Lite 只清除该渠道下当前模型的记录。
 - [启动预热](../src/host/prewarm.ts)按 [Codex 0.180.0](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/startup_prewarm.rs) 的前台抢占时序执行。仅新建或清空后空闲的 Agent（含首轮前切模重热）、WS 优先、具有提示缓存标识的普通模式会话参与；`prewarm: false` 关闭。就绪请求不串行补发预热。工具与 `projectOptions` 一致地移除 `deferLoading`，由宿主的作用域组装，不提交会话事件；预热只发送开发者前缀和工具声明。握手受 `connectTimeoutMs` 限制，空闲预热允许完成大前缀预填充，前台抢占时等待上限仍按起算时刻受 `connectTimeoutMs` 约束；发送前有输入则交出连接，发送后等候完成，仅在同连接、配置及前缀均匹配时复用响应 ID。热重载、历史恢复、辅助任务和重连不补预热。
 - [重试](../src/features/recovery.ts)以一次流为单位：`streamMaxRetries` 默认 5，连接超时 15 秒，流空闲超时 300 秒；优先取 Retry-After，否则从 200 毫秒开始指数退避并加 ±10% 抖动。WS 优先在 HTTP 426、超出协商帧长、首帧前以 1009 关闭或重试耗尽时切换到 SSE。握手 426 禁用当前客户端的 WS；其他回退在 max(5 分钟, Retry-After) 后由新前台请求重探，旧一代连接不能回池。HTTP 接手后使用新的流重试预算。最终预算耗尽使用 `CODEX_RETRY_EXHAUSTED`，避免叠加 DSH 默认重试。
 - [运行实例](../src/host/lifecycle.ts)按 Agent 归属连接和降级状态。`agent/disposed` 中止请求并清理本实例，原会话重新加载时保留缓存身份、重新允许 WS。热重载按 Agent 对象验证，避免旧实例释放误伤新客户端。
@@ -80,6 +81,7 @@
 - 断线恢复：`dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node tests/composer.browser.mjs --recovery`。在独立 Web 会话中发送部分正文和未完成的函数参数后断开 WS，检查宿主重新请求，后续历史不包含中断内容。
 - 运行 `dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs --live`，以及 `0.2.2-rc.5` 对应命令。用独立的 Web 会话和本机 WS 对照并发预压缩、轮末采纳、插话发送、自动续答及下一轮单次回放。
 - [浏览器回归](../tests/composer.browser.mjs)使用临时 Web 配置和本机 WebSocket 与 SSE 服务。先安装 Playwright WebKit，再对两个版本分别运行以下命令。可在脚本名后传入已存在的截图目录。
+- 模型设置专项：`dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node tests/composer.browser.mjs --model-settings`。覆盖桌面和手机视口、五项独立选择、唯一的 Lite 说明、跨模型保存、渠道与模型重置以及实际 SSE 请求。
 - 视频专项：`dsh-plugin-tools compat exec --version 0.4.0-alpha.2 --offline -- node tests/composer.browser.mjs --video`，换成 `0.2.2-rc.5` 复测旧版。需要 WebKit 和本机 FFmpeg（仅生成测试视频）。使用独立工作目录、两种视口与本机模拟 Files、SSE 和 WS，并通过真实的 Workspace Files RPC 读取工作区视频，不访问付费模型。
 - 只验证推理面板：`dsh-plugin-tools compat exec --version 0.3.0-rc.4 --offline -- node tests/composer.browser.mjs 输出目录 --power`。最后可再传本机 `dsh-claude-style` 的包目录，在临时配置中逐帧检查独立弹窗和模型菜单选档时的按钮位置与焦点。在主题包目录后加 `--mobile` 可单独检查手机视口。
 - 视频与推理联动：在 `--power` 的主题包目录后加 `--video`，检查视频和 Persistent 同时打开时的桌面、手机选档和附件间距。模拟网关在 `/v1/responses` 接受对话、在 `/v1/files` 接受上传。

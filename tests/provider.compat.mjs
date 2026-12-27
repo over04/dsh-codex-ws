@@ -82,7 +82,8 @@ try {
     return res.body
   }
   const mode = async enabled => {
-    const body = await configure({ enabled, responsesLite: true })
+    const body = await configure({ enabled })
+    if (enabled) await configure({ model, settings: { responsesLite: true } })
     assert.equal(body.providers.find(row => row.provider === provider).enabled, enabled)
   }
   const bypass = () => ctx.waterfall('llm/stream', { provider, model, messages: [] }, () => 'native')
@@ -192,13 +193,9 @@ try {
   assert.equal(actions.length, 0)
   assert.equal(requests.length, 9)
   assert.equal(body.service_tier, undefined)
+  await configure({ transport: 'auto' })
   for (const [fast, expected] of [['fast', 'priority'], ['ultrafast', 'ultrafast'], ['disabled', undefined]]) {
-    const res = { setHeader() {}, end() {} }
-    await handler({ method: 'POST', on(event, cb) {
-      if (event === 'data') cb(Buffer.from(JSON.stringify({ provider, fast, transport: 'auto' })))
-      if (event === 'end') cb()
-    } }, res)
-    assert.equal(res.statusCode, 200)
+    await configure({ model, settings: { fast } })
     actions.push(send(completed(fast, [message(fast)])))
     assert.equal((await run([user('speed')])).finish.kind, 'stop')
     assert.equal(requests.at(-1).body.service_tier, expected)
@@ -282,7 +279,7 @@ try {
   assert.deepEqual(requests.at(-1).body.input[0].tools.map(t => t.type), ['namespace'])
   assert.equal(requests.at(-1).body.input.some(item => item.type === 'reasoning_deadline'), false)
   // Exercise the actual plugin registration, prepared call and idle WS handoff on loopback.
-  await configure({ transport: 'auto', fast: 'disabled' })
+  await configure({ transport: 'auto' })
   const sessionId = 'startup-test'
   const agent = { session: { id: sessionId }, status: 'idle', model: { current: () => ({ provider, model }) },
     inbox: { nextTurn: [], nextStep: [] } }

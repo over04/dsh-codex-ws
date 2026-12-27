@@ -14,7 +14,7 @@ function watch(status, selection = scope, transport = 'auto', enabled = true) {
   res.write = message => res.data.push(message.trim().slice(6))
   res.end = message => { if (message) res.write(message); res.ended = true; res.emit('close') }
   status.watch({ url: '/codex-ws/state?' + new URLSearchParams(selection) }, res,
-    [{ provider: selection.provider, enabled, transport, fast: 'disabled' }])
+    [{ provider: selection.provider, enabled, transport, remoteCompact: false }])
   return res
 }
 
@@ -24,7 +24,7 @@ test('remote progress requires the exact opted-in provider even for identical se
     const res = Object.assign(new EventEmitter(), { data: [], setHeader() {}, write(data) { this.data.push(data.trim()) }, end() {} })
     const query = new URLSearchParams({ provider, sessionId: 's', compaction: 'c' })
     status.watch({ url: '/codex-ws/state?' + query }, res, ['a', 'b', 'c'].map(id => ({
-      provider: id, enabled: id !== 'c', remoteCompact: true, transport: 'sse', fast: 'disabled' })))
+      provider: id, enabled: id !== 'c', remoteCompact: true, transport: 'sse' })))
     return res
   }
   const a = connect('a'), b = connect('b')

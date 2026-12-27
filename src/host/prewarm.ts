@@ -1,7 +1,7 @@
 import type { HostContext, PresetAgent, StartupAssembly } from './context.ts'
 import type { createRuntime } from './runtime.ts'
 import type { registerStateRoute } from './state.ts'
-import { record } from '../shared/contracts.ts'
+import { record, samePreferences } from '../shared/contracts.ts'
 import { buildCreateBody, systemText } from '../features/responses.ts'
 import { prewarmSession } from '../features/transport.ts'
 
@@ -41,7 +41,7 @@ export async function prepareStartup(ctx: HostContext, config: unknown, state: R
     const current = agent.model?.current()
     return !signal.aborted && agent.status === 'idle' && !agent.inbox?.nextTurn.length && !agent.inbox?.nextStep.length &&
       !session.requestHeader?.() && current?.provider === provider && current.model === model &&
-      current.reasoningEffort === selection.reasoningEffort && state.preferences(provider) === prefs &&
+      current.reasoningEffort === selection.reasoningEffort && samePreferences(state.preferences(provider), prefs, model) &&
       !state.persistent(route, sessionId, model)
   }
   if (!idle()) return

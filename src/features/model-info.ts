@@ -1,24 +1,28 @@
-import { record, type Fields, type ModelPreset } from '../shared/contracts.ts'
+import { EFFORTS, isRecord, record, validId, type Effort, type Fields } from '../shared/contracts.ts'
 
-// The model name is only a key into user settings. In particular, an alias
-// identical to a public model must still get the third-party defaults.
-const presets: Record<ModelPreset, { effort?: 'low' | 'medium'; lite: boolean; verbosity?: 'low' | 'high'; priority: boolean }> = {
-  'third-party': { lite: false, priority: false },
-  standard: { effort: 'medium', lite: false, verbosity: 'low', priority: true },
-  'lite-low': { effort: 'low', lite: true, verbosity: 'low', priority: true },
-  'lite-medium': { effort: 'medium', lite: true, verbosity: 'low', priority: true },
-  'lite-low-basic': { effort: 'low', lite: true, verbosity: 'low', priority: false },
-  'lite-detailed': { effort: 'medium', lite: true, verbosity: 'high', priority: false },
+// Only explicitly declared wire mappings constrain the user's choice of a default level.
+function declaredEfforts(mapping: unknown): Effort[] | undefined {
+  if (mapping === false) return []
+  if (!isRecord(mapping)) return
+  return EFFORTS.filter(level => validId(mapping[level]))
 }
 
-export function modelInfo(model: string, profile: Fields, preset: ModelPreset = 'third-party') {
+/** Expose selectable levels only, not the channel profile or its wire mappings. */
+export function effortChoices(profile: Fields) {
+  const entries = Array.isArray(profile.models)
+    ? profile.models.map(item => [record(item).id, item] as const)
+    : Object.entries(record(profile.modelOverrides))
+  const choices = entries.flatMap(([id, item]) => {
+    const levels = declaredEfforts(record(item).reasoningEfforts)
+    return validId(id) && levels ? [[id, levels] as const] : []
+  })
+  return choices.length ? Object.fromEntries(choices) : undefined
+}
+
+export function modelInfo(model: string, profile: Fields) {
   const declared = Array.isArray(profile.models) ? profile.models.find(row => record(row).id === model) : undefined
-  const row = record(declared ?? record(profile.modelOverrides)[model])
+  const overrides = record(profile.modelOverrides)
+  const row = record(declared ?? (Object.hasOwn(overrides, model) ? overrides[model] : undefined))
   const compat = { ...record(profile.compat), ...record(row.compat) }
-  const summary = row.reasoningSummary ?? profile.reasoningSummary ?? (preset === 'third-party' ? 'auto' : 'none')
-  return {
-    ...presets[preset], compat, effortMapping: row.reasoningEfforts,
-    summary: compat.supportsReasoningSummary !== false && (summary === 'auto' || summary === 'concise' || summary === 'detailed')
-      ? summary : undefined,
-  }
+  return { compat, effortMapping: row.reasoningEfforts, efforts: declaredEfforts(row.reasoningEfforts) }
 }

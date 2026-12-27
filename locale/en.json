@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "Enable Codex mode in provider settings to configure transport, speed and remote compaction. Enable video input and Persistent reasoning per model. Codex mode is off by default."
+    "description": "Enable Codex mode in advanced provider settings to configure transport, caching and remote compaction. Expand a model to set Responses Lite, speed, reasoning, verbosity and video input. Codex mode is off by default."
   }
 }

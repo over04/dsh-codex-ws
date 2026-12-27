@@ -6,7 +6,7 @@ import type { FileAttachmentRef, ImageAttachmentRef, RequestImageAttachment } fr
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { assistantText, isTimingItem, readSignature, reasoningItem, replayBlocks, replayTiming, wireCallId } from './replay.ts'
 import type { Settings } from '../host/config.ts'
-import { record, validId, videoType, type Fields, type Transport, type VideoRead } from '../shared/contracts.ts'
+import { isEffort, record, validId, videoType, type Fields, type ModelSettings, type Transport, type VideoRead } from '../shared/contracts.ts'
 import type { createVideoStore, VideoPart } from './video.ts'
 import type { CreateBody } from './wire.ts'
 import { nonempty } from './wire.ts'
@@ -54,7 +54,7 @@ export function wireEffort(effort: unknown, mapping?: unknown) {
   if (mapped === null) return
   if (typeof mapped === 'string' && mapped) return mapped
   if (effort === 'off') return
-  if (typeof effort === 'string' && ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) return effort
+  if (isEffort(effort)) return effort
   throw Object.assign(new Error('Unknown Responses reasoning effort'), { code: 'UNSUPPORTED_REASONING_EFFORT' })
 }
 
@@ -87,7 +87,7 @@ function inputParts(blocks: readonly Block[]): InputPart[] {
  * Keeping this full body available permits safe reconstruction after connection loss.
  */
 export function buildCreateBody(
-  settings: Pick<Settings, 'modelPreset' | 'verbosity' | 'fast' | 'persistent' | 'localClock' | 'cacheTtl' | 'responsesLite' | 'standardResponses'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
+  settings: ModelSettings & Pick<Settings, 'persistent' | 'localClock' | 'cacheTtl' | 'standardResponses'> & Partial<Pick<Settings, 'baseURL' | 'source'>>,
   options: ProjectedOptions,
   { transport, profile = {}, userItems }: { transport: Transport; profile?: Fields; userItems?: Fields[] },
 ) {
@@ -98,10 +98,9 @@ export function buildCreateBody(
   const persistent = settings.persistent === true && !options.purpose
   const local = persistent && settings.localClock
   const thread = promptCacheKey(options.sessionId, options.purpose, options.provider)
-  const capability = modelInfo(options.model, profile, settings.modelPreset)
-  const { compat, effortMapping } = capability
+  const { compat, effortMapping, efforts } = modelInfo(options.model, profile)
   const developerRole = compat.supportsDeveloperRole === false ? 'system' : 'developer'
-  const lite = usesResponsesLite(settings, capability.lite)
+  const lite = usesResponsesLite(settings)
   let previousClock: TurnClock | undefined
   const instructions = []
   let index = 0
@@ -274,20 +273,21 @@ export function buildCreateBody(
         break
     }
   }
-  const requested = options.reasoningEffort ?? profile.reasoning ?? capability.effort
+  const defaultEffort = settings.effort !== 'default' && (!efforts || efforts.includes(settings.effort))
+    ? settings.effort : undefined
+  const requested = options.reasoningEffort ?? defaultEffort ?? profile.reasoning
   const effort = persistent ? undefined : wireEffort(requested, effortMapping)
   const disabled = effortMapping === false || (!effort && requested != null)
-  const summary = disabled || persistent || effort === 'none' ? undefined : capability.summary
+  const summary = disabled || persistent || effort === 'none' || compat.supportsReasoningSummary === false || settings.summary === 'none'
+    ? undefined : settings.summary ?? 'auto'
   const reasoning = persistent ? { experimental: { persistent: { deadline: '24h' } } }
     : disabled ? undefined : { ...(effort ? { effort } : {}), ...(summary ? { summary } : {}),
       ...(lite ? { context: 'all_turns' } : {}) }
   const openAI = /^https:\/\/api\.openai\.com(?:\/|$)/i.test(settings.baseURL ?? '')
   const cutoff = summary && openAI && compat.concurrentReasoningSummaries !== false
-  const verbosity = compat.supportsVerbosity === false ? undefined : settings.verbosity || capability.verbosity
+  const verbosity = compat.supportsVerbosity === false || settings.verbosity === 'default' ? undefined : settings.verbosity
   const tier = settings.fast === 'fast' ? 'priority' : settings.fast === 'ultrafast' ? 'ultrafast' : undefined
-  // A relay may explicitly offer additional tiers for its own model aliases.
-  const allowTier = Array.isArray(compat.serviceTiers) ? compat.serviceTiers.includes(tier)
-    : capability.effort ? capability.priority && tier === 'priority' : !openAI
+  const allowTier = !Array.isArray(compat.serviceTiers) || compat.serviceTiers.includes(tier)
   const hostedTools: Fields[] = persistent && !local ? [{ type: 'clock' }] : []
   if (items.some(item => item.role === 'user' && Array.isArray(item.content) &&
     item.content.some(part => record(part).type === 'input_video_reference'))) {

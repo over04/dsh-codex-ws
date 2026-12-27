@@ -1,8 +1,8 @@
 import { createProviderStore, registerViews, sessionDirectory, STATE_ROUTE, type CardProps, type MenuProps, type StatusProps } from './adapter.ts'
 import { createPersistentControls, modelSeats, modeKey, persistentStyles, type ModelSeat } from './persistent.ts'
-import { createPresetControl, presetStyles } from './model-preset.ts'
+import { createModelSettings, modelSettingsStyles } from './model-settings.ts'
 import { registerProgress } from './progress.ts'
-import { allowsPersistent, allowsVideo, CACHE_TTLS, FAST_MODES, TRANSPORTS, isVideoRead, modelPreset, record, validId,
+import { allowsPersistent, allowsVideo, CACHE_TTLS, TRANSPORTS, isVideoRead, modelEfforts, modelSettings, record, validId,
   type ActiveTransport, type PreferencePatch, type VideoRead } from '../shared/contracts.ts'
 import { videoBadgeStyle, videoCheckbox } from './video-setting.ts'
 import { registerVideoSubmit } from './video-submit.ts'
@@ -121,7 +121,7 @@ window.__ModuleLoader__?.load({
     const useProviders = () => useSyncExternalStore(store.subscribe, store.getSnapshot)
     const chinese = () => document.documentElement.lang.toLowerCase().startsWith('zh')
     const controls = createPersistentControls(React, chinese, (node, target) => require('react-dom').createPortal(node, target))
-    const PresetControl = createPresetControl(React)
+    const ModelSettingsControl = createModelSettings(React)
 
     // The provider-card seat is outside the form. Portal into this row's native
     // fold body, so DSH owns folding, keyboard handling and editor lifetime.
@@ -158,15 +158,14 @@ window.__ModuleLoader__?.load({
       }, [enabled])
       return h(React.Fragment, null, h('span', { ref: anchor, hidden: true }),
         target && require('react-dom').createPortal(children, target),
-        enabled && h('style', null, persistentStyles + presetStyles),
+        enabled && h('style', null, persistentStyles + modelSettingsStyles),
         renderModel && seats.map(seat => require('react-dom').createPortal(renderModel(seat), seat.target, seat.key)))
     }
 
     function ProviderCard({ provider, configured }: CardProps) {
       const row = useProviders().find(item => item.provider === provider.provider)
       const [pending, setPending] = useState(false)
-      const [error, setError] = useState('')
-      const [errorModel, setErrorModel] = useState('')
+      const [error, setError] = useState<{ message: string; model?: string; persistent?: boolean }>()
       const [postTurnDraft, setPostTurnDraft] = useState<string | null>(null)
       const [postTurnError, setPostTurnError] = useState('')
       const [asyncDraft, setAsyncDraft] = useState<string | null>(null)
@@ -176,7 +175,7 @@ window.__ModuleLoader__?.load({
       const clearLocal = () => {
         setPostTurnDraft(null); setPostTurnError('')
         setAsyncDraft(null); setAsyncError('')
-        setError(''); setErrorModel('')
+        setError(undefined)
       }
       const postTurnVisible = row.remoteCompact && !!row.postTurnCompactPercent
       const asyncVisible = row.remoteCompact && !!row.asyncCompact
@@ -205,29 +204,32 @@ window.__ModuleLoader__?.load({
           }
         }
         setPending(true)
-        setError('')
-        setErrorModel('model' in next ? next.model : '')
+        setError(undefined)
         try {
           await store.save(provider.provider, next)
           if ('model' in next) return
           if (hideFields || next.postTurnCompactPercent !== undefined) { setPostTurnDraft(null); setPostTurnError('') }
           if (hideFields || next.asyncCompact === false || next.asyncCompactPercent !== undefined) { setAsyncDraft(null); setAsyncError('') }
         } catch (err) {
-          setError(err instanceof Error && err.message === 'Model unavailable'
+          const message = err instanceof Error && err.message === 'Model unavailable'
             ? (zh ? '请先保存模型并开启 Codex 模式。' : 'Save the model and enable Codex mode first.')
-            : (zh ? '保存失败，请重试。' : 'Could not save. Please retry.'))
+            : (zh ? '保存失败，请重试。' : 'Could not save. Please retry.')
+          setError('model' in next ? { message, model: next.model, persistent: 'allowPersistent' in next } : { message })
         } finally { setPending(false) }
       }
       const renderModel = ({ model, disabled, inputs }: ModelSeat) => {
         const checked = allowsPersistent(row, model)
         const video = allowsVideo(row, model)
+        const failure = error?.model === model ? error : undefined
         return h(React.Fragment, null,
           inputs && require('react-dom').createPortal(videoCheckbox(React, inputs, zh, video, pending || disabled,
             () => save({ model, allowVideo: !video })), inputs),
-          h(PresetControl, { zh, value: modelPreset(row, model), disabled: pending || disabled,
-            change: preset => save({ model, modelPreset: preset }) }),
+          h(ModelSettingsControl, { zh, value: modelSettings(row, model), efforts: modelEfforts(row, model),
+            changed: video || checked || Object.hasOwn(row.modelSettings ?? {}, model), disabled: pending || disabled,
+            error: !failure?.persistent ? failure?.message : undefined,
+            change: settings => save({ model, settings }), reset: () => save({ model, resetModel: true }) }),
           h(controls.ModelSwitch, { checked, disabled: pending || disabled,
-            change: () => save({ model, allowPersistent: !checked }), error: errorModel === model ? error : undefined }))
+            change: () => save({ model, allowPersistent: !checked }), error: failure?.persistent ? failure.message : undefined }))
       }
       const group = <T extends string>(label: string, options: readonly T[], names: Record<T, string>,
         selected: T, change: (value: T) => void, disabled = false) =>
@@ -280,12 +282,11 @@ window.__ModuleLoader__?.load({
           ...(fieldError ? [h('div', { role: 'alert', className: 'invalid' }, fieldError)] : []))
       }
       const name = zh ? 'Codex 模式' : 'Codex mode'
-      const allDefault = !hasDraft && !row.modelPresets &&
-        row.transport === 'sse' && !row.steering && row.fast === 'disabled' &&
-        row.responsesLite === 'auto' && !row.remoteCompact && (!row.cacheTtl || row.cacheTtl === 'default') &&
+      const channelDefault = !hasDraft && row.transport === 'sse' && !row.steering && !row.remoteCompact &&
+        (!row.cacheTtl || row.cacheTtl === 'default') &&
         !row.postTurnCompactPercent && !row.asyncCompact && (!row.asyncCompactPercent || row.asyncCompactPercent === defaultPercent)
-      const resetAll = () => save({
-        transport: 'sse', steering: false, fast: 'disabled', responsesLite: 'auto', remoteCompact: false, resetModelPresets: true,
+      const resetChannel = () => save({
+        transport: 'sse', steering: false, remoteCompact: false,
         cacheTtl: 'default', postTurnCompactPercent: 0, asyncCompact: false, asyncCompactPercent: defaultPercent,
       })
       return h(AdvancedMount, { renderModel: row.enabled ? renderModel : undefined, onClose: clearLocal }, h('div', { className: 'dsh-codex-ws', 'aria-busy': pending },
@@ -293,10 +294,10 @@ window.__ModuleLoader__?.load({
         h('div', { className: 'bar' },
           h('span', { className: 'title' }, name),
           row.enabled && h('button', {
-            className: 'reset', type: 'button', disabled: pending || allDefault,
+            className: 'reset', type: 'button', disabled: pending || channelDefault,
             onMouseDown: (event: { preventDefault(): void }) => event.preventDefault(),
-            onClick: () => { void resetAll() },
-          }, zh ? '全部恢复默认' : 'Reset all'),
+            onClick: () => { void resetChannel() },
+          }, zh ? '恢复渠道默认' : 'Reset provider defaults'),
           h('button', { className: 'switch', type: 'button', role: 'switch', 'aria-label': name,
             'aria-checked': row.enabled, disabled: pending, onMouseDown: keepClick,
             onClick: () => save({ enabled: !row.enabled }) })),
@@ -307,13 +308,6 @@ window.__ModuleLoader__?.load({
           row.transport !== 'sse' && group(zh ? '实时追加指令' : 'Mid-turn steering', ['off', 'on'] as const, {
             off: zh ? '禁用' : 'Off', on: zh ? '启用' : 'On',
           }, row.steering ? 'on' : 'off', value => save({ steering: value === 'on' })),
-          group(zh ? '加速模式' : 'Speed', FAST_MODES, {
-            disabled: zh ? '禁用' : 'Off', fast: 'Fast', ultrafast: 'Ultrafast',
-          }, row.fast, fast => save({ fast })),
-          group('Responses Lite', ['auto', 'on', 'off'] as const, {
-            auto: zh ? '跟随预设' : 'Follow preset', on: zh ? '启用' : 'On', off: zh ? '禁用' : 'Off',
-          }, row.responsesLite === 'auto' ? 'auto' : row.responsesLite ? 'on' : 'off',
-          value => save({ responsesLite: value === 'auto' ? 'auto' : value === 'on' })),
           group(zh ? '远程压缩' : 'Remote compaction', ['on', 'off'] as const, {
             on: zh ? '启用' : 'On', off: zh ? '禁用' : 'Off',
           }, row.remoteCompact ? 'on' : 'off', value => save({ remoteCompact: value === 'on' })),
@@ -336,7 +330,7 @@ window.__ModuleLoader__?.load({
             row.asyncCompactPercent, asyncDraft, setAsyncDraft, asyncError, setAsyncError,
             asyncCompactPercent => save({ asyncCompactPercent }),
           )),
-        error && !errorModel && h('div', { role: 'alert' }, error)))
+        error && !error.model && h('div', { role: 'alert' }, error.message)))
     }
 
     function speedLabel(data: unknown) {
@@ -425,11 +419,12 @@ window.__ModuleLoader__?.load({
       const choice = sessionId && validId(provider) && validId(model) ? { sessionId, provider, model } : undefined
       const row = providers.find(item => item.provider === provider && item.enabled)
       const allowPersistent = !!choice && allowsPersistent(row, choice.model)
-      return { row, choice, snapshot, allowPersistent }
+      const effort = choice && row ? modelSettings(row, choice.model).effort : 'default'
+      return { row, choice, snapshot, allowPersistent, modelEffort: effort === 'default' ? undefined : effort }
     }
 
     function TransportStatus(props: StatusProps) {
-      const { row, choice, snapshot, allowPersistent } = useSelected(props)
+      const { row, choice, snapshot, allowPersistent, modelEffort } = useSelected(props)
       if (!choice || !row) return null
       const fixed = row.transport !== 'auto' ? row.transport : undefined
       const video = allowsVideo(row, choice.model)
@@ -437,14 +432,14 @@ window.__ModuleLoader__?.load({
       return h(React.Fragment, null,
         h(LiveStatus, { key: query, query, modes: allowPersistent, video, fixed }),
         h('style', null, videoBadgeStyle([row])),
-        h(controls.ThemeBridge, { key: 'panel:' + query, choice, snapshot, allowPersistent, selectEffort: props.selectEffort, locked: false }))
+        h(controls.ThemeBridge, { key: 'panel:' + query, choice, snapshot, allowPersistent, modelEffort, selectEffort: props.selectEffort, locked: false }))
     }
 
     function ModelOption(props: MenuProps) {
       const { locked, reportFailure, selectEffort } = props
-      const { row, choice, snapshot, allowPersistent } = useSelected(props)
+      const { row, choice, snapshot, allowPersistent, modelEffort } = useSelected(props)
       if (!choice || !row) return null
-      return h(controls.Option, { key: JSON.stringify(choice), choice, locked, reportFailure, snapshot, selectEffort, allowPersistent })
+      return h(controls.Option, { key: JSON.stringify(choice), choice, locked, reportFailure, snapshot, selectEffort, allowPersistent, modelEffort })
     }
 
     return {

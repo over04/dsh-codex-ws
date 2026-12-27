@@ -44,7 +44,7 @@ test('video is opt-in even for official names; explicit choices are isolated by 
     } }, res)
     assert.equal(res.statusCode, code)
   }
-  const enabled = (i, name = model) => allowsVideo(state.capabilities(routes[i]), name)
+  const enabled = (i, name = model) => allowsVideo(state.preferences(routes[i].provider), name)
   await save({ model, allowVideo: true }, 409)
   await save({ provider: 'official', enabled: true })
   await save({ enabled: true })
@@ -176,7 +176,7 @@ test('the native sink keeps an unsupported video draft across a model switch wit
   const sent = []
   const sendSession = async (...args) => { sent.push(args); return { kind: 'success' } }
   const controller = { sendSession, resolveDraftAttachments: () => [{ kind: 'file', file: media }] }
-  const row = { provider, enabled: true, fast: 'disabled', transport: 'auto', remoteCompact: false, responsesLite: true, videoModels: { [model]: true } }
+  const row = { provider, enabled: true, transport: 'auto', remoteCompact: false, videoModels: { [model]: true } }
   globalThis.fetch = async () => { reads++; return Response.json({ providers: [row] }) }
   t.after(() => { globalThis.fetch = original })
   let restore

@@ -21,10 +21,10 @@ function completedTurnKey(session: Session, id: string, turn: unknown, hasBounda
 // histories. DSH compactNow owns idle admission, the log lock and durable commit.
 export function registerPostTurn(ctx: HostContext, state: ReturnType<typeof registerStateRoute>,
   compact: (agent: PresetAgent, id: string, signal: AbortSignal, turnKey?: string) => Promise<unknown> | undefined) {
-  const jobs = new Map<Session, { provider: string; controller: AbortController }>()
+  const jobs = new Map<Session, { provider: string; model: string; controller: AbortController }>()
   ctx.effect(() => {
-    const unsubscribe = state.onChange(provider => {
-      for (const job of jobs.values()) if (job.provider === provider) job.controller.abort()
+    const unsubscribe = state.onChange((provider, _before, _after, model) => {
+      for (const job of jobs.values()) if (job.provider === provider && (!model || model === job.model)) job.controller.abort()
     })
     return () => {
       unsubscribe()
@@ -55,14 +55,14 @@ export function registerPostTurn(ctx: HostContext, state: ReturnType<typeof regi
     const routeTurnKey = completedTurnKey(session, id, turnNumber, typeof agents.turnBoundaryOf === 'function')
     const controller = new AbortController()
     job?.controller.abort()
-    jobs.set(session, { provider, controller })
+    jobs.set(session, { provider, model, controller })
     const run = async () => {
       if (controller.signal.aborted) return
       if (agent.whenIdle) await whileActive(agent.whenIdle(), controller.signal)
       const current = agent.model?.current()
       if (controller.signal.aborted || agents.get(id) !== agent || agent.session !== session || agent.status !== 'idle' ||
           current?.provider !== provider || current.model !== model || agent.inbox?.nextStep.length || agent.inbox?.nextTurn.length ||
-          session.surface?.nodes.at(-1) !== last || state.preferences(provider) !== prefs ||
+          session.surface?.nodes.at(-1) !== last ||
           !state.routes().some(route => route.provider === provider)) return
       const meter = ctx.get('tokenMeter'), capacity = meter?.contextPressure(session).contextWindow
       if (!meter || !capacity || !pressureRange(session, meter.measure(session), capacity, false, undefined, capacity, threshold)) return

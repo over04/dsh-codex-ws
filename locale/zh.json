@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Codex WS",
-    "description": "在提供商的高级设置中开启 Codex 模式，配置传输、加速与远程压缩。可按模型启用视频输入和 Persistent 持续推理。Codex 模式默认关闭。"
+    "description": "在提供商的高级设置中开启 Codex 模式，设置传输、缓存和远程压缩。展开模型可设置 Responses Lite、加速、推理、输出详略和视频输入。Codex 模式默认关闭。"
   }
 }

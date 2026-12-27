@@ -53,6 +53,7 @@ interface Lease {
   maxMessageBytes?: number
   policy?: SessionTransport
   provider?: string
+  responsesLite?: boolean
   generation: symbol
   continuation: ReturnType<typeof commitContinuation>
   pendingSteer?: QueuedSteer
@@ -273,6 +274,8 @@ async function acquire(settings: Settings, request: Request, fresh: boolean): Pr
     for (const entry of [...pool.idle].reverse()) {
       if (!reusable(entry) || Date.now() >= entry.idleUntil) { remove(entry, true); continue }
       if (entry.key !== key) continue
+      // Lite can differ only in WS metadata, which is excluded from the body fingerprint.
+      if (!!entry.responsesLite !== !!request.responsesLite) { remove(entry, true); continue }
       if (entry.pendingSteer) {
         // A queued steer is socket-local. A branch, disabled feature or edited
         // input must take a clean connection and carry the complete history.
@@ -316,7 +319,7 @@ async function acquire(settings: Settings, request: Request, fresh: boolean): Pr
   const epoch = generation(pool, provider)
   const policy = pool.sessions.get(key)
   const { socket, maxMessageBytes } = await connect(settings, request)
-  const entry: Lease = { key, socket, maxMessageBytes, policy, provider, generation: epoch, continuation: null,
+  const entry: Lease = { key, socket, maxMessageBytes, policy, provider, responsesLite: request.responsesLite, generation: epoch, continuation: null,
     pool, idleUntil: 0, conversation: !!provider && !!sessionId && !!affinity && !purpose }
   return { entry, body, path: fresh ? 'ws-retry' : request.compactionTail?.bound ? 'ws-restored' : 'ws-new' }
 }

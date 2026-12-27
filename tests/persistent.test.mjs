@@ -112,7 +112,7 @@ test('model permissions require opt-in, survive reload, and do not grant session
   assert.equal(state.preferences(provider).postTurnCompactPercent, 100)
   assert.equal(state.preferences(provider).asyncCompactPercent, 1)
   await save({
-    transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true, cacheTtl: 'default',
+    transport: 'auto', remoteCompact: true, cacheTtl: 'default',
     steering: false, postTurnCompactPercent: 0, asyncCompact: false, asyncCompactPercent: 65,
   })
   assert.equal(state.preferences(provider).postTurnCompactPercent, undefined)
@@ -204,7 +204,8 @@ test('clock HTTP rejection negotiates once per provider, model and endpoint, wit
   const requests = []
   const cfg = { baseURL: route.baseURL, apiKey: 'fixture' }
   const { runtime } = createRuntime({}, cfg)
-  const resolve = (id = provider, name = model) => runtime({ provider: id }, { transport: 'sse', fast: 'disabled', responsesLite: true }, true, name)
+  const resolve = (id = provider, name = model) => runtime({ provider: id },
+    { transport: 'sse', modelSettings: { [name]: { responsesLite: true } } }, true, name)
   const projection = { profile, imageLimits: () => ({}) }
   const send = async (messages, turn = 'one') => {
     const assembler = new BlockAssembler()

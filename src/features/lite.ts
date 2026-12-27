@@ -6,8 +6,8 @@ import type { CreateBody } from './wire.ts'
 export const RESPONSES_LITE_HEADER = 'x-openai-internal-codex-responses-lite'
 export const WS_RESPONSES_LITE_METADATA_KEY = 'ws_request_header_x_openai_internal_codex_responses_lite'
 
-export function usesResponsesLite(settings: Pick<Settings, 'responsesLite' | 'standardResponses'>, modelDefault: boolean) {
-  return !settings.standardResponses && (settings.responsesLite ?? modelDefault)
+export function usesResponsesLite(settings: Pick<Settings, 'responsesLite' | 'standardResponses'>) {
+  return settings.responsesLite === true && !settings.standardResponses
 }
 
 /** Deterministic RFC 4122 UUIDv5 scoped to the thread, matching Codex thread-context-ids. */

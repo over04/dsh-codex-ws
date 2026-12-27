@@ -3,19 +3,18 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import vm from 'node:vm'
 import { createProviderStore } from '../src/client/adapter.ts'
-import { createPresetControl } from '../src/client/model-preset.ts'
+import { createModelSettings } from '../src/client/model-settings.ts'
 import { bindSteeringSubmit, createSteeringBridge } from '../src/client/steering.ts'
 import { videoBadgeStyle } from '../src/client/video-setting.ts'
-import { allowsVideo, MODEL_PRESETS, modelPreset } from '../src/shared/contracts.ts'
+import { allowsVideo, MODEL_DEFAULTS, modelSettings } from '../src/shared/contracts.ts'
 
-const primary = { provider: 'relay', enabled: true, transport: 'websocket', fast: 'disabled', remoteCompact: false, responsesLite: true }
-const second = { provider: 'other', enabled: true, transport: 'sse', fast: 'fast', remoteCompact: true, responsesLite: false }
-const third = { provider: 'prep', enabled: true, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true, asyncCompact: true,
-  postTurnCompactPercent: 72, asyncCompactPercent: 70 }
-const fourth = { provider: 'defaults', enabled: true, transport: 'auto', fast: 'disabled', remoteCompact: true, responsesLite: true,
-  postTurnCompactPercent: 65, asyncCompact: true }
-const pristine = { provider: 'pristine', enabled: true, transport: 'sse', fast: 'disabled', remoteCompact: false, responsesLite: 'auto' }
-const preset = { ...pristine, provider: 'preset', modelPresets: { 'a/b': 'lite-low' } }
+const pristine = { provider: 'pristine', enabled: true, transport: 'sse', remoteCompact: false }
+const primary = { ...pristine, provider: 'relay', transport: 'websocket' }
+const second = { ...pristine, provider: 'other', remoteCompact: true }
+const third = { ...second, provider: 'prep', transport: 'auto', asyncCompact: true, postTurnCompactPercent: 72, asyncCompactPercent: 70 }
+const fourth = { ...second, provider: 'defaults', transport: 'auto', postTurnCompactPercent: 65, asyncCompact: true }
+const scoped = { ...pristine, provider: 'scoped', modelSettings: { 'a/b': { responsesLite: true, fast: 'fast' } },
+  modelEfforts: { 'a/b': ['low', 'medium'], plain: [] }, videoModels: { video: true }, persistentModels: ['persistent'] }
 const ok = providers => ({ ok: true, json: async () => ({ providers }) })
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
@@ -83,55 +82,76 @@ test('the browser marks a native submission by exact request ID before echo and 
   assert.strictEqual(controller.sendSession, original)
 })
 
-test('model presets are explicit and the accessible bilingual guide explains each choice', () => {
+test('model controls are independent and only Responses Lite has a bilingual guide', () => {
   const model = 'gpt-6.3-astra'
-  assert.equal(modelPreset(pristine, model), 'third-party')
-  assert.equal(modelPreset({ modelPresets: { [model]: 'standard' } }, model), 'standard')
+  assert.deepEqual(modelSettings(pristine, model), MODEL_DEFAULTS)
   assert.equal(allowsVideo(pristine, model), false)
   assert.equal(videoBadgeStyle([pristine]), '')
   assert.equal(allowsVideo({ ...pristine, videoModels: { [model]: true } }, model), true)
-  assert.deepEqual(MODEL_PRESETS, ['third-party', 'standard', 'lite-low', 'lite-medium', 'lite-low-basic', 'lite-detailed'])
   for (const zh of [true, false]) {
     const changes = []
     let expanded = false
-    const Control = createPresetControl({
+    const Control = createModelSettings({
       createElement: (type, props, ...children) => ({ type, props, children }),
-      useState: () => [expanded, next => { expanded = next }], useId: () => 'preset',
+      useState: () => [expanded, next => { expanded = next }], useId: () => 'settings',
     })
     function render(disabled = false) {
-      const panel = Control({ zh, disabled, value: 'third-party', change: preset => changes.push(preset) })
-      const [row, guide] = panel.children
-      const [heading, select] = row.children
-      const [label, button] = heading.children
-      assert.equal(label.props.htmlFor, select.props.id)
-      assert.equal(button.props['aria-controls'], guide.props.id)
-      assert.equal(button.props['aria-expanded'], !guide.props.hidden)
-      return { button, guide, select }
+      const panel = Control({ zh, disabled, value: MODEL_DEFAULTS, efforts: ['low', 'medium'], changed: false,
+        change: settings => changes.push(settings), reset() {} })
+      const [header, fields] = panel.children
+      assert.equal(header.children[0], zh ? 'Codex 设置' : 'Codex settings')
+      assert.equal(header.children[1].children[0], zh ? '恢复模型默认' : 'Reset model defaults')
+      assert.equal(header.children[1].props.disabled, true)
+      const rows = fields.children.map((field, index) => {
+        const [heading, select, guide] = field.children
+        const [label, button] = heading.children
+        assert.equal(label.props.htmlFor, select.props.id)
+        if (index !== 0) {
+          assert.ok(!button && !guide)
+          assert.equal(select.props['aria-describedby'], undefined)
+          return { select }
+        }
+        assert.equal(button.props['aria-controls'], guide.props.id)
+        assert.equal(button.props['aria-expanded'], !guide.props.hidden)
+        assert.equal(select.props['aria-describedby'], guide.props.hidden ? undefined : guide.props.id)
+        assert.equal(button.props['aria-label'], select.props['aria-label'] + (zh ? '说明' : ' guide'))
+        assert.equal(button.props.type, 'button')
+        const icon = button.children[0]
+        assert.equal(icon.type, 'svg')
+        assert.equal(icon.props['aria-hidden'], true)
+        assert.deepEqual(icon.children.map(node => node.type), ['circle', 'path', 'circle'])
+        return { button, guide, select }
+      })
+      return { rows, panel }
     }
-    const { button, select, guide } = render()
-    assert.equal(guide.props.hidden, true)
-    assert.equal(select.props['aria-label'], zh ? 'Codex 预设' : 'Codex preset')
-    assert.deepEqual(select.children[0].map(option => option.props.value), MODEL_PRESETS)
-    assert.equal(button.type, 'button')
-    assert.equal(button.props.type, 'button')
-    assert.equal(button.props['aria-label'], zh ? '预设说明' : 'Preset guide')
-    const icon = button.children[0]
-    assert.equal(icon.type, 'svg')
-    assert.equal(icon.props['aria-hidden'], true)
-    assert.deepEqual(icon.children.map(node => node.type), ['circle', 'path', 'circle'])
-    button.props.onClick()
-    const shown = render()
-    const details = shown.guide.children[0].children[0].map(node => node.children[0])
-    assert.deepEqual(details.filter((_, i) => i % 2 === 0), select.children[0].map(option => option.children[0]))
-    for (const name of ['GPT-5.5', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6 Sol', 'GPT-6 Luna', 'Daybreak Blue', 'Daybreak Red']) {
-      assert.ok(details.some(text => text.includes(name)))
+    const { rows } = render()
+    assert.equal(rows[0].guide.props.hidden, true)
+    assert.equal(new Set(rows.map(({ select }) => select.props.id)).size, 5)
+    assert.deepEqual(rows.map(({ select }) => select.props['aria-label']), zh
+      ? ['Responses Lite', '加速模式', '默认推理强度', '推理摘要', '输出详略']
+      : ['Responses Lite', 'Speed', 'Default reasoning effort', 'Reasoning summary', 'Output verbosity'])
+    assert.deepEqual(rows.map(({ select }) => select.props.value), ['off', 'disabled', 'default', 'auto', 'default'])
+    assert.deepEqual(rows.map(({ select }) => select.children[0].map(option => option.props.value)), [
+      ['off', 'on'], ['disabled', 'fast', 'ultrafast'], ['default', 'low', 'medium'],
+      ['auto', 'none', 'concise', 'detailed'], ['default', 'low', 'medium', 'high'],
+    ])
+    const choices = ['on', 'ultrafast', 'medium', 'none', 'high']
+    rows[0].button.props.onClick()
+    const shown = render().rows[0]
+    assert.equal(shown.guide.props.hidden, false)
+    const details = shown.guide.children[0]
+    assert.match(details, zh ? /第三方/ : /third-party/)
+    for (const name of ['GPT-5.5', 'GPT-6.3 Astra', 'Daybreak']) assert.ok(details.includes(name))
+    for (const [i, { select }] of rows.entries()) {
+      for (const value of [select.props.value, 'invalid', choices[i]]) select.props.onChange({ currentTarget: { value } })
+      render(true).rows[i].select.props.onChange({ currentTarget: { value: choices[i] } })
     }
-    assert.match(shown.guide.children[1], zh ? /Responses Lite 优先/ : /take precedence/)
-    shown.button.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
-    assert.equal(render().guide.props.hidden, true)
-    for (const value of ['third-party', 'unknown', 'lite-medium']) select.props.onChange({ currentTarget: { value } })
-    render(true).select.props.onChange({ currentTarget: { value: 'standard' } })
-    assert.deepEqual(changes, ['lite-medium'])
+    render().panel.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+    assert.equal(render().rows[0].guide.props.hidden, true)
+    render().rows[0].button.props.onClick()
+    render().rows[0].button.props.onClick()
+    assert.ok(render().rows[0].guide.props.hidden)
+    assert.deepEqual(changes, [{ responsesLite: true }, { fast: 'ultrafast' }, { effort: 'medium' }, { summary: 'none' }, { verbosity: 'high' }])
   }
 })
 
@@ -146,7 +166,7 @@ test('installed client registers the provider card and a read-only status before
   const React = {
     createElement: (type, props, ...children) => ({ type, props, children }),
     useState: value => [value, next => updates.push(next)],
-    useId: () => 'model-preset',
+    useId: () => 'model-settings',
     useEffect: setup => effects.push(setup()),
     useSyncExternalStore(subscribe, snapshot) {
       off.push(subscribe(() => {}))
@@ -161,7 +181,7 @@ test('installed client registers the provider card and a read-only status before
     document: { documentElement: { lang: 'zh-CN' } },
     URLSearchParams, fetch: async (_, init) => {
       if (init) writes.push(JSON.parse(init.body))
-      return ok([primary, second, third, fourth, pristine, preset, { ...primary, provider: 'disabled', enabled: false }])
+      return ok([primary, second, third, fourth, pristine, scoped, { ...primary, provider: 'disabled', enabled: false }])
     },
     EventSource: class {
       constructor(url) { this.url = url; this.events = new Map(); streams.push(this) }
@@ -223,35 +243,43 @@ test('installed client registers the provider card and a read-only status before
   const panel = view('relay').children[0]
   assert.equal(panel.children[1].props.className, 'bar')
   assert.equal(panel.children[1].children[0].children[0], 'Codex 模式')
-  assert.equal(panel.children[1].children[1].children[0], '全部恢复默认')
+  assert.equal(panel.children[1].children[1].children[0], '恢复渠道默认')
   assert.equal(panel.children[1].children[1].props.disabled, false)
   assert.equal(panel.children[1].children[2].props.role, 'switch')
   assert.equal(panel.children[1].children[2].props['aria-checked'], true)
   assert.equal(view('pristine').children[0].children[1].children[1].props.disabled, true)
-  const reset = view('preset').children[0].children[1].children[1]
-  assert.equal(reset.props.disabled, false, 'an explicit model preset alone enables reset')
-  reset.props.onClick()
+  assert.equal(view('scoped').children[0].children[1].children[1].props.disabled, true, 'model edits alone never enable provider reset')
+  panel.children[1].children[1].props.onClick()
   await tick()
   assert.deepEqual(writes.pop(), {
-    provider: 'preset', transport: 'sse', steering: false, fast: 'disabled', responsesLite: 'auto', remoteCompact: false,
-    resetModelPresets: true, cacheTtl: 'default', postTurnCompactPercent: 0, asyncCompact: false, asyncCompactPercent: 65,
+    provider: 'relay', transport: 'sse', steering: false, remoteCompact: false,
+    cacheTtl: 'default', postTurnCompactPercent: 0, asyncCompact: false, asyncCompactPercent: 65,
   })
-  const modelSelect = (model, disabled = false) => {
-    const controls = view('preset').props.renderModel({ model, disabled, inputs: null })
+  const modelPanel = (model, disabled = false) => {
+    const controls = view('scoped').props.renderModel({ model, disabled, inputs: null })
     const node = controls.children.find(child => child?.props?.value)
-    return node.type(node.props).children[0].children[1]
+    const [header, fields] = node.type(node.props).children
+    return { reset: header.children[1], selects: Array.from(fields.children, field => field.children[1]) }
   }
-  assert.equal(modelSelect('custom').props.value, 'third-party')
-  assert.equal(modelSelect('a/b', true).props.disabled, true)
-  const saved = modelSelect('a/b')
-  assert.equal(saved.props.value, 'lite-low')
-  saved.props.onChange({ currentTarget: { value: 'lite-medium' } })
+  assert.equal(modelPanel('custom').reset.props.disabled, true)
+  assert.equal(modelPanel('video').reset.props.disabled, false)
+  assert.equal(modelPanel('persistent').reset.props.disabled, false)
+  assert.ok(modelPanel('a/b', true).selects.every(select => select.props.disabled))
+  assert.deepEqual(modelPanel('plain').selects.map(select => select.props.disabled), [false, false, true, true, false])
+  const saved = modelPanel('a/b')
+  assert.deepEqual(saved.selects.map(select => select.props.value), ['on', 'fast', 'default', 'auto', 'default'])
+  assert.deepEqual(Array.from(saved.selects[2].children[0], option => option.props.value), ['default', 'low', 'medium'])
+  saved.selects[2].props.onChange({ currentTarget: { value: 'medium' } })
   await tick()
-  assert.deepEqual(writes.pop(), { provider: 'preset', model: 'a/b', modelPreset: 'lite-medium' })
+  assert.deepEqual(writes.pop(), { provider: 'scoped', model: 'a/b', settings: { effort: 'medium' } })
+  assert.equal(saved.reset.props.disabled, false)
+  saved.reset.props.onClick()
+  await tick()
+  assert.deepEqual(writes.pop(), { provider: 'scoped', model: 'a/b', resetModel: true })
   assert.equal(panel.children.slice(3).some(Boolean), false, 'no extra hint below the settings')
   const controls = panel.children[2]
   assert.deepEqual(controls.children.filter(Boolean).map(group => Array.from(group.children[1].children[0], b => b.children[0])), [
-    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', '启用'], ['禁用', 'Fast', 'Ultrafast'], ['跟随预设', '启用', '禁用'], ['启用', '禁用'], ['默认', '30 分钟', '12 小时'],
+    ['WS 优先', 'WebSocket', 'SSE'], ['禁用', '启用'], ['启用', '禁用'], ['默认', '30 分钟', '12 小时'],
   ])
   const optionGroup = (provider, name) => view(provider).children[0].children[2].children.find(group => group?.props?.['aria-label'] === name)
   const selected = (provider, name, position) => optionGroup(provider, name).children[1].children[0][position].props['aria-pressed']
@@ -262,18 +290,14 @@ test('installed client registers the provider card and a read-only status before
   }
   assert.equal(selected('pristine', '传输方式', 2), true)
   assert.equal(selected('pristine', '远程压缩', 1), true)
-  assert.equal(selected('pristine', 'Responses Lite', 0), true)
-  assert.equal(selected('relay', 'Responses Lite', 1), true)
-  optionGroup('relay', 'Responses Lite').children[1].children[0][0].props.onClick()
-  await tick()
-  assert.deepEqual(writes.pop(), { provider: 'relay', responsesLite: 'auto' })
+  assert.equal(optionGroup('pristine', 'Responses Lite'), undefined)
+  assert.equal(optionGroup('relay', '加速模式'), undefined)
   assert.equal(selected('relay', '远程压缩', 1), true)
   assert.equal(selected('relay', '实时追加指令', 0), true)
   assert.equal(optionGroup('relay', '异步预压缩'), undefined)
   assert.equal(optionGroup('relay', '轮末自动压缩'), undefined)
   assert.equal(optionGroup('relay', '轮末压缩阈值'), undefined)
   assert.equal(optionGroup('relay', '预压缩阈值'), undefined)
-  assert.equal(selected('other', 'Responses Lite', 2), true)
   assert.equal(selected('other', '远程压缩', 0), true)
   assert.equal(selected('other', '轮末自动压缩', 0), true)
   assert.equal(selected('other', '异步预压缩', 0), true)
@@ -372,22 +396,25 @@ test('provider saves merge independent rows, preserve failed edits and ignore ol
     if (!init) return ok([primary, second])
     const update = JSON.parse(init.body)
     calls.push(update)
-    if (update.fast === 'fast') return { ok: false, status: 500 }
+    if (update.settings?.fast === 'fast') return { ok: false, status: 500 }
     if (update.provider === 'relay') return new Promise(resolve => { delayed = resolve })
     return ok([primary, { ...second, ...update }])
   }
   const store = createProviderStore()
   const unsub = store.subscribe(() => {})
   await tick()
-  const first = store.save('relay', { fast: 'ultrafast' })
+  const patch = { model: 'custom', settings: { fast: 'ultrafast' } }
+  const updated = { ...primary, modelSettings: { custom: patch.settings } }
+  const first = store.save('relay', patch)
   await store.save('other', { transport: 'auto' })
-  delayed(ok([{ ...primary, fast: 'ultrafast' }, second]))
+  delayed(ok([updated, second]))
   await first
-  await assert.rejects(store.save('relay', { fast: 'fast' }))
+  const refused = { model: 'custom', settings: { fast: 'fast' } }
+  await assert.rejects(store.save('relay', refused))
   assert.deepEqual(calls, [
-    { provider: 'relay', fast: 'ultrafast' }, { provider: 'other', transport: 'auto' }, { provider: 'relay', fast: 'fast' },
+    { provider: 'relay', ...patch }, { provider: 'other', transport: 'auto' }, { provider: 'relay', ...refused },
   ])
-  assert.deepEqual(store.getSnapshot(), [{ ...primary, fast: 'ultrafast' }, { ...second, transport: 'auto' }])
+  assert.deepEqual(store.getSnapshot(), [updated, { ...second, transport: 'auto' }])
   globalThis.fetch = () => new Promise(resolve => { delayed = resolve })
   const read = store.refresh()
   globalThis.fetch = async () => ok([second])

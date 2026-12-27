@@ -76,17 +76,17 @@ const state = async (method, body) => {
   }, { setHeader() {}, end(text) { payload = JSON.parse(text) } })
   return payload
 }
-for (const provider of ['openai', 'alpha', 'beta']) {
-  const response = await state('POST', { provider, fast: 'fast' })
-  assert.equal(response.providers.find(row => row.provider === provider).fast, 'fast')
-}
+const models = { openai: 'gpt-5.4', alpha: 'glm-5.3', beta: 'custom/team-model' }
 const stateResponse = await state('GET')
-assert.deepEqual(stateResponse.providers, ['openai', 'alpha', 'beta'].map(provider => ({
-  provider, enabled: false, transport: 'sse', fast: 'fast', remoteCompact: false, responsesLite: 'auto',
+assert.deepEqual(stateResponse.providers, Object.keys(models).map(provider => ({
+  provider, enabled: false, transport: 'sse', remoteCompact: false,
 })))
 for (const { provider } of stateResponse.providers) {
-  assert.equal(listener({ provider, model: 'test', messages: [] }, () => 'native'), 'native')
+  const model = models[provider]
+  assert.equal(listener({ provider, model, messages: [] }, () => 'native'), 'native')
   await state('POST', { provider, enabled: true })
+  const response = await state('POST', { provider, model, settings: { fast: 'fast' } })
+  assert.deepEqual(response.providers.find(row => row.provider === provider).modelSettings, { [model]: { fast: 'fast' } })
 }
 assert.deepEqual(resolvedRefs, [], 'opening settings must not resolve credentials')
 assert.equal(listener({ provider: 'completions', model: 'gpt-6', messages: [] }, () => 'native'), 'native')
@@ -113,7 +113,8 @@ try {
       headers: { 'content-type': 'text/event-stream' },
     })
   }
-  for (const [provider, model] of [['alpha', 'glm-5.3'], ['beta', 'custom/team-model'], ['openai', 'gpt-5.4']]) {
+  for (const provider of ['alpha', 'beta', 'openai']) {
+    const model = models[provider]
     const chunks = []
     for await (const chunk of listener({ provider, model, messages: [], tools: [], sessionId: `${provider}-session` }, () => 'native')) chunks.push(chunk)
     assert.ok(chunks.some((chunk) => chunk.type === 'finish' && chunk.reason.kind === 'stop'))
@@ -131,15 +132,15 @@ assert.deepEqual(requests.map(({ authorization }) => authorization), ['Bearer al
 assert.deepEqual(requests.map(({ body }) => body.model), ['glm-5.3', 'custom/team-model', 'gpt-5.4'])
 assert.ok(resolvedRefs.includes('ALPHA_KEY') && resolvedRefs.includes('BETA_KEY') && resolvedRefs.includes('OPENAI_TEST_KEY'))
 
-await state('POST', { provider: 'alpha', transport: 'websocket', fast: 'disabled' })
+await state('POST', { provider: 'alpha', transport: 'websocket' })
 const wsStream = listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native')
 assert.equal(typeof wsStream[Symbol.asyncIterator], 'function', 'WS handles a non-GPT model on a compatible channel')
-await state('POST', { provider: 'alpha', transport: 'sse', fast: 'disabled' })
+await state('POST', { provider: 'alpha', transport: 'sse' })
 assert.equal(typeof listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native')[Symbol.asyncIterator], 'function')
 await state('POST', { provider: 'alpha', enabled: false })
 assert.equal(listener({ provider: 'alpha', model: 'o3', messages: [] }, () => 'native'), 'native', 'off restores the native adapter')
-await state('POST', { provider: 'alpha', enabled: true })
-await state('POST', { provider: 'alpha', transport: 'sse', fast: 'fast' })
+const restored = await state('POST', { provider: 'alpha', enabled: true })
+assert.equal(restored.providers.find(row => row.provider === 'alpha').modelSettings[models.alpha].fast, 'fast')
 
 const overrideRequests = []
 let overrideListener

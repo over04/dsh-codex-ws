@@ -9,6 +9,7 @@ import { mountSocketPool } from '../src/features/transport.ts'
 import { registerAsyncCompaction } from '../src/host/async-compact.ts'
 import { resolveSettings } from '../src/host/config.ts'
 import { pressureRange } from '../src/host/pressure.ts'
+import { modelSettings } from '../src/shared/contracts.ts'
 
 const route = { provider: 'channel', model: 'm1', source: 'dsh', baseURL: 'https://example.invalid/v1', verbosity: '' }
 const options = { sessionId: 'same', provider: route.provider, model: route.model }
@@ -104,8 +105,8 @@ for (const [mode, profile] of [
     return new Response(event('response.created') + event('response.completed'), { headers: { 'x-codex-turn-state': 'sample-pin' } })
   })
   const { provider, model, sessionId } = options, config = { provider, model }, target = { provider, profile }
-  const prefs = { enabled: true, transport: 'sse', fast: 'disabled', responsesLite: true, remoteCompact: true, asyncCompact: true }
-  const settings = { ...resolveSettings({ baseURL: route.baseURL, apiKey: 'test-only' }), ...route, ...prefs,
+  const prefs = { enabled: true, transport: 'sse', remoteCompact: true, asyncCompact: true, modelSettings: { [model]: { responsesLite: true } } }
+  const settings = { ...resolveSettings({ baseURL: route.baseURL, apiKey: 'test-only' }), ...route, ...prefs, ...modelSettings(prefs, model),
     socketPool: socket.pool, persistent: true, streamMaxRetries: 0, requestMaxRetries: 0, unboundedConnectionRetries: false }
   const message = (role, text) => ({ role, content: [{ type: 'text', text }] })
   const messages = [message('system', 'rules'), saved(checkpointBlock(route, [checkpoint], 'sse', 2)),
@@ -116,12 +117,16 @@ for (const [mode, profile] of [
   const agent = { status: 'running', model: { current: () => config }, session }
   const services = { agents: { get: () => agent }, tokenMeter: { contextPressure: () => ({ contextWindow: 10000 }),
     measure: () => ({ totalTokens: 7600, nodes: nodes.map(seq => ({ seq, tokens: 2000 })) }) } }
+  let livePrefs = prefs, notify
   const prepared = registerAsyncCompaction({ on() {}, get: key => services[key], effect: fn => t.after(fn()) },
-    { preferences: () => prefs, onChange: () => () => {} }, () => ({ profile }), (_, signal) => ({ signal }))
+    { preferences: () => livePrefs, onChange: fn => { notify = fn; return () => {} } }, () => ({ profile }), (_, signal) => ({ signal }))
   const input = { ...options, messages, tools, signal: AbortSignal.timeout(3000) }
   const chunks = await Array.fromAsync(interceptedStream(input, async () => ({ settings, transport: 'sse' }), { profile },
     undefined, undefined, 'turn-main', (active, pin) => prepared.start(input, target, prefs, active, pin)))
   assert.equal(chunks.at(-1).reason.kind, 'stop')
+  // A sibling model edit must keep this model's in-flight compaction usable.
+  livePrefs = { ...prefs, modelSettings: { ...prefs.modelSettings, other: { fast: 'fast' } } }
+  notify(provider, prefs, livePrefs, 'other')
 
   const opaque = { type: 'reasoning', encrypted_content: 'proof', summary: [{ type: 'summary_text', text: 'read file' }] }
   const timing = { type: 'current_time_reminder', current_time: '2026-01-01T00:00:00Z' }

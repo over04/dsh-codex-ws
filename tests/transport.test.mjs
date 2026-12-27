@@ -60,6 +60,18 @@ const pooled = (mount, request = req, overrides = {}) => Array.fromAsync(runTran
   { ...request, body: { ...request.body, prompt_cache_key: request.sessionId } },
 ))
 
+test('switching Lite metadata discards only the affected WS continuation', async () => {
+  install(deliver(snapshot('one', 'hi')), deliver(snapshot('two', 'hi')), deliver(snapshot('three', 'ok')), deliver(snapshot('four', 'ok')))
+  await run({ ...req, responsesLite: true })
+  await run({ ...req, sessionId: 'sibling', responsesLite: true })
+  await run(extend('one', 'hi'))
+  assert.notEqual(sent[2].socket, sent[0].socket)
+  assert.equal(sent[2].body.previous_response_id, undefined)
+  await run({ ...extend('two', 'hi'), sessionId: 'sibling', responsesLite: true })
+  assert.equal(sent[3].socket, sent[1].socket)
+  assert.equal(sent[3].body.previous_response_id, 'two')
+})
+
 test('after 74 minutes a healthy WS keeps its continuation and a disposed client cannot retain it', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
   const mount = mountSocketPool()

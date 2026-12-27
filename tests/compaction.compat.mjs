@@ -146,18 +146,26 @@ function finishTool(session, pending = false) {
   session.surface.nodes.push(assistant.seq, result.seq)
   session.append('step/end', step)
 }
-async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent, asyncCompact = false, asyncCompactPercent) {
-  const data = JSON.stringify({ provider: 'relay', enabled, transport, responsesLite: true, remoteCompact, postTurnCompactPercent, asyncCompact, asyncCompactPercent })
+async function saveSettings(patch) {
+  const data = JSON.stringify({ provider: 'relay', ...patch })
   const res = { setHeader() {}, end(value) { this.body = JSON.parse(value) } }
   await handler({ method: 'POST', on(name, fn) {
     if (name === 'data') fn(Buffer.from(data))
     if (name === 'end') fn()
   } }, res)
   assert.equal(res.statusCode, 200, JSON.stringify(res.body))
-  assert.equal(res.body.providers.find(p => p.provider === 'relay').remoteCompact, remoteCompact)
-  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').remoteCompact, false)
-  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').postTurnCompactPercent, undefined)
-  assert.equal(res.body.providers.find(p => p.provider === 'other-relay').asyncCompact, undefined)
+  const other = res.body.providers.find(p => p.provider === 'other-relay')
+  assert.equal(other.remoteCompact, false)
+  assert.equal(other.postTurnCompactPercent, undefined)
+  assert.equal(other.asyncCompact, undefined)
+  return res.body.providers.find(p => p.provider === 'relay')
+}
+async function enable(remoteCompact, transport = 'sse', enabled = true, postTurnCompactPercent, asyncCompact = false, asyncCompactPercent) {
+  const row = await saveSettings({ enabled, transport, remoteCompact, postTurnCompactPercent, asyncCompact, asyncCompactPercent })
+  if (enabled && !row.modelSettings?.[config.model]?.responsesLite) {
+    await saveSettings({ model: config.model, settings: { responsesLite: true } })
+  }
+  assert.equal(row.remoteCompact, remoteCompact)
 }
 function watchProgress(sessionId, compaction) {
   const data = []
@@ -472,6 +480,7 @@ try {
   await engine.compactPressure(downshift, destination, signal, true)
   const old = requests.at(-1).body
   assert.equal(old.model, config.model)
+  assert.equal(old.reasoning.context, 'all_turns')
   assert.equal(old.prompt_cache_key, thread)
   assert.equal(JSON.parse(old.client_metadata['x-codex-turn-metadata']).compaction.reason, 'model_downshift')
   downshift.session.toolHistory = () => ({})
@@ -485,6 +494,7 @@ try {
   }
   const main = await ask({ toolHistory: {} })
   assert.equal(main.model, 'small')
+  assert.equal(main.reasoning?.context, undefined, 'a new model does not inherit Lite from the compacted model')
   assert.equal(main.prompt_cache_key, thread)
   assert.equal(main.input.filter(item => item.type === 'compaction').length, 1)
   for (const extra of [{}, { purpose: 'session-title' }, { purpose: 'compaction' }]) {

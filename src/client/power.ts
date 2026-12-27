@@ -1,5 +1,5 @@
 import type { ChangeEvent, KeyboardEvent, PointerEvent } from 'react'
-import { isRecord, record, validId } from '../shared/contracts.ts'
+import { isRecord, record, validId, type Effort } from '../shared/contracts.ts'
 import { selectPersistent, type MenuProps } from './adapter.ts'
 import { powerStyle } from './power-style.ts'
 import { bindSlider, position, type Pull } from './slider.ts'
@@ -10,6 +10,7 @@ export interface PowerProps extends Pick<MenuProps, 'locked' | 'selectEffort'> {
   choice: Choice
   snapshot: unknown
   allowPersistent: boolean
+  modelEffort?: Effort
   active?: boolean
   reportFailure?: (message: string) => void
   openModels?: () => void
@@ -20,7 +21,7 @@ const infinity = 'M12 12c-2.2-2.7-3.5-4.4-5.9-4.4a4.4 4.4 0 1 0 0 8.8c4.2 0 7.6-
 
 // The slider reflects the provider’s catalog order. The reset action, not a fabricated
 // extra stop, represents an unspecified provider default.
-function readSelection(snapshot: unknown, choice: Choice, zh: boolean) {
+function readSelection(snapshot: unknown, choice: Choice, zh: boolean, modelEffort?: Effort) {
   const state = record(snapshot)
   const current = record(state.current)
   const group = Array.isArray(state.groups) && state.groups.find(g => record(g).id === choice.provider)
@@ -33,9 +34,10 @@ function readSelection(snapshot: unknown, choice: Choice, zh: boolean) {
     const label = zh && Object.hasOwn(zhLevels, e.id) ? zhLevels[e.id] : validId(e.name) ? e.name : e.id
     return [{ id: e.id, label }]
   })
-  const standard = validId(reasoning.defaultEffort) ? reasoning.defaultEffort : undefined
+  const standard = modelEffort ?? (validId(reasoning.defaultEffort) ? reasoning.defaultEffort : undefined)
+  const overridden = validId(current.reasoningEffort)
   const id = current.reasoningEffort ?? standard
-  return { name, levels, standard, hasReasoning: isRecord(model.reasoning), index: levels.findIndex(level => level.id === id),
+  return { name, levels, standard, overridden, hasReasoning: isRecord(model.reasoning), index: levels.findIndex(level => level.id === id),
     busy: !!state.pending || state.status === 'selecting' || state.routable === false }
 }
 
@@ -84,9 +86,9 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
   }, h('path', { d: path }))
 
-  return function PowerPanel({ choice, snapshot, allowPersistent, active, locked, selectEffort, reportFailure, openModels }: PowerProps) {
+  return function PowerPanel({ choice, snapshot, allowPersistent, modelEffort, active, locked, selectEffort, reportFailure, openModels }: PowerProps) {
     const zh = chinese()
-    const { name, levels, index, standard, busy, hasReasoning } = readSelection(snapshot, choice, zh)
+    const { name, levels, index, standard, overridden, busy, hasReasoning } = readSelection(snapshot, choice, zh, modelEffort)
     const root = useRef<HTMLDivElement>(null)
     const row = useRef<HTMLDivElement>(null)
     const themeMenu = useRef<ReturnType<typeof bindThemeMenu>>(undefined)
@@ -149,7 +151,8 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
     const selectLevel = (id?: string) => change(async () => {
       // Keep Persistent on if the directory rejects a new level. Returning to
       // the saved level only needs the mode change, not a duplicate selection.
-      if (levels[index]?.id !== id) await choose(id)
+      // Clear the session override on reset so later model-default edits remain effective.
+      if (id === undefined ? overridden : levels[index]?.id !== id) await choose(id)
       if (active) await setPersistent(false)
     })
     const commit = (next: number | 'persistent') => {
@@ -214,7 +217,7 @@ export function createPowerPanel(React: typeof import('react'), chinese: () => b
       ? h('span', { className: 'cw-lock', role: 'img', title: lock, 'aria-label': lock },
         icon('M6 10h12a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3', 16))
       : h('button', { className: 'cw-reset', type: 'button', role: 'menuitem', title: reset, 'aria-label': reset,
-        disabled: blocked || (!active && levels[index]?.id === standard), onClick: () => selectLevel(standard),
+        disabled: blocked || (!active && !overridden), onClick: () => selectLevel(),
       }, icon('M3.5 4.5v6h6 M4 10a8.5 8.5 0 1 1 1.5 7.4', 16)),
     (count > 0 || allowPersistent) && h('div', { className: 'cw-row', ref: row }, slider,
       allowPersistent && h('button', { className: 'cw-infinity', type: 'button', role: 'switch', 'aria-label': 'Persistent',

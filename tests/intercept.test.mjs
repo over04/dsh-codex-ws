@@ -1,10 +1,8 @@
 /**
  * Offline interception test: drive the plugin's `llm/stream` listener and the
  * /codex-ws/state HTTP handler against a fake cordis context — no network, no
- * real adapter. Asserts the routing contract after the channel-less refactor:
- * non-openai providers and SSE mode pass through to next(); WS mode takes over
- * with an async chunk stream; the toggle persists; publicState exposes the new
- * shape. Run: node tests/intercept.test.mjs
+ * real adapter. Disabled and ineligible routes remain native; enabled routes
+ * use the selected transport. Run: node tests/intercept.test.mjs
  */
 import assert from 'node:assert'
 import { apply } from '../lib/index.js'
@@ -108,7 +106,7 @@ const post = async (transport, enabled, extra = {}) => {
 
 const state = await get()
 assert.equal(state.status, 200)
-assert.deepEqual(state.body, { providers: [{ provider: 'openai', enabled: false, transport: 'sse', fast: 'disabled', remoteCompact: false, responsesLite: 'auto' }] })
+assert.deepEqual(state.body, { providers: [{ provider: 'openai', enabled: false, transport: 'sse', remoteCompact: false }] })
 assert.equal(streamListener({ provider: 'openai', model: 'gpt-test', messages: [] }, next), nextMarker)
 assert.equal((await post('auto', true)).body.providers[0].enabled, true)
 

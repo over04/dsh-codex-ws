@@ -19,7 +19,7 @@ const powerOnly = process.argv[3] === '--power'
 const videoOnly = process.argv[2] === '--video'
 const postOnly = process.argv[2] === '--post-turn'
 const recoveryOnly = process.argv[2] === '--recovery'
-const presetOnly = process.argv[2] === '--preset'
+const modelSettingsOnly = process.argv[2] === '--model-settings'
 const streamOnly = process.argv[2] === '--stream'
 const liveOnly = process.argv[2] === '--live' || recoveryOnly
 const ordinarySteering = liveOnly && process.argv.includes('--busy-steering')
@@ -245,7 +245,7 @@ try {
     page.setDefaultTimeout(10000)
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
-    if (videoOnly) page.on('console', m => { if (/slot entry crashed|codex-ws:/.test(m.text())) errors.push(m.text().slice(0, 200)) })
+    if (videoOnly || modelSettingsOnly) page.on('console', m => { if (/slot entry crashed|codex-ws:/.test(m.text())) errors.push(m.text().slice(0, 200)) })
     await page.goto(url, { waitUntil: 'domcontentloaded' })
     const welcome = page.getByRole('button', { name: /^(继续|Continue|下一步)$/ })
     const input = page.locator('[data-composer-input]:visible').first()
@@ -343,9 +343,10 @@ try {
       await selected(name)
     }
     const save = async (target, name) => {
-      if (!process.argv[2] || postOnly || presetOnly) return
+      const output = modelSettingsOnly ? process.argv[3] : process.argv[2]
+      if (!output || postOnly) return
       await target.evaluate(node => node.scrollIntoView({ block: 'center', behavior: 'instant' }))
-      await target.screenshot({ path: join(process.argv[2], mode + '-' + name + '.png'), animations: 'disabled' })
+      await target.screenshot({ path: join(output, mode + '-' + name + '.png'), animations: 'disabled' })
     }
     const status = async text => {
       await badge.filter({ hasText: new RegExp('^' + text + '∞?$') }).waitFor()
@@ -856,45 +857,150 @@ try {
       await save(panel, 'mode-off')
       await expandModel(1)
       assert.equal(await permitted.count(), 0)
+      const modelPanel = settings.locator('.dsh-codex-settings')
+      assert.equal(await modelPanel.count(), 0)
       await setMode(true)
-      const resetAllButton = panel.getByRole('button', { name: '全部恢复默认', exact: true })
-      if (presetOnly) {
-        const picker = settings.getByRole('combobox', { name: 'Codex 预设', exact: true }).first()
-        const info = settings.getByRole('button', { name: '预设说明', exact: true }).first()
-        const help = settings.locator('[data-cw-preset-help]').first()
+      const resetChannel = panel.getByRole('button', { name: '恢复渠道默认', exact: true })
+      const resetModel = modelPanel.getByRole('button', { name: '恢复模型默认', exact: true })
+      const control = name => modelPanel.getByRole('combobox', { name, exact: true, disabled: false })
+      const saved = () => page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
+      const selectSetting = async (label, value) => {
+        const picker = control(label)
+        if (await picker.inputValue() === value) return
+        await Promise.all([saved(), picker.selectOption(value)])
+        assert.equal(await picker.inputValue(), value)
+      }
+      if (modelSettingsOnly) {
+        const fields = [
+          ['Responses Lite', 'off', 'on'], ['加速模式', 'disabled', 'fast'], ['默认推理强度', 'default', 'low'],
+          ['推理摘要', 'auto', 'concise'], ['输出详略', 'default', 'high'],
+        ]
+        const verify = async column => {
+          await control('Responses Lite').waitFor()
+          for (const field of fields) {
+            const picker = modelPanel.getByRole('combobox', { name: field[0], exact: true })
+            assert.equal(await picker.inputValue(), field[column], field[0])
+          }
+        }
         await selected('SSE')
         await selected('禁用')
-        await section('Responses Lite').getByRole('button', { name: '跟随预设', pressed: true }).waitFor()
-        await picker.waitFor()
-        assert.equal(await picker.inputValue(), 'third-party')
-        assert.equal(await picker.locator('option').count(), 6)
-        assert.equal(await info.locator('svg circle').count(), 2)
-        assert.equal(await help.isVisible(), false)
+        assert.equal(await section('加速模式').count() + await section('Responses Lite').count(), 0)
+        await verify(1)
+        assert.equal(await modelPanel.getByRole('combobox').count(), fields.length)
+        assert.equal(await resetModel.isDisabled(), true)
+        assert.deepEqual(await control('默认推理强度').locator('option').evaluateAll(options => options.map(o => o.value)),
+          ['default', 'low', 'medium', 'high', 'xhigh', 'max'])
+        assert.ok(await modelPanel.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+        await save(panel, 'channel-settings')
+        await save(modelPanel, 'model-settings')
+        const help = modelPanel.getByRole('note')
+        const info = modelPanel.getByRole('button', { name: 'Responses Lite说明', exact: true })
+        assert.equal(await modelPanel.getByRole('button', { name: /说明$/ }).count(), 1)
+        assert.equal(await modelPanel.locator('button:has(svg)').count(), 1)
+        assert.ok(await info.locator('svg circle').count())
+        assert.equal(await info.getAttribute('aria-expanded'), 'false')
         await click(info)
         await help.waitFor()
-        assert.match(await help.innerText(), /GPT-6.3 Astra/)
+        assert.equal(await info.getAttribute('aria-controls'), await help.getAttribute('id'))
+        assert.equal(await info.getAttribute('aria-expanded'), 'true')
+        assert.match(await help.innerText(), /GPT-5[.]5/)
+        assert.match(await help.innerText(), /GPT-6/)
         assert.ok(await help.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+        await save(modelPanel, 'model-help')
+        if (process.argv[3]) {
+          await page.emulateMedia({ colorScheme: 'dark' })
+          await save(modelPanel, 'model-help-dark')
+          await page.emulateMedia({ colorScheme: 'light' })
+        }
         await click(info)
-        const saved = () => page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
-        await Promise.all([saved(), picker.selectOption('lite-low')])
-        await panel.locator('.reset:not(:disabled)').waitFor()
+        await help.waitFor({ state: 'hidden' })
+        await click(info)
+        await help.waitFor()
+        await info.press('Escape')
+        await help.waitFor({ state: 'hidden' })
+        if (mode === 'desktop') {
+          const id = settings.getByRole('textbox', { name: '模型 ID 1', exact: true })
+          await id.fill('unsaved-model')
+          await control('加速模式').selectOption('fast')
+          const alert = modelPanel.getByRole('alert')
+          await alert.waitFor()
+          assert.match(await alert.innerText(), /请先保存模型/)
+          assert.equal(await settings.locator('.dsh-codex-model [role=alert]').count(), 0)
+          assert.equal(await control('加速模式').inputValue(), 'disabled')
+          await id.fill('custom-model')
+          await alert.waitFor({ state: 'hidden' })
+        }
+        for (const [label, , value] of fields) await selectSetting(label, value)
+        await verify(2)
+        assert.equal(await resetChannel.isDisabled(), true, 'model changes never dirty the channel')
+        await change('30 分钟')
+        await Promise.all([saved(), click(resetChannel)])
+        await selected('默认')
+        await verify(2)
         await closeSettings()
+        if (mode === 'desktop') {
+          await status('SSE')
+          await click(modelTrigger)
+          const picker = page.locator('.cw-power:visible')
+          await picker.getByText('轻度', { exact: true }).waitFor()
+          assert.equal(await effort.getAttribute('aria-valuetext'), '轻度')
+          await effort.press('End')
+          await picker.getByText('Max', { exact: true }).waitFor()
+          await click(picker.locator('.cw-reset'))
+          await picker.getByText('轻度', { exact: true }).waitFor()
+          await picker.getByRole('slider', { disabled: false }).waitFor()
+          assert.equal(await picker.locator('.cw-reset').isDisabled(), true)
+          await click(modelTrigger)
+          await effort.waitFor({ state: 'hidden' })
+          const message = 'Check model-specific options'
+          await input.fill(message)
+          await click(button('发送消息'))
+          await page.locator('p').filter({ hasText: /^Local SSE reply$/ }).first().waitFor()
+          const main = requests.find(r => r.body.input.some(item => item.role === 'user' && item.content?.some?.(p => p.text === message)))
+          assert.ok(main, 'expected the conversation request, not its asynchronous title')
+          assert.equal(main.body.model, 'custom-model')
+          assert.deepEqual(main.body.reasoning, { effort: 'low', summary: 'concise', context: 'all_turns' })
+          assert.equal(main.body.service_tier, 'priority')
+          assert.equal(main.body.text.verbosity, 'high')
+        }
         await openSettings()
         await expandModel(1)
-        await picker.waitFor()
-        assert.equal(await picker.inputValue(), 'lite-low')
-        await Promise.all([saved(), click(resetAllButton)])
-        await panel.locator('.reset:disabled').waitFor()
-        assert.equal(await picker.inputValue(), 'third-party')
+        await verify(2)
+        await permission(true)
+        const videoInput = settings.getByRole('checkbox', { name: '视频', exact: true })
+        await Promise.all([saved(), click(videoInput.locator('..'))])
+        await settings.getByRole('checkbox', { name: '视频', checked: true, disabled: false }).waitFor()
+        await click(modelOption(1))
+        await expandModel(2)
+        await verify(1)
+        await selectSetting('加速模式', 'ultrafast')
+        await click(modelOption(2))
+        await expandModel(1)
+        await verify(2)
+        await change('12 小时')
+        await Promise.all([saved(), click(resetModel)])
+        await verify(1)
+        assert.equal(await resetModel.isDisabled(), true)
+        assert.equal(await permitted.getAttribute('aria-checked'), 'false')
+        assert.equal(await videoInput.isChecked(), false)
+        await selected('12 小时')
+        await click(modelOption(1))
+        await expandModel(2)
+        assert.equal(await control('加速模式').inputValue(), 'ultrafast')
+        await Promise.all([saved(), click(resetModel)])
+        await verify(1)
+        await Promise.all([saved(), click(resetChannel)])
+        await selected('默认')
         await setMode(false)
+        await modelPanel.waitFor({ state: 'detached' })
         await closeSettings()
         assert.deepEqual(errors, [])
-        console.log(mode, 'preset selection, guide, persistence and restore passed')
+        console.log(mode, 'independent channel/model settings, Lite guide, persistence and scoped resets passed')
         continue
       }
       if (mode === 'desktop') {
         await selected('SSE')
-        assert.equal(await resetAllButton.isDisabled(), true)
+        assert.equal(await resetChannel.isDisabled(), true)
         await change('WS 优先')
         await change('启用')
         await permitted.waitFor()
@@ -908,10 +1014,12 @@ try {
       }
       assert.equal(await settings.locator('.dsh-codex-model').first().textContent(), 'Persistent 模式')
       await save(permitted.first().locator('xpath=ancestor::*[@data-row-key][1]'), 'persistent-setting')
+      assert.equal(await control('Responses Lite').inputValue(), mode === 'desktop' ? 'off' : 'on')
+      await selectSetting('Responses Lite', 'off')
+      await selectSetting('Responses Lite', 'on')
       await click(modelOption(1))
       assert.deepEqual(await panel.locator('.choices .label,.choices button').allTextContents(), [
         '传输方式', 'WS 优先', 'WebSocket', 'SSE', '实时追加指令', '禁用', '启用',
-        '加速模式', '禁用', 'Fast', 'Ultrafast', 'Responses Lite', '跟随预设', '启用', '禁用',
         '远程压缩', '启用', '禁用', '提示缓存时长', '默认', '30 分钟', '12 小时',
         ...(mode === 'desktop' ? ['轮末自动压缩', '禁用', '启用', '异步预压缩', '禁用', '启用'] : []),
       ])
@@ -948,9 +1056,6 @@ try {
         await section(label).locator('input:not(:disabled)').waitFor()
       }
       await feature('实时追加指令', true)
-      await section('Responses Lite').getByRole('button', { name: mode === 'desktop' ? '跟随预设' : '启用', pressed: true }).waitFor()
-      await feature('Responses Lite', false)
-      await feature('Responses Lite', true)
       if (mode === 'desktop') await selected('启用')
       else {
         assert.equal(await section('异步预压缩').count(), 0)
@@ -966,7 +1071,7 @@ try {
         await percent('轮末压缩阈值').press('Enter')
         await section('轮末压缩阈值').getByRole('alert').getByText('请输入 1–100 的整数。').waitFor()
         assert.equal(await percent('轮末压缩阈值').getAttribute('aria-invalid'), 'true')
-        await change('Ultrafast')
+        await change('30 分钟')
         assert.equal((await storedPreferences()).postTurnCompactPercent, 65)
         assert.equal(await percent('轮末压缩阈值').inputValue(), '120')
         await percent('轮末压缩阈值').press('Escape')
@@ -975,15 +1080,14 @@ try {
         assert.equal(await percent('轮末压缩阈值').inputValue(), '65')
         // A dirty threshold input must not swallow clicks on sibling controls.
         await percent('轮末压缩阈值').fill('77')
-        await change('Fast')
+        await change('12 小时')
         const stored = await storedPreferences()
-        assert.equal(stored.fast, 'fast')
+        assert.equal(stored.cacheTtl, '12h')
         assert.equal(stored.postTurnCompactPercent, 77)
         await closeSettings()
         await openSettings()
         assert.equal(await percent('轮末压缩阈值').inputValue(), '77')
-        await click(panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用' }))
-        await panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用', pressed: true }).waitFor()
+        await change('默认')
         await setPercent('轮末压缩阈值', '80')
         assert.equal(await percent('轮末压缩阈值').inputValue(), '80')
         assert.equal(await resetButton('轮末压缩阈值').isDisabled(), false)
@@ -1009,7 +1113,7 @@ try {
         await resetPercent('预压缩阈值')
         assert.equal(await percent('预压缩阈值').inputValue(), '65')
       }
-      assert.equal(await resetAllButton.isDisabled(), false)
+      assert.equal(await resetChannel.isDisabled(), false)
       // The mobile viewport reopens the same provider edited by the desktop run.
       if (mode === 'mobile') { await selected('12 小时'); await change('默认') }
       else await selected('默认')
@@ -1036,7 +1140,8 @@ try {
       await editProvider('demo-relay')
       await expand()
       await change('SSE')
-      await change('Fast')
+      await expandModel(1)
+      await selectSetting('加速模式', 'fast')
       await closeSettings()
       await status('SSE')
       const originalCaption = await modelTrigger.getAttribute('aria-label')
@@ -1049,7 +1154,9 @@ try {
       await status('SSE')
       await openSettings()
       await selected('SSE')
-      await selected('Fast')
+      await expandModel(1)
+      assert.equal(await control('加速模式').inputValue(), 'fast')
+      await click(modelOption(1))
       await selected('启用')
       await selected('12 小时')
       await section('轮末自动压缩').getByRole('button', { name: '启用', pressed: true }).waitFor()
@@ -1074,7 +1181,8 @@ try {
       assert.equal(await badge.count(), 0)
       await setMode(true)
       await selected('SSE')
-      await selected('Fast')
+      await expandModel(1)
+      assert.equal(await control('加速模式').inputValue(), 'fast')
       await selected('启用')
       await click(panel.getByRole('group', { name: '远程压缩' }).getByRole('button', { name: '禁用' }))
       await selected('禁用')
@@ -1084,9 +1192,9 @@ try {
       assert.equal(await section('预压缩阈值').count(), 0)
       await change('WS 优先')
       await section('实时追加指令').getByRole('button', { name: '启用', pressed: true }).waitFor()
-      await change('Ultrafast')
+      await selectSetting('加速模式', 'ultrafast')
       await panel.getByRole('switch', { checked: true, disabled: false }).waitFor()
-      await save(panel, 'fast')
+      await save(modelPanel, 'fast')
       await closeSettings()
       await status('WS')
       await save(card, 'ws')
@@ -1132,21 +1240,18 @@ try {
       await openSettings()
       await expandModel(1)
       await permission(true)
+      await selectSetting('加速模式', 'disabled')
       await click(modelOption(1))
-      await click(panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用' }))
-      await panel.getByRole('group', { name: '加速模式' }).getByRole('button', { name: '禁用', pressed: true }).waitFor()
       await change('WS 优先')
       if (mode === 'mobile') {
-        const resetResponse = page.waitForResponse(r => r.url().endsWith('/codex-ws/state') && r.request().method() === 'POST' && r.ok())
-        await click(resetAllButton)
-        await resetResponse
+        await Promise.all([saved(), click(resetChannel)])
         await selected('SSE')
-        await section('Responses Lite').getByRole('button', { name: '跟随预设', pressed: true }).waitFor()
+        assert.equal((await storedPreferences()).modelSettings['custom-model'].responsesLite, true)
         await selected('禁用')
         assert.equal(await section('轮末自动压缩').count(), 0)
         assert.equal(await section('异步预压缩').count(), 0)
         await selected('默认')
-        assert.equal(await resetAllButton.isDisabled(), true)
+        assert.equal(await resetChannel.isDisabled(), true)
       }
       await setMode(false)
       await closeSettings()

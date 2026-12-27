@@ -9,7 +9,7 @@ import { registerCompaction } from './host/compaction.ts'
 import type { Route } from './host/providers.ts'
 import type { Projection } from './features/responses.ts'
 import { createVideoStore } from './features/video.ts'
-import { allowsVideo } from './shared/contracts.ts'
+import { allowsVideo, modelSettings } from './shared/contracts.ts'
 import { registerVideoPlayback } from './host/video-playback.ts'
 import { prepareStartup } from './host/prewarm.ts'
 import { registerSteering } from './host/steer.ts'
@@ -30,8 +30,10 @@ export function apply(ctx: HostContext, config: unknown) {
   const { eligibleRoutes, runtime, resetStandardResponses } = createRuntime(ctx, config, sockets.pool)
   registerVideoPlayback(ctx, lifetime.signal, provider => preferences(provider).enabled && routes().some(r => r.provider === provider))
   const state = registerStateRoute(ctx, config, eligibleRoutes, sockets.pool)
-  ctx.effect(() => state.onChange((provider, previous, next) => {
-    if (previous.responsesLite !== next.responsesLite || previous.modelPresets !== next.modelPresets) resetStandardResponses(provider)
+  ctx.effect(() => state.onChange((provider, previous, next, model) => {
+    if (model && modelSettings(previous, model).responsesLite !== modelSettings(next, model).responsesLite) {
+      resetStandardResponses(provider, model)
+    }
   }), 'codex-ws: reset fallback when Responses Lite changes')
   const { routes, preferences, observe } = state
   const clientFor = bindClients(ctx, sockets.pool, lifetime.signal, state.resetSession,
@@ -59,7 +61,7 @@ export function apply(ctx: HostContext, config: unknown) {
     modelInfo: () => ctx.llm.resolveModelInfo(route.provider, model, signal),
     profile: route.profile,
     imageLimits: () => route.profile,
-    readVideo: allowsVideo(state.capabilities(route), model) ? videos : undefined,
+    readVideo: allowsVideo(preferences(route.provider), model) ? videos : undefined,
     readImage: (ref) => {
       const store = ctx.get('attachments')
       if (!store?.readImageRequest) throw new Error('DSH image attachment service is unavailable')
@@ -70,7 +72,7 @@ export function apply(ctx: HostContext, config: unknown) {
   const steering = registerSteering(ctx, state)
 
   /**
-   * Use the channel configuration for every model on an eligible route.
+   * The channel owns transport; each request resolves the selected model's options.
    * Registered without `prepend`, so core `llm/stream` listeners (session
    * checkpointing, …) stay outside this veto and keep running.
    */

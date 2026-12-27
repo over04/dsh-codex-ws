@@ -38,13 +38,20 @@ export interface Preferences {
   cacheTtl?: CacheTtl
   enabled: boolean
   transport: Transport
-  fast: FastMode
   remoteCompact: boolean
-  responsesLite: boolean | 'auto'
   asyncCompact?: boolean
   asyncCompactPercent?: number
   steering?: boolean
   postTurnCompactPercent?: number
+}
+
+// A sibling model edit must not cancel prewarm or invalidate a prepared summary.
+export function samePreferences(a: ProviderState, b: ProviderState, model: string) {
+  return a === b || (a.enabled === b.enabled && a.transport === b.transport && a.cacheTtl === b.cacheTtl &&
+    a.steering === b.steering && a.remoteCompact === b.remoteCompact && a.asyncCompact === b.asyncCompact &&
+    a.asyncCompactPercent === b.asyncCompactPercent && a.postTurnCompactPercent === b.postTurnCompactPercent &&
+    a.modelSettings?.[model] === b.modelSettings?.[model] && allowsVideo(a, model) === allowsVideo(b, model) &&
+    allowsPersistent(a, model) === allowsPersistent(b, model))
 }
 
 export function isPostTurnPercent(value: unknown): value is number {
@@ -55,19 +62,42 @@ export function isAsyncCompactPercent(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 100
 }
 
-export const MODEL_PRESETS = ['third-party', 'standard', 'lite-low', 'lite-medium', 'lite-low-basic', 'lite-detailed'] as const
-export type ModelPreset = typeof MODEL_PRESETS[number]
-export function isModelPreset(value: unknown): value is ModelPreset {
-  return MODEL_PRESETS.some(preset => value === preset)
+// Values are independent. A model ID is only a key into explicit user settings.
+export const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
+export type Effort = typeof EFFORTS[number]
+export interface ModelSettings {
+  responsesLite: boolean
+  fast: FastMode
+  effort: 'default' | Effort
+  summary: 'auto' | 'none' | 'concise' | 'detailed'
+  verbosity: 'default' | 'low' | 'medium' | 'high'
+}
+export const MODEL_DEFAULTS: Readonly<ModelSettings> = {
+  responsesLite: false, fast: 'disabled', effort: 'default', summary: 'auto', verbosity: 'default',
 }
 
-export function modelPreset(row: Pick<ProviderState, 'modelPresets'> | undefined, model: string): ModelPreset {
-  const entries = row?.modelPresets
-  return entries && Object.hasOwn(entries, model) && isModelPreset(entries[model]) ? entries[model] : 'third-party'
+export function isEffort(value: unknown): value is Effort {
+  return EFFORTS.some(level => level === value)
+}
+
+export function isModelSettingsPatch(value: unknown): value is Partial<ModelSettings> {
+  if (!isRecord(value) || !Object.keys(value).length) return false
+  return Object.entries(value).every(([key, item]) => {
+    switch (key) {
+      case 'responsesLite': return typeof item === 'boolean'
+      case 'fast': return isFastMode(item)
+      case 'effort': return item === 'default' || isEffort(item)
+      case 'summary': return item === 'auto' || item === 'none' || item === 'concise' || item === 'detailed'
+      case 'verbosity': return item === 'default' || item === 'low' || item === 'medium' || item === 'high'
+      default: return false
+    }
+  })
 }
 
 export interface ProviderState extends Preferences {
-  modelPresets?: Record<string, ModelPreset>
+  modelSettings?: Record<string, Partial<ModelSettings>>
+  /** Derived from the channel's model declarations, never persisted. */
+  modelEfforts?: Record<string, Effort[]>
   provider: string
   /** Opt-in only. Older settings and an empty set both mean no model is allowed. */
   persistentModels?: string[]
@@ -77,8 +107,21 @@ export interface ProviderState extends Preferences {
   cacheDisabled?: true
 }
 
-export type PreferencePatch = (Partial<Preferences> & { resetModelPresets?: true }) |
-  { model: string; modelPreset: ModelPreset } |
+export function modelEfforts(row: Pick<ProviderState, 'modelEfforts'>, model: string): readonly Effort[] {
+  const levels = row.modelEfforts
+  return levels && Object.hasOwn(levels, model) ? levels[model] : EFFORTS
+}
+
+export function modelSettings(row: Pick<ProviderState, 'modelSettings' | 'modelEfforts'>, model: string): ModelSettings {
+  const entries = row.modelSettings
+  const settings = { ...MODEL_DEFAULTS }
+  if (entries && Object.hasOwn(entries, model)) Object.assign(settings, entries[model])
+  if (settings.effort !== 'default' && !modelEfforts(row, model).includes(settings.effort)) settings.effort = 'default'
+  return settings
+}
+
+export type PreferencePatch = Partial<Preferences> |
+  { model: string; settings: Partial<ModelSettings> } | { model: string; resetModel: true } |
   { model: string; allowPersistent: boolean } | { model: string; allowVideo: boolean }
 
 export function allowsVideo(row: ProviderState | undefined, model: string): boolean {
@@ -125,12 +168,13 @@ export function isProviderState(value: unknown): value is ProviderState {
     (value.steering === undefined || typeof value.steering === 'boolean') &&
     (value.postTurnCompactPercent === undefined || isPostTurnPercent(value.postTurnCompactPercent)) &&
     (value.cacheTtl === undefined || isCacheTtl(value.cacheTtl)) &&
-    (value.modelPresets === undefined || (isRecord(value.modelPresets) &&
-      Object.entries(value.modelPresets).every(([key, preset]) => validId(key) && isModelPreset(preset)))) &&
+    (value.modelSettings === undefined || (isRecord(value.modelSettings) &&
+      Object.entries(value.modelSettings).every(([key, settings]) => validId(key) && isModelSettingsPatch(settings)))) &&
+    (value.modelEfforts === undefined || (isRecord(value.modelEfforts) && Object.entries(value.modelEfforts)
+      .every(([key, levels]) => validId(key) && Array.isArray(levels) && levels.every(isEffort)))) &&
     (value.cacheDisabled === undefined || value.cacheDisabled === true) &&
     (value.videoModels === undefined || (isRecord(value.videoModels) &&
       Object.entries(value.videoModels).every(([key, flag]) => validId(key) && typeof flag === 'boolean'))) &&
     (value.persistentModels === undefined || (Array.isArray(value.persistentModels) && value.persistentModels.every(validId))) &&
-    isTransport(value.transport) && isFastMode(value.fast) && typeof value.remoteCompact === 'boolean' &&
-    (value.responsesLite === 'auto' || typeof value.responsesLite === 'boolean')
+    isTransport(value.transport) && typeof value.remoteCompact === 'boolean'
 }

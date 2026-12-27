@@ -6,7 +6,7 @@ import { buildCreateBody, type Projection } from '../features/responses.ts'
 import { hiddenTokens, textTokens } from '../features/retention.ts'
 import { mountSocketPool, type ReadyRoute } from '../features/transport.ts'
 import { whileActive } from '../features/stream.ts'
-import { record, type ActiveTransport, type ProviderState } from '../shared/contracts.ts'
+import { record, samePreferences, type ActiveTransport, type ProviderState } from '../shared/contracts.ts'
 import type { HostContext } from './context.ts'
 import type { Settings } from './config.ts'
 import type { Session } from './compaction.ts'
@@ -48,7 +48,8 @@ function splicePreparedSuffix(result: Summary, suffix: readonly Message[], setti
 // replacing even one message, switching credentials or changing the prompt is not.
 function identity(settings: Settings, route: Route, model: string) {
   return fingerprint([poolKey(settings, undefined, route.provider, undefined, model), route.profile,
-    settings.persistent, settings.localClock, settings.fast, settings.verbosity, settings.cacheTtl])
+    settings.persistent, settings.localClock, settings.fast, settings.verbosity, settings.cacheTtl,
+    settings.responsesLite, settings.standardResponses, settings.effort, settings.summary])
 }
 function digest(session: Session, input: Snapshot) {
   return fingerprint([session.requestHeader()?.config, input.tools, input.messages])
@@ -66,8 +67,8 @@ export function registerAsyncCompaction(ctx: HostContext, state: ReturnType<type
     job.controller.abort()
   }
   ctx.effect(() => {
-    const off = state.onChange(provider => {
-      for (const [session, job] of candidates) if (provider === job.provider) drop(session)
+    const off = state.onChange((provider, _before, _after, model) => {
+      for (const [session, job] of candidates) if (provider === job.provider && (!model || job.model === model)) drop(session)
     })
     return () => { off(); for (const session of candidates.keys()) drop(session) }
   }, 'codex-ws: cancel speculative summaries')
@@ -82,7 +83,7 @@ export function registerAsyncCompaction(ctx: HostContext, state: ReturnType<type
     const nodes = session.surface?.nodes, agent = session.id && ctx.get('agents')?.get(session.id)
     const selection = agent && agent.model?.current()
     return agent && agent.session === session && selection && selection.provider === job.provider &&
-      selection.model === job.model && state.preferences(job.provider) === job.prefs && nodes &&
+      selection.model === job.model && samePreferences(state.preferences(job.provider), job.prefs, job.model) && nodes &&
       job.nodes.every((seq, i) => nodes[i] === seq) && !job.controller.signal.aborted
   }
 
@@ -90,7 +91,7 @@ export function registerAsyncCompaction(ctx: HostContext, state: ReturnType<type
     { key, turn, window, contextWindowId }: ReadyRoute) {
     const { sessionId, provider, model } = options
     if (!sessionId || options.purpose || !prefs.enabled || !prefs.asyncCompact || !prefs.remoteCompact ||
-        state.preferences(provider) !== prefs || options.signal?.aborted) return
+        !samePreferences(state.preferences(provider), prefs, model) || options.signal?.aborted) return
     const agent = ctx.get('agents')?.get(sessionId), session = agent?.session
     const selected = agent?.model?.current(), header = session?.requestHeader(), nodes = session?.surface?.nodes
     if (!session || !nodes?.length || agent?.status !== 'running' || selected?.provider !== provider ||

@@ -7,7 +7,7 @@
  * Explicit plugin overrides must supply their own endpoint and credential pair.
  */
 
-import { type ModelPreset, isTransport, record, type CacheTtl, type FastMode, type Transport } from '../shared/contracts.ts'
+import { isTransport, record, type CacheTtl, type ModelSettings, type Transport } from '../shared/contracts.ts'
 import type { SocketPool } from '../features/transport.ts'
 import { readFileSync } from 'node:fs'
 
@@ -22,7 +22,6 @@ const SCHEMA = {
     5: { type: 'string', meta: { role: 'secret', default: '' } },
     7: { type: 'string', meta: { default: '' } },
     9: { type: 'string', meta: { default: '' } },
-    15: { type: 'string', meta: { default: '' } },
     17: { type: 'number', meta: { min: 10000, max: 2147483647, default: 300000 } },
     19: { type: 'number', meta: { min: 1000, max: 120000, default: 15000 } },
     21: { type: 'number', meta: { min: 0, max: 100, default: 5 } },
@@ -37,7 +36,6 @@ const SCHEMA = {
         apiKey: 5,
         apiKeyEnv: 7,
         envFile: 9,
-        verbosity: 15,
         streamIdleTimeoutMs: 17,
         connectTimeoutMs: 19,
         streamMaxRetries: 21,
@@ -91,9 +89,8 @@ export const Config = {
 // ---------------------------------------------------------------------------------------------
 
 export const TARGET_PROVIDER = 'openai'
-export type Settings = ReturnType<typeof resolveSettings> & {
-  modelPreset?: ModelPreset
-  fast: FastMode; persistent?: boolean; cacheTtl?: CacheTtl; responsesLite?: boolean; socketPool?: SocketPool
+export type Settings = ReturnType<typeof resolveSettings> & ModelSettings & {
+  persistent?: boolean; cacheTtl?: CacheTtl; socketPool?: SocketPool
   localClock?: boolean; rememberLocalClock?(): void
   standardResponses?: boolean; rememberStandardResponses?(): void
 }
@@ -176,8 +173,6 @@ export function resolveSettings(config: unknown, provider: ProviderSettings = {}
     }
   }
 
-  const verbosity = text(cfg.verbosity).toLowerCase()
-
   return {
     configurationError,
     source: override ? 'plugin' : 'dsh',
@@ -189,7 +184,6 @@ export function resolveSettings(config: unknown, provider: ProviderSettings = {}
     apiKey,
     apiKeyEnv,
     transport: configuredTransport(config),
-    verbosity: ['low', 'medium', 'high'].includes(verbosity) ? verbosity : '',
     streamIdleTimeoutMs: clampInt(cfg.streamIdleTimeoutMs, 300000, 10000, 2147483647),
     streamMaxRetries: Math.floor(clampInt(cfg.streamMaxRetries, 5, 0, 100)),
     requestMaxRetries: Math.floor(clampInt(cfg.requestMaxRetries, 4, 0, 100)),

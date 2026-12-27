@@ -52,8 +52,9 @@ export function registerSteering(ctx: HostContext, state: Pick<ReturnType<typeof
     let refused = false
     const current = () => {
       const selected = agent.model?.current()
+      const channel = state.preferences(provider)
       return !signal?.aborted && agent.status === 'running' && agent.session === session &&
-        ctx.get('agents')?.get(sessionId) === agent && state.preferences(provider) === prefs &&
+        ctx.get('agents')?.get(sessionId) === agent && channel.enabled && channel.steering && channel.transport === prefs.transport &&
         selected?.provider === provider && selected.model === model
     }
     return {
